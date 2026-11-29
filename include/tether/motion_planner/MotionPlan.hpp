@@ -153,6 +153,13 @@ struct MotionPlanConfig {
     /**Position tolerance for segment transitions */
     T positionTolerance = T(1e-9);
 
+    /**Corner blend tolerance passed to the path builder.  0 selects
+       ExactPath mode (no geometric blending) — the planner still
+       enforces corner velocities through junction stamps, corners just
+       stay sharp.  Geometric blending is expensive in unoptimized
+       builds, so test/simulation frontends may want 0 here. */
+    T blendTolerance = T(0.1);
+
     /**
      * ReNURBS configuration (analytical NURBS representation of the
      * velocity/acceleration/jerk/time profiles). When enabled, the
@@ -799,11 +806,15 @@ public:
         // Build path with corner blending using the new geometry core.
         PathBuilderAdapter<Dim, T> pathBuilder;
         tether::motion::BlendSpec blendSpec;
-        // Use a sensible default tolerance for blending. The BlendSpec
-        // default is 0, which fails validation for multi-segment paths.
-        blendSpec.tolerance = 0.1;  // 0.1 mm corner tolerance
+        // Blend tolerance comes from the config (default 0.1 mm). 0
+        // selects ExactPath below — geometric blending is expensive in
+        // unoptimized builds and the planner enforces corner velocities
+        // through junction stamps either way.
+        blendSpec.tolerance = static_cast<double>(config_.blendTolerance);
         blendSpec.continuity = tether::motion::Continuity::G2;
         blendSpec.maxBlendFraction = 0.25;
+        if (config_.blendTolerance == T(0))
+            blendSpec.mode = tether::motion::PathMode::ExactPath;
         auto pathResult = pathBuilder.build(segments, blendSpec);
 
         if (!pathResult.success || pathResult.path.numSegments() == 0) {

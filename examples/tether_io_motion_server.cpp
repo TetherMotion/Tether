@@ -771,6 +771,16 @@ struct Channel {
     SimulatedCiA402Drive* drive = nullptr;
     int axes = 0;   // configured axis count; the channel drives 0..2
 
+    /* Async plan building: RUN must not block the io session (or the
+       PLC scan behind it) for the seconds-to-minutes a real program
+       takes to plan.  The write handler only kicks a worker that
+       plans from a segment COPY and installs the result if the
+       generation still matches (compile/reset/stop bump it).  While
+       planning, state stays Ready; tick() no-ops until the install
+       flips to Running, so no plan time is lost or invented. */
+    std::atomic<uint64_t> planGen{0};
+    std::atomic<bool> planBuilding{false};
+
     /* FIFO block queue: each nc.fifo write appends one block text;
        when the active plan finishes the next entry is compiled as a
        continuation anchored at the last commanded position. */
@@ -846,6 +856,7 @@ struct Channel {
         errcode = ErrNone; plan.reset();
         planT = duration = 0.0; curLine = 0; curSeg = 0;
         mScan = 0; pendingM = 0; stepTarget = -1;
+        planGen.fetch_add(1);   // invalidate in-flight plan builds
         state = Ready;
         return true;
     }
@@ -858,13 +869,22 @@ struct Channel {
         }
     }
 
-    /* PlanningSegments -> planner segments -> MotionPlan. */
-    bool buildPlan() {
+    /* Pure plan construction: runs the heavy geometry/velocity pipeline
+       on an explicit segment list and returns the result WITHOUT
+       touching channel state — safe to call off-lock on a copy. */
+    struct PlanResult {
+        std::unique_ptr<MotionPlanner::MotionPlan<3, double>> plan;
+        std::vector<int> planSegToSeg;
+        double duration = 0.0;
+        uint32_t errcode = 0;   /* ErrNone/ErrPlan/ErrUnsupported */
+    };
+    PlanResult planSegments(
+        const std::vector<GCode::PlanningSegment>& srcSegs) {
         namespace mp = MotionPlanner;
+        PlanResult r;
         mp::MotionSegmentList list;
-        planSegToSeg.clear();
-        for (size_t si = 0; si < segs.size(); ++si) {
-            const auto& s = segs[si];
+        for (size_t si = 0; si < srcSegs.size(); ++si) {
+            const auto& s = srcSegs[si];
             const mp::Vec3 st{s.start.x(), s.start.y(), s.start.z()};
             const mp::Vec3 en{s.end.x(), s.end.y(), s.end.z()};
             const double feed = s.feedRate / 60.0;   // units/min -> units/s
@@ -900,31 +920,105 @@ struct Channel {
                     break;
                 }
                 default:
-                    errcode = ErrUnsupported;
-                    state = Error;
-                    return false;
+                    r.errcode = ErrUnsupported;
+                    return r;
             }
-            planSegToSeg.push_back(static_cast<int>(si));
+            r.planSegToSeg.push_back(static_cast<int>(si));
         }
         if (list.empty()) {
             /* No path segments — a program without motion completes
                instantly on RUN. */
-            plan.reset();
-            duration = 0.0;
-            return true;
+            return r;
         }
         mp::KinematicLimits<3, double> lim;
-        mp::MotionPlanBuilder<3, double> b(lim);
-        plan = std::make_unique<mp::MotionPlan<3, double>>(
+        mp::MotionPlanConfig<double> cfg;
+        /* ExactPath: geometric corner blending costs seconds-to-minutes
+           in unoptimized builds and buys nothing a test/IO server needs
+           — the planner still enforces corner velocities through the
+           junction stamps, corners just stay sharp. */
+        cfg.blendTolerance = 0.0;
+        mp::MotionPlanBuilder<3, double> b(lim, cfg);
+        r.plan = std::make_unique<mp::MotionPlan<3, double>>(
             b.build(list, lim.path.maxPathVelocity));
-        duration = plan->totalDuration();
-        if (duration <= 0.0) {
-            errcode = ErrPlan;
+        r.duration = r.plan->totalDuration();
+        if (r.duration <= 0.0) {
+            r.errcode = ErrPlan;
+            r.plan.reset();
+            return r;
+        }
+        return r;
+    }
+
+    /* Install a finished PlanResult as the channel's active plan.
+       Caller holds the lock. */
+    void installPlan(PlanResult&& r) {
+        plan = std::move(r.plan);
+        planSegToSeg = std::move(r.planSegToSeg);
+        duration = r.duration;
+    }
+
+    /* PlanningSegments -> planner segments -> MotionPlan (synchronous,
+       under the channel lock). */
+    bool buildPlan() {
+        PlanResult r = planSegments(segs);
+        if (r.errcode != 0) {
+            errcode = r.errcode;
             state = Error;
-            plan.reset();
             return false;
         }
+        installPlan(std::move(r));
         return true;
+    }
+
+    /* Post-plan run start: enable axes, emit the first setpoints and
+       pick Running/Paused.  Caller holds the lock. */
+    void startPlannedRun() {
+        planT = 0.0;
+        enableAxes();
+        emitTargets();
+        stepTarget = -1;
+        /* A handshake M-code on the first block holds. */
+        state = pendingM ? Paused : Running;
+        errcode = ErrNone;
+    }
+
+    /* Kick the asynchronous plan build for the current segment list.
+       The worker plans on a COPY without the channel lock and installs
+       only if the generation is still current; the io session stays
+       responsive, so neither the write client nor the PLC scan behind
+       it ever stalls on planner time. */
+    void kickAsyncPlan() {
+        const uint64_t gen = planGen.fetch_add(1) + 1;
+        planBuilding.store(true);
+        auto segsCopy = segs;
+        std::thread([this, gen, segsCopy = std::move(segsCopy)]() mutable {
+            /* the planner pipeline validates inputs by throwing — a
+               worker exception must fail the channel, not the server */
+            PlanResult r;
+            try {
+                r = planSegments(segsCopy);
+            } catch (const std::exception& e) {
+                r.plan.reset();
+                r.errcode = ErrPlan;
+                std::fprintf(stderr, "[nci] plan build failed: %s\n",
+                             e.what());
+            }
+            std::lock_guard lk(m);
+            planBuilding.store(false);
+            if (gen != planGen.load()) return;   // superseded/reset mid-build
+            if (r.errcode != 0) {
+                errcode = r.errcode;
+                state = Error;
+                return;
+            }
+            installPlan(std::move(r));
+            if (!plan) {
+                state = Finished;
+                errcode = ErrNone;
+                return;
+            }
+            startPlannedRun();
+        }).detach();
     }
 
     /* Write the plan position at planT as scaled 0x607A targets. */
@@ -973,7 +1067,7 @@ struct Channel {
         std::lock_guard lk(m);
         lastCmd = cmd;
         switch (cmd) {
-            case CmdRun:
+            case CmdRun: {
                 /* FIFO-only program: queued blocks with nothing
                    loaded run straight from the queue. */
                 if (state == Idle && !fifoQ.empty()) {
@@ -990,21 +1084,23 @@ struct Channel {
                     return;
                 }
                 if (axes < 3) { errcode = ErrBadState; return; }
-                if (!plan && !segs.empty() && !buildPlan()) return;
-                planT = 0.0;
+                if (!plan && !segs.empty()) {
+                    /* Heavy planning runs off-session: the write
+                       responds immediately, the worker flips the
+                       channel Running when the plan lands. */
+                    if (!planBuilding.load()) kickAsyncPlan();
+                    errcode = ErrNone;
+                    return;
+                }
                 if (!plan) {
                     /* No motion segments — program done immediately. */
                     state = Finished;
                     errcode = ErrNone;
                     return;
                 }
-                enableAxes();
-                emitTargets();
-                stepTarget = -1;
-                /* A handshake M-code on the first block holds. */
-                state = pendingM ? Paused : Running;
-                errcode = ErrNone;
+                startPlannedRun();
                 return;
+            }
             case CmdStep:
                 /* Single-block step: run until the active planner
                    segment advances past the current one, then pause.
@@ -1054,6 +1150,7 @@ struct Channel {
                 fifoQ.clear(); fifoSeq = 0;
                 mScan = 0; pendingM = 0; stepTarget = -1;
                 planT = duration = 0.0; curLine = 0; errcode = ErrNone;
+                planGen.fetch_add(1);   // invalidate in-flight plan builds
                 state = Idle;
                 return;
             case CmdVerify:
