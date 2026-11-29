@@ -24,6 +24,7 @@
 #pragma once
 
 #include "UdpEthercatLink.hpp"
+#include "logging/Logger.hpp"
 #include "PacketEthercatLink.hpp"
 #include "BeckhoffFleet.hpp"
 
@@ -137,13 +138,13 @@ public:
              EtherCAT::DiscoveryOption::SerialNumber,
              EtherCAT::DiscoveryOption::DeviceNames});
         if (found.empty()) {
-            std::fprintf(stderr, "fleet-master: no slaves discovered\n");
+            TETHER_LOGW("fleet-master", "no slaves discovered — the BRD scan budget expired without any slave answering; check wiring, power, and the link");
             return -1;
         }
         if (out) *out = found;
         const uint16_t count = master_.getDiscoveredSlaveCount();
-        std::fprintf(stderr, "fleet-master: discovered %u slave(s)\n",
-                     static_cast<unsigned>(count));
+        TETHER_LOGI("fleet-master", "discovered {} slave(s)",
+                    static_cast<unsigned>(count));
 
         // Mailbox (SM0/SM1) + PREOP for every node.
         const EtherCAT::MailboxSyncManagerConfig mboxOut{0x1000, 128};
@@ -152,13 +153,21 @@ public:
             auto& sl = master_.slave(s);
             if (sl.configureMailbox(mboxOut, mboxIn, 0x0004)
                     != EtherCAT::SlaveError::Ok) {
-                std::fprintf(stderr, "fleet-master: slave %u mailbox config failed\n",
-                             static_cast<unsigned>(s));
+                TETHER_LOGE("fleet-master",
+                        "slave {} rejected the mailbox sync-manager "
+                        "configuration (SM0/SM1 at 0x1000/0x1080, 128 "
+                        "bytes) — the slave cannot enter PRE_OP without "
+                        "a mailbox; check terminal power and wiring",
+                        static_cast<unsigned>(s));
                 return -1;
             }
             if (sl.transitionToPreOp() != EtherCAT::SlaveError::Ok) {
-                std::fprintf(stderr, "fleet-master: slave %u PREOP failed\n",
-                             static_cast<unsigned>(s));
+                TETHER_LOGE("fleet-master",
+                        "slave {} failed the INIT→PRE_OP transition — "
+                        "the slave rejected state programming; look at "
+                        "the AL status details in the ethercat/Slave "
+                        "log lines just above",
+                        static_cast<unsigned>(s));
                 return -1;
             }
         }
@@ -177,8 +186,11 @@ public:
                         0x1100, inf->rxSize, 0x44,
                         0x1180, inf->txSize, 0x40)
                     != EtherCAT::SlaveError::Ok) {
-                    std::fprintf(stderr,
-                        "fleet-master: slave %u SM config failed\n",
+                    TETHER_LOGE("fleet-master",
+                        "slave {} rejected the process-data sync-manager "
+                        "configuration (SM2 outputs/SM3 inputs) — the "
+                        "PDO sizes in the fleet description do not fit "
+                        "this terminal",
                         static_cast<unsigned>(s));
                     return -1;
                 }
@@ -190,8 +202,10 @@ public:
                 pc.txpdo_index = 0x1A00;
                 pc.txpdo_size  = inf->txSize;
                 if (sl.registerFixedPDOs(pc) != EtherCAT::SlaveError::Ok) {
-                    std::fprintf(stderr,
-                        "fleet-master: slave %u PDO registration failed\n",
+                    TETHER_LOGE("fleet-master",
+                        "slave {} fixed-PDO registration failed — the "
+                        "terminal does not offer the PDO entries "
+                        "(0x1600/0x1A00) the catalog layout requires",
                         static_cast<unsigned>(s));
                     return -1;
                 }
@@ -202,9 +216,11 @@ public:
             }
 
             if (sl.transitionToSafeOp() != EtherCAT::SlaveError::Ok) {
-                std::fprintf(stderr,
-                    "fleet-master: slave %u SAFEOP failed\n",
-                    static_cast<unsigned>(s));
+                TETHER_LOGE("fleet-master",
+                        "slave {} failed the PRE_OP→SAFE_OP transition "
+                        "— inputs are not being produced; check the AL "
+                        "status details in the log lines above",
+                        static_cast<unsigned>(s));
                 return -1;
             }
         }
@@ -216,9 +232,12 @@ public:
         for (uint16_t s = 0; s < count; ++s) {
             auto& sl = master_.slave(s);
             if (sl.transitionToOp() != EtherCAT::SlaveError::Ok) {
-                std::fprintf(stderr,
-                    "fleet-master: slave %u OP failed\n",
-                    static_cast<unsigned>(s));
+                TETHER_LOGE("fleet-master",
+                        "slave {} failed the SAFE_OP→OP transition — "
+                        "full process-data exchange cannot start; "
+                        "transitionToOp waits on live PDO counters, so "
+                        "a dead link or watchdog can be the cause",
+                        static_cast<unsigned>(s));
                 return -1;
             }
         }

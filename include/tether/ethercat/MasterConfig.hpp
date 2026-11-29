@@ -42,6 +42,18 @@ struct MasterConfig {
     uint16_t preop_backoff_ms     = 200; /**< Base backoff before retry (scaled by attempt index) */
 
     /**
+     * Wall-clock budget for the BRD scan in discoverSlaves() [ms].
+     * Slaves that are present answer the broadcast read within a few
+     * milliseconds, so this timeout only governs how long the scan
+     * keeps retrying against a dead/unwired/powered-down link before
+     * giving up.  Was a hardcoded 200-attempt loop (~80 s) — far too
+     * long to distinguish a slow boot from a missing chain.
+     * Default 2000 ms; raise for slow-booting slave chains (some
+     * hardware needs seconds after power-on before answering BRD).
+     */
+    uint32_t discovery_timeout_ms = 2000;
+
+    /**
      * Maximum Ethernet frame size excluding FCS (default 1514).
      * Raise for jumbo links to carry larger LRW slices per frame —
      * a single datagram still caps at 2047 B (11-bit length field),

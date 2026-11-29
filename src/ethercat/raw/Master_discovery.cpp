@@ -67,17 +67,25 @@ static Raw::EtherCATScanFrame buildScanFrame(const uint8_t src_mac[6])
 
 bool Master::discoverSlaves()
 {
-    for (int attempt = 0; attempt < 200; attempt++) {
+    // Time-budgeted BRD scan: slaves that are present answer within
+    // milliseconds, so the budget only bounds how long we keep probing
+    // a dead link.  Always at least one full attempt, even with a
+    // zeroed budget.
+    const auto budget = std::chrono::milliseconds(config_.discovery_timeout_ms);
+    const auto deadline = std::chrono::steady_clock::now() + budget;
+    for (int attempt = 0; attempt == 0 ||
+         std::chrono::steady_clock::now() < deadline; attempt++) {
         if (!running_.load(std::memory_order_acquire)) return false;
         if (cancel_requested_.load(std::memory_order_acquire)) {
             TETHER_LOGI(TAG, "discoverSlaves: cancelled");
             return false;
         }
-        // Throttled progress: a silent ~80 s of BRD retries is
-        // indistinguishable from a hang to anyone watching the scan.
-        if (attempt > 0 && attempt % 20 == 0) {
+        // Throttled progress: a silent scan retry loop is
+        // indistinguishable from a hang to anyone watching it.
+        if (attempt > 0 && attempt % 5 == 0) {
             TETHER_LOGW(TAG, "discoverSlaves: BRD scan still waiting for "
-                         "a response (attempt {}/200)", attempt + 1, 200);
+                         "a response (attempt {}, budget {} ms)",
+                         attempt + 1, config_.discovery_timeout_ms);
         }
 
         const uint8_t idx = allocIdx();
@@ -144,12 +152,17 @@ bool Master::discoverSlaves()
         }
         if (attempt == 0) {
             TETHER_LOGW(TAG, "discoverSlaves: BRD scan got no response — "
-                         "retrying (check link/iface; ~80 s budget)");
+                         "retrying for up to {} ms (check link/iface, "
+                         "slave power, wiring)",
+                         config_.discovery_timeout_ms);
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
-    TETHER_LOGW(TAG, "discoverSlaves: BRD scan exhausted all retries — "
-                 "no slave answered the broadcast read");
+    TETHER_LOGW(TAG, "discoverSlaves: no slave answered the broadcast "
+                 "read within {} ms — giving up; the chain is "
+                 "unpowered, unwired, on a different link, or the peer "
+                 "is not running",
+                 config_.discovery_timeout_ms);
     return false;
 }
 

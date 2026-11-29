@@ -215,6 +215,15 @@ public:
         config_.preop_backoff_ms     = backoff_ms;
     }
 
+    /** Override the BRD scan wall-clock budget for discoverSlaves()
+     *  [ms].  Present slaves answer within milliseconds; this only
+     *  bounds how long a dead link is probed.  Default 2000 — raise
+     *  for slow-booting chains after power-on.
+     *  @param ms scan budget in milliseconds (0 = single attempt) */
+    void setDiscoveryTimeoutMs(uint32_t ms) {
+        config_.discovery_timeout_ms = ms;
+    }
+
     /** @return true if EtherCAT-over-UDP encapsulation is enabled. */
 #if TETHER_ENABLE_UDP_ENCAPSULATION
     bool isUdpEncapsulationEnabled() const { return config_.udp_encapsulation.enabled; }
