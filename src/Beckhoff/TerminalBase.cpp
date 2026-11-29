@@ -95,42 +95,43 @@ void TerminalBase::resolveSyncManagers() {
 #if TETHER_ENABLE_SII
     if (!info_ || !info_->sync_managers) return;
 
+    sm_inputs_.clear();
+    sm_outputs_.clear();
+
     // The SII SM category is positional: entry index == SM channel.
-    for (size_t i = 0; i < info_->sync_managers->size() && i < 4; ++i) {
+    // Process data is not restricted to SM2/SM3 — mailbox-less digital
+    // terminals commonly use SM0 (and multi-channel timestamp/oversampling
+    // terminals may use further channels).
+    for (size_t i = 0; i < info_->sync_managers->size() && i < 8; ++i) {
         const auto& sm = (*info_->sync_managers)[i];
         if (!sm.isEnabled() || sm.length == 0) continue;
-        if (sm.sm_type == SII::SM_TYPE_PROCESS_IN && !sm_in_.enabled) {
-            sm_in_.channel   = static_cast<uint8_t>(i);
-            sm_in_.phys_addr = sm.phys_start_address;
-            sm_in_.length    = sm.length;
-            sm_in_.ctrl      = std::bit_cast<uint8_t>(sm.control_register);
-            sm_in_.enabled   = true;
-        } else if (sm.sm_type == SII::SM_TYPE_PROCESS_OUT &&
-                   !sm_out_.enabled) {
-            sm_out_.channel   = static_cast<uint8_t>(i);
-            sm_out_.phys_addr = sm.phys_start_address;
-            sm_out_.length    = sm.length;
-            sm_out_.ctrl      = std::bit_cast<uint8_t>(sm.control_register);
-            sm_out_.enabled   = true;
-        }
-    }
+        const bool input  = sm.sm_type == SII::SM_TYPE_PROCESS_IN;
+        const bool output = sm.sm_type == SII::SM_TYPE_PROCESS_OUT;
+        if (!input && !output) continue;
 
-    // First PDO index assigned to each region (used for the registration
-    // record — the entry content itself is resolved by the subclass).
-    if (info_->tx_pdos) {
-        for (const auto& pdo : *info_->tx_pdos) {
-            if (pdo.sync_manager == sm_in_.channel) {
-                sm_in_.first_pdo = pdo.pdo_index;
-                break;
+        SmRegion r;
+        r.channel   = static_cast<uint8_t>(i);
+        r.phys_addr = sm.phys_start_address;
+        r.length    = sm.length;
+        r.ctrl      = std::bit_cast<uint8_t>(sm.control_register);
+        r.enabled   = true;
+
+        const auto& pdos = input ? info_->tx_pdos : info_->rx_pdos;
+        if (pdos) {
+            for (const auto& pdo : *pdos) {
+                if (pdo.sync_manager == r.channel) {
+                    r.first_pdo = pdo.pdo_index;
+                    break;
+                }
             }
         }
-    }
-    if (info_->rx_pdos) {
-        for (const auto& pdo : *info_->rx_pdos) {
-            if (pdo.sync_manager == sm_out_.channel) {
-                sm_out_.first_pdo = pdo.pdo_index;
-                break;
-            }
+
+        if (input) {
+            if (!sm_in_.enabled) sm_in_ = r;
+            sm_inputs_.push_back(r);
+        } else {
+            if (!sm_out_.enabled) sm_out_ = r;
+            sm_outputs_.push_back(r);
         }
     }
 #endif
@@ -139,20 +140,19 @@ void TerminalBase::resolveSyncManagers() {
 void TerminalBase::stageSyncManagers() {
     auto& pdo  = master_->pdoForSlave(slave_index_);
     auto* cfgs = pdo.slaveConfigs();
-    if (sm_in_.enabled) {
-        cfgs[slave_index_].sm[sm_in_.channel] =
-            PDO::SyncManagerConfig::process_input(sm_in_.phys_addr,
-                                                sm_in_.length);
-        cfgs[slave_index_].sm[sm_in_.channel].control =
-            std::bit_cast<SyncManager::SMControlReg>(sm_in_.ctrl);
-    }
-    if (sm_out_.enabled) {
-        cfgs[slave_index_].sm[sm_out_.channel] =
-            PDO::SyncManagerConfig::process_output(sm_out_.phys_addr,
-                                                 sm_out_.length);
-        cfgs[slave_index_].sm[sm_out_.channel].control =
-            std::bit_cast<SyncManager::SMControlReg>(sm_out_.ctrl);
-    }
+    auto stage = [&](const SmRegion& r, bool input) {
+        cfgs[slave_index_].sm[r.channel] = input
+            ? PDO::SyncManagerConfig::process_input(r.phys_addr, r.length)
+            : PDO::SyncManagerConfig::process_output(r.phys_addr, r.length);
+        cfgs[slave_index_].sm[r.channel].control =
+            std::bit_cast<SyncManager::SMControlReg>(r.ctrl);
+    };
+    for (const auto& r : sm_inputs_)  stage(r, true);
+    for (const auto& r : sm_outputs_) stage(r, false);
+    /* Backward compatibility for callers/tests that populate only the
+       legacy scalar regions directly. */
+    if (sm_inputs_.empty() && sm_in_.enabled)  stage(sm_in_, true);
+    if (sm_outputs_.empty() && sm_out_.enabled) stage(sm_out_, false);
 }
 
 void TerminalBase::flushSyncManagers() {
@@ -201,21 +201,35 @@ Result<> TerminalBase::enterPreOp() {
 
 Result<> TerminalBase::registerProcessData(PDO::PDOAddressMode mode) {
     auto& pdo = master_->pdoForSlave(slave_index_);
-    if (sm_in_.enabled && sm_in_.length > 0) {
-        int entry = pdo.mapping().add_txpdo(slave_index_, sm_in_.length,
-                                            sm_in_.first_pdo, mode);
+    input_entries_.clear();
+    output_entries_.clear();
+
+    /* Legacy direct-population path: synthesize the vectors from the
+       scalar regions when resolveSyncManagers() was bypassed. */
+    if (sm_inputs_.empty() && sm_in_.enabled) sm_inputs_.push_back(sm_in_);
+    if (sm_outputs_.empty() && sm_out_.enabled) sm_outputs_.push_back(sm_out_);
+
+    for (const auto& r : sm_inputs_) {
+        if (!r.enabled || r.length == 0) continue;
+        int entry = pdo.mapping().add_txpdo(slave_index_, r.length,
+                                            r.first_pdo, mode, r.channel);
         if (entry < 0) {
             return std::unexpected(Error::PdoRegistrationFailed);
         }
-        in_buf_ = { pdo.mapping().entryData(entry), sm_in_.length };
+        input_entries_.push_back(entry);
+        if (&r == &sm_inputs_.front())
+            in_buf_ = { pdo.mapping().entryData(entry), r.length };
     }
-    if (sm_out_.enabled && sm_out_.length > 0) {
-        int entry = pdo.mapping().add_rxpdo(slave_index_, sm_out_.length,
-                                            sm_out_.first_pdo, mode);
+    for (const auto& r : sm_outputs_) {
+        if (!r.enabled || r.length == 0) continue;
+        int entry = pdo.mapping().add_rxpdo(slave_index_, r.length,
+                                            r.first_pdo, mode, r.channel);
         if (entry < 0) {
             return std::unexpected(Error::PdoRegistrationFailed);
         }
-        out_buf_ = { pdo.mapping().entryDataMut(entry), sm_out_.length };
+        output_entries_.push_back(entry);
+        if (&r == &sm_outputs_.front())
+            out_buf_ = { pdo.mapping().entryDataMut(entry), r.length };
     }
     pdo.finalizeMapping(slave_index_);
     prepared_ = true;

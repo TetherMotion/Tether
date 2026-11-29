@@ -27,12 +27,15 @@
  */
 #pragma once
 
+#include "tether/ethercat/BeckhoffEsiCatalog.hpp"
+
 #include <cctype>
 #include <cstdint>
 #include <fstream>
 #include <map>
 #include <sstream>
 #include <string>
+#include <cstring>
 #include <vector>
 
 namespace tether::ethercat::beckhoff {
@@ -170,6 +173,31 @@ inline const FleetModuleType* fleetModuleType(const std::string& name) {
     return nullptr;
 }
 
+namespace esi = ::EtherCAT::Beckhoff::Esi;
+
+struct EsiChannelLayout {
+    uint16_t txBytes = 0, rxBytes = 0;
+    uint8_t di = 0, dout = 0, ai = 0, ao = 0;
+};
+
+inline EsiChannelLayout esiChannelLayout(const esi::DeviceDef& d) {
+    EsiChannelLayout r;
+    for (uint8_t ch = 0; ch < d.sm_count && ch < 8; ++ch) {
+        if (d.sm[ch].type == 3) r.rxBytes += d.sm[ch].length;
+        if (d.sm[ch].type == 4) r.txBytes += d.sm[ch].length;
+    }
+    for (uint16_t i = 0; i < d.entry_count; ++i) {
+        const auto& e = esi::kEntries[d.first_entry + i];
+        if (e.bit_length == 1 && std::strcmp(e.name, "Input") == 0 && e.tx) ++r.di;
+        if (e.bit_length == 1 && std::strcmp(e.name, "Output") == 0 && !e.tx) ++r.dout;
+        if (e.bit_length == 16 && std::strcmp(e.name, "Value") == 0 && e.tx) ++r.ai;
+        if (e.bit_length == 16 && !e.tx &&
+            (std::strcmp(e.name, "Analog output") == 0 ||
+             std::strcmp(e.name, "Output") == 0)) ++r.ao;
+    }
+    return r;
+}
+
 inline std::string lowerStr(std::string s) {
     for (auto& c : s)
         c = (char)std::tolower((unsigned char)c);
@@ -231,10 +259,13 @@ fleetInfosFromText(const std::string& text, std::string* err = nullptr) {
         std::string upper = word;
         for (auto& c : upper) c = (char)std::toupper((unsigned char)c);
         const FleetModuleType* t = fleetModuleType(upper);
-        if (!t)
+        const esi::DeviceDef* ed = t ? esi::findByProduct(t->product)
+                                     : esi::findByPart(upper.c_str());
+        if (!ed)
             return fail("fleet: unknown module type '" + word + "'");
-        std::string base = std::string(t->name) + ".c" +
-                           std::to_string(coupler);
+        const EsiChannelLayout lay = esiChannelLayout(*ed);
+        const std::string part = ed->part;
+        std::string base = part + ".c" + std::to_string(coupler);
         std::string baseLower = lowerStr(base);
         int occ = ++seen[baseLower];
         FleetSlaveInfo mi;
@@ -243,16 +274,21 @@ fleetInfosFromText(const std::string& text, std::string* err = nullptr) {
         mi.coupler     = coupler;
         mi.key         = occ == 1 ? baseLower : baseLower + "." +
                                   std::to_string(occ);
-        mi.name        = std::string(t->name) + " (EK1100 #" +
+        mi.name        = part + " (EK1100 #" +
                          std::to_string(coupler) + ")";
         mi.vendorId    = ids::kVendor;
-        mi.productCode = t->product;
-        mi.diSize      = t->diBytes();
-        mi.doSize      = t->doBytes();
-        mi.aiSize      = static_cast<uint16_t>(t->ai * 2);
-        mi.aoSize      = static_cast<uint16_t>(t->ao * 2);
-        mi.txSize      = static_cast<uint16_t>(mi.diSize + mi.aiSize);
-        mi.rxSize      = static_cast<uint16_t>(mi.doSize + mi.aoSize);
+        mi.productCode = ed->product_code;
+        /* di/do/ai/ao sizes are the simple simulation channel abstraction
+           used by the Tether-IO control surface.  tx/rx are the real
+           ESI process-image byte spans and intentionally need not equal
+           di+ai or do+ao (status, padding, CRC, and multi-SM holes are
+           part of the real image). */
+        mi.diSize      = static_cast<uint16_t>((lay.di + 7) / 8);
+        mi.doSize      = static_cast<uint16_t>((lay.dout + 7) / 8);
+        mi.aiSize      = static_cast<uint16_t>(lay.ai * 2);
+        mi.aoSize      = static_cast<uint16_t>(lay.ao * 2);
+        mi.txSize      = lay.txBytes;
+        mi.rxSize      = lay.rxBytes;
         mi.diOff       = 0;
         mi.aiOff       = mi.diSize;
         mi.doOff       = 0;
@@ -298,12 +334,9 @@ struct FleetScanResult {
 
 /// Catalog module whose Beckhoff product code matches @p product,
 /// or nullptr (EK1100 and non-catalog parts never match).
-inline const FleetModuleType* fleetModuleForProduct(uint32_t product) {
-    size_t n = 0;
-    const FleetModuleType* t = fleetModuleCatalog(n);
-    for (size_t i = 0; i < n; ++i)
-        if (t[i].product == product) return &t[i];
-    return nullptr;
+inline const esi::DeviceDef* fleetModuleForProduct(uint32_t product) {
+    const auto* d = esi::findByProduct(product);
+    return (d && d->entry_count != 0) ? d : nullptr;
 }
 
 /// True when @p product is the EK1100 coupler identity.
@@ -328,8 +361,8 @@ inline FleetScanResult fleetTextFromScan(
             ++r.couplers;
             continue;
         }
-        if (const FleetModuleType* t = fleetModuleForProduct(s.product)) {
-            r.text += t->name;
+        if (const esi::DeviceDef* t = fleetModuleForProduct(s.product)) {
+            r.text += t->part;
             r.text += '\n';
             ++r.modules;
             continue;

@@ -1429,6 +1429,7 @@ gtest_discover_tests(tether_ethercat_master_tests PROPERTIES TIMEOUT ${TETHER_TE
 if(TARGET tether_ethercat_slave)
 tether_add_test_executable(tether_ethercat_beckhoff_fleet_tests
     ethercat/test_beckhoff_fleet.cpp
+    ethercat/test_beckhoff_esi_catalog.cpp
 )
 
 target_include_directories(tether_ethercat_beckhoff_fleet_tests PRIVATE

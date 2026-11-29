@@ -493,6 +493,7 @@ public:
      * @return Pointer to the process-data RAM region (from 0x1000)
      */
     const uint8_t* getProcessDataRAM() const { return processDataRAM_.data(); }
+    uint8_t* getProcessDataRAM() { return processDataRAM_.data(); }
     
 private:
     // ========================================================================

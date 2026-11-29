@@ -110,28 +110,42 @@ bool PDOManager::finalizeMapping(uint16_t slave_index) {
     size_t rxpdo_count = 0;
     size_t txpdo_count = 0;
 
+    // Legacy entries (sync_manager == 0xff) keep Tether's historic
+    // SM2/SM3 packing.  Entries carrying an explicit SII channel are
+    // packed independently inside that channel: digital Beckhoff
+    // terminals use SM0/SM1 for process data, and multi-region terminals
+    // may use additional channels.  Registration order within one
+    // channel is the PDO assignment order.
+    uint16_t rx_used[8] = {};
+    uint16_t tx_used[8] = {};
+
     for (size_t i = 0; i < mapping_.entry_count(); i++) {
         PDO::PDOEntry* entry = mapping_.get_entry_mut(i);
         if (!entry || entry->slave_index != slave_index) continue;
 
-        if (entry->direction == PDO::PDODirection::RxPDO) {
-            entry->physical_offset = sm2_addr + total_rxpdo_size;
+        const bool rx = entry->direction == PDO::PDODirection::RxPDO;
+        uint8_t ch = entry->sync_manager;
+        if (ch == 0xff) ch = rx ? 2 : 3;
+        if (ch >= 8) {
+            TETHER_LOGE(TAG, "  [PDO] entry {}: invalid sync-manager channel {}",
+                        i, ch);
+            continue;
+        }
+        uint16_t& used = rx ? rx_used[ch] : tx_used[ch];
+        entry->physical_offset = cfg.sm[ch].phys_start_addr + used;
+        used += entry->data_size;
+        if (rx) {
             total_rxpdo_size += entry->data_size;
             rxpdo_count++;
-            if (rxPDODebug(slave_index)) {
-                TETHER_LOGI(TAG, "  [RxPDO-DEBUG] Entry {}: slave={} offset=0x{:04x} size={} buf={:p} pdo=0x{:04x}",
-                            i, slave_index, entry->physical_offset, entry->data_size,
-                            static_cast<const void*>(entry->storage), entry->pdo_index);
-            }
         } else {
-            entry->physical_offset = sm3_addr + total_txpdo_size;
             total_txpdo_size += entry->data_size;
             txpdo_count++;
-            if (txPDODebug(slave_index)) {
-                TETHER_LOGI(TAG, "  [TxPDO-DEBUG] Entry {}: slave={} offset=0x{:04x} size={} buf={:p} pdo=0x{:04x}",
-                            i, slave_index, entry->physical_offset, entry->data_size,
-                            static_cast<const void*>(entry->storage), entry->pdo_index);
-            }
+        }
+        if ((rx && rxPDODebug(slave_index)) || (!rx && txPDODebug(slave_index))) {
+            TETHER_LOGI(TAG, "  [{}-DEBUG] Entry {}: slave={} sm={} offset=0x{:04x} size={} buf={:p} pdo=0x{:04x}",
+                        rx ? "RxPDO" : "TxPDO",
+                        i, slave_index, ch, entry->physical_offset, entry->data_size,
+                        static_cast<const void*>(entry->storage), entry->pdo_index);
         }
     }
 
@@ -140,14 +154,14 @@ bool PDOManager::finalizeMapping(uint16_t slave_index) {
                     slavePrefix(slave_index).c_str(), rxpdo_count, total_rxpdo_size, txpdo_count, total_txpdo_size);
     }
 
-    if (total_rxpdo_size > 0 && cfg.sm[2].type != PDO::SyncManagerType::Unused) {
-        cfg.sm[2].length = total_rxpdo_size;
-        cfg.rxpdo_size   = total_rxpdo_size;
+    for (uint8_t ch = 0; ch < 8; ++ch) {
+        if (rx_used[ch] > 0 && cfg.sm[ch].type != PDO::SyncManagerType::Unused)
+            cfg.sm[ch].length = rx_used[ch];
+        if (tx_used[ch] > 0 && cfg.sm[ch].type != PDO::SyncManagerType::Unused)
+            cfg.sm[ch].length = tx_used[ch];
     }
-    if (total_txpdo_size > 0 && cfg.sm[3].type != PDO::SyncManagerType::Unused) {
-        cfg.sm[3].length = total_txpdo_size;
-        cfg.txpdo_size   = total_txpdo_size;
-    }
+    if (total_rxpdo_size > 0) cfg.rxpdo_size = total_rxpdo_size;
+    if (total_txpdo_size > 0) cfg.txpdo_size = total_txpdo_size;
     return true;
 }
 

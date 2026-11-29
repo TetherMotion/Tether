@@ -222,8 +222,18 @@ protected:
     std::span<const uint8_t> in_buf_; /**< SM3 process image */
     std::span<uint8_t>       out_buf_; /**< SM2 process image */
 
-    SmRegion sm_in_; /**< process-input region (SM3 normally) */
-    SmRegion sm_out_; /**< process-output region (SM2 normally) */
+    SmRegion sm_in_; /**< first process-input region (SM3 normally) */
+    SmRegion sm_out_; /**< first process-output region (SM2 normally) */
+
+    /** Every enabled process-data region.  The scalar sm_in_/sm_out_
+        members alias the first element for the overwhelmingly common
+        one-region-per-direction terminals; digital and multi-region
+        terminals can use SM0/SM1 and channels beyond SM3. */
+    std::vector<SmRegion> sm_inputs_;
+    std::vector<SmRegion> sm_outputs_;
+    /** PDOMapping entry index per region, same ordering as sm_inputs_/sm_outputs_. */
+    std::vector<int> input_entries_;
+    std::vector<int> output_entries_;
 
     bool     prepared_      = false;  // PDO buffers registered (any mode)
     bool     configured_    = false;  // reached SAFE-OP

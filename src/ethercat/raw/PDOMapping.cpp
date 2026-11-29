@@ -18,7 +18,8 @@ static const char* TAG = "ec_pdo_mgr";
 namespace PDO {
 
 int PDOMapping::add_rxpdo(uint16_t slave_index, uint16_t size,
-                          uint16_t pdo_index, PDOAddressMode mode) {
+                          uint16_t pdo_index, PDOAddressMode mode,
+                          uint8_t sync_manager) {
     if (m_entry_count >= kMaxPDOEntries) {
         TETHER_LOGE(TAG,
             "Tether internal PDO entry limit reached ({} entries). This is a Tether limit, "
@@ -43,6 +44,7 @@ int PDOMapping::add_rxpdo(uint16_t slave_index, uint16_t size,
     std::memset(e.storage, 0, sizeof(e.storage));
     e.data_size    = size;
     e.pdo_index    = pdo_index;
+    e.sync_manager = sync_manager;
     e.enabled      = true;
     e.error_count  = 0;
     e.success_count= 0;
@@ -57,7 +59,8 @@ int PDOMapping::add_rxpdo(uint16_t slave_index, uint16_t size,
 }
 
 int PDOMapping::add_txpdo(uint16_t slave_index, uint16_t size,
-                          uint16_t pdo_index, PDOAddressMode mode) {
+                          uint16_t pdo_index, PDOAddressMode mode,
+                          uint8_t sync_manager) {
     if (m_entry_count >= kMaxPDOEntries) {
         TETHER_LOGE(TAG,
             "Tether internal PDO entry limit reached ({} entries). This is a Tether limit, "
@@ -82,6 +85,7 @@ int PDOMapping::add_txpdo(uint16_t slave_index, uint16_t size,
     std::memset(e.storage, 0, sizeof(e.storage));
     e.data_size    = size;
     e.pdo_index    = pdo_index;
+    e.sync_manager = sync_manager;
     e.enabled      = true;
     e.error_count  = 0;
     e.success_count= 0;

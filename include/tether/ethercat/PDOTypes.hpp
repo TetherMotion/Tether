@@ -170,6 +170,13 @@ struct PDOEntry {
     uint16_t data_size;
 
     uint16_t pdo_index;
+    /**
+     * Sync-manager channel this entry belongs to (0xff = legacy
+     * direction default: SM2 for RxPDO, SM3 for TxPDO).  Beckhoff
+     * digital terminals use SM0/SM1 for process data; complex terminals
+     * may use additional process-data channels.
+     */
+    uint8_t        sync_manager{0xff};
 
     bool     enabled;
     /**
@@ -224,7 +231,7 @@ struct SlaveConfig {
     uint32_t vendor_id;
     uint32_t product_code;
 
-    SyncManagerConfig sm[4];
+    SyncManagerConfig sm[8];
 
     uint16_t rxpdo_size;
     uint16_t txpdo_size;

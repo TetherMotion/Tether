@@ -29,6 +29,7 @@
 #pragma once
 
 #include <tether/ethercat/BeckhoffFleet.hpp>
+#include <tether/ethercat/BeckhoffEsiCatalog.hpp>
 
 #include "slave/profiles/CiA401Slave.hpp"
 #include "slave/mailbox/IMailboxHandler.hpp"
@@ -78,6 +79,7 @@ inline EtherCAT::slave::CiA401SlaveConfig moduleConfig(
     c.digitalOutputs8  = do8;
     c.analogInputs     = ai;
     c.analogOutputs    = ao;
+    c.esiDevice        = EtherCAT::Beckhoff::Esi::findByProduct(inf.productCode);
     c.supportsDC       = true;
     c.defaultCycleTime = 1000000;  // 1 ms
     return c;
