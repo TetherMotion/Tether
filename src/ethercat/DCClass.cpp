@@ -706,6 +706,16 @@ bool EtherCATDC::writeRegister(uint16_t slave_index, DCRegisters reg, const void
 }
 
 
+// Effective SYNC0 cycle time for a slave: per-slave override when present,
+// otherwise the global sync0_cycle_time_ns.
+static uint32_t sync0CycleFor(const EtherCAT::DCConfig& cfg, uint16_t slave_index)
+{
+    const auto it = cfg.sync0_cycle_time_ns_overrides.find(slave_index);
+    return it != cfg.sync0_cycle_time_ns_overrides.end()
+               ? it->second
+               : cfg.sync0_cycle_time_ns;
+}
+
 // Program the SYNC0 start time of a single slave. Called BEFORE the
 // sync unit is activated so the ESC never generates SYNC pulses from a
 // stale start time, and so configuring one slave never rewrites the
@@ -714,6 +724,8 @@ bool EtherCATDC::updateSyncStartTime(uint16_t slave_index) {
     if (slave_index >= slave_count_ || !slaves_[slave_index].dc_supported) {
         return false;
     }
+
+    const uint32_t sync0_cycle_ns = sync0CycleFor(config_, slave_index);
 
     // Read the slave's current local DC System Time
     uint8_t sysTime[8] = {0};
@@ -729,12 +741,12 @@ bool EtherCATDC::updateSyncStartTime(uint16_t slave_index) {
     }
 
     // Set start time = current slave time + 10 cycle times (well in the future)
-    uint64_t start_time = slave_time + config_.sync0_cycle_time_ns * 10;
+    uint64_t start_time = slave_time + static_cast<uint64_t>(sync0_cycle_ns) * 10;
 
     // Align to cycle boundary
-    if (config_.sync0_cycle_time_ns > 0) {
-        start_time = ((start_time / config_.sync0_cycle_time_ns) + 1)
-                     * config_.sync0_cycle_time_ns;
+    if (sync0_cycle_ns > 0) {
+        start_time = ((start_time / sync0_cycle_ns) + 1)
+                     * sync0_cycle_ns;
     }
 
     // Apply SYNC0 shift (offset from cycle boundary)
@@ -772,10 +784,11 @@ bool EtherCATDC::configureSyncSignals(uint16_t slave_index) {
 
     // Build sync activation register value from config flags
     uint8_t sync_act = DC_SYNCACT_ENA | DC_SYNCACT_AUTO_ACT;
-    if (config_.enable_sync0 && config_.sync0_cycle_time_ns > 0) {
+    const uint32_t sync0_cycle_ns = sync0CycleFor(config_, slave_index);
+    if (config_.enable_sync0 && sync0_cycle_ns > 0) {
         sync_act |= DC_SYNCACT_SYNC0_ENA;
-        // Write SYNC0 cycle time
-        uint32_t cycle0_le = host_to_le32(config_.sync0_cycle_time_ns);
+        // Write SYNC0 cycle time (per-slave override when configured)
+        uint32_t cycle0_le = host_to_le32(sync0_cycle_ns);
         transport_.writeRegister(slave_index, toUInt16(DCRegisters::DCCycle0),
                                   &cycle0_le, sizeof(cycle0_le), 200);
     }

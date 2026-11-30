@@ -13,6 +13,7 @@
 
 #include <cstdint>
 #include <cstddef>
+#include <map>
 #include <vector>
 #include <atomic>
 #include <memory>
@@ -70,6 +71,11 @@ struct DCConfig {
     /// All other DC-capable slaves get SYNC signals as normal.
     /// Empty by default (all slaves enabled).
     std::vector<uint16_t> sync_disabled_slaves;
+    /// Per-slave SYNC0 cycle time overrides (nanoseconds).  Slaves not
+    /// listed here use sync0_cycle_time_ns.  Needed on mixed buses where
+    /// e.g. an AS715N requires SYNC0 at the 1 ms PDO rate while other
+    /// drives run a longer, jitter-tolerant cycle.
+    std::map<uint16_t, uint32_t> sync0_cycle_time_ns_overrides;
 
     static DCConfig defaults() {
         return DCConfig{
@@ -80,7 +86,8 @@ struct DCConfig {
             .sync0_shift_ns = 0,
             .enable_sync0 = true,
             .enable_sync1 = false,
-            .sync_disabled_slaves = {}
+            .sync_disabled_slaves = {},
+            .sync0_cycle_time_ns_overrides = {}
         };
     }
 };
