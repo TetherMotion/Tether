@@ -26,8 +26,8 @@
 #pragma once
 
 #include <Eigen/Dense>
-#include <Eigen/Eigenvalues>
 #include <Eigen/Geometry>
+#include <Eigen/SVD>
 
 #include <array>
 #include <cmath>
@@ -212,6 +212,23 @@ public:
         return jacobian(q.data());
     }
 
+    /**
+     * @brief Smallest singular value of the tool Jacobian — the
+     *        manipulability margin (→ 0 at a kinematic singularity).
+     *
+     * σ_min of the 6×n geometric Jacobian at the tool origin. Planner-
+     * side feasibility bound: a nominal whose IK solution sits below
+     * a σ floor cannot be held without the damped-servo stretch.
+     */
+    double sigmaMin(const double* q) const {
+        const Eigen::JacobiSVD<Eigen::MatrixXd> svd(jacobian(q));
+        const auto& sv = svd.singularValues();
+        return sv.size() ? sv(sv.size() - 1) : 0.0;
+    }
+    double sigmaMin(const Eigen::VectorXd& q) const {
+        return sigmaMin(q.data());
+    }
+
     /// Damping used for the nullspace projector N = I − J⁺J in the
     /// posture pulls. Deliberately tiny and independent of the solver
     /// damping: the projector is bounded (eigenvalues ∈ [0,1]) for any
@@ -292,19 +309,6 @@ public:
                 eps;
         }
         return g;
-    }
-
-    /**
-     * @brief Smallest singular value of jacobian(q) — the mobility
-     * metric used to gate planner output: how much task-space motion
-     * the worst direction still produces per unit joint motion.
-     * ~0 means the arm is at (or beyond) its workspace boundary.
-     */
-    double sigmaMin(const double* q) const {
-        const Eigen::MatrixXd J = jacobian(q);
-        Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> es(
-            J * J.transpose());
-        return std::sqrt(std::max(es.eigenvalues()[0], 0.0));
     }
 
     struct IKOptions {
