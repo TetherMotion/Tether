@@ -72,6 +72,28 @@ hanging-node constraints force agreement on shared faces, but
 gradients jump. Linear reproduction across hanging nodes is exact in
 tests ($\sim10^{-15}$).
 
+## Batch objective evaluation
+
+Refinement, inflation, and conservativeness scanning accept an optional
+`BatchScalarFunction<Dim>` alongside the scalar objective. The scalar
+function remains the semantic reference; the batch contract is simply
+`values[i] == f(points[i])` for a set of mutually independent points.
+Batching is structural, not approximate:
+
+- refinement primes vertex/probe positions in groups, still deduplicated
+  by exact integer lattice coordinates;
+- inflation deduplicates lattice seeds bit-exactly across cells, then
+  advances every per-cell Nelder-Mead simplex with the same branch rules
+  as the scalar implementation while evaluating independent simplex
+  points of all cells together;
+- scans evaluate their deterministic random sample stream in one batch.
+
+No mesh decision is made by a backend-specific approximate rule. The
+bitwise scalar-equivalence tests in `test_octree_batch.cpp` pin the
+scheduling invariance: with a scalar-equivalent batch implementation,
+refinement topology, inflated vertex values, scan reports, and feedback
+locations are bit-identical.
+
 ## Refinement, inflation, validation
 
 Same architecture as [RefinementValidation](RefinementValidation.md),

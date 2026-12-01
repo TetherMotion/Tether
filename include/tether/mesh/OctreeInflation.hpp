@@ -17,9 +17,17 @@
  * Per-cell maxima of a smooth function are found by lattice sampling
  * plus Nelder-Mead polishing — pure sampling systematically misses
  * oscillatory extrema (the lattice whack-a-mole failure mode).
+ *
+ * Expensive objectives can optionally be evaluated through a
+ * BatchScalarFunction. The batched Nelder-Mead driver advances every
+ * leaf-cell simplex independently but evaluates the independent points
+ * of all cells together. Each cell follows the same branch decisions as
+ * the scalar implementation, so batching changes evaluation scheduling,
+ * not the mathematical construction.
  */
 #pragma once
 
+#include "BatchScalarFunction.hpp"
 #include "OctreeGrid.hpp"
 
 #include <array>
@@ -56,10 +64,8 @@ template <int Dim>
 class BitExactMemo {
 public:
     using Key = std::array<uint64_t, Dim>;
-    explicit BitExactMemo(std::function<double(const VecD<Dim>&)> f)
-        : m_f(std::move(f)) {}
 
-    double operator()(const VecD<Dim>& x) {
+    static Key keyOf(const VecD<Dim>& x) {
         Key key;
         for (int d = 0; d < Dim; ++d) {
             uint64_t bits = 0;
@@ -68,6 +74,14 @@ public:
             std::memcpy(&bits, &v, sizeof(bits));
             key[static_cast<size_t>(d)] = bits;
         }
+        return key;
+    }
+
+    explicit BitExactMemo(std::function<double(const VecD<Dim>&)> f)
+        : m_f(std::move(f)) {}
+
+    double operator()(const VecD<Dim>& x) {
+        const Key key = keyOf(x);
         const auto it = m_cache.find(key);
         if (it != m_cache.end()) {
             ++m_hits;
@@ -77,6 +91,24 @@ public:
         m_cache.emplace(key, value);
         ++m_misses;
         return value;
+    }
+
+    /// Lookup without evaluating. Intended for batch frontends that
+    /// deduplicate misses before sending them to a vectorized backend.
+    bool lookup(const VecD<Dim>& x, double& value) const {
+        const auto it = m_cache.find(keyOf(x));
+        if (it == m_cache.end())
+            return false;
+        value = it->second;
+        return true;
+    }
+
+    /// Insert a value already evaluated externally. This is counted as a
+    /// miss because it represents one real objective evaluation, even
+    /// though the evaluation did not enter through operator().
+    void insertEvaluated(const VecD<Dim>& x, double value) {
+        m_cache[keyOf(x)] = value;
+        ++m_misses;
     }
 
     uint64_t hits() const { return m_hits; }
@@ -99,6 +131,9 @@ struct OctreeInflationConfig {
     int nelderMeadIters = 60;
     double marginRel = 0.0;    ///< additional relative safety margin
     double marginAbs = 0.0;    ///< additional absolute safety margin
+    /// Optional vectorized objective. It must implement the same
+    /// mathematical function as the scalar argument of inflateOctree.
+    BatchScalarFunction<Dim> batch;
 };
 
 namespace detail {
@@ -194,6 +229,352 @@ double maximizeOnBox(const std::function<double(const VecD<Dim>&)>& f,
     return out;
 }
 
+/**
+ * Batched counterpart of maximizeOnBox for a vector of independent boxes.
+ * Every box owns one simplex. All reflection points (and then all
+ * expansion/contraction/shrink points) are evaluated together, but each
+ * simplex applies exactly the same branch conditions as the scalar
+ * implementation above. There is deliberately no cross-cell adaptation:
+ * the result for cell i must be independent of which other cells are in
+ * the batch.
+ */
+template <int Dim>
+std::vector<double> maximizeOnBoxesBatched(
+    const BatchScalarFunction<Dim>& batch,
+    const std::vector<VecD<Dim>>& lo,
+    const std::vector<VecD<Dim>>& hi,
+    const std::vector<std::vector<std::pair<VecD<Dim>, double>>>& seeds,
+    int iters) {
+    if (!batch)
+        throw std::invalid_argument("maximizeOnBoxesBatched: empty batch objective");
+    const size_t n = lo.size();
+    if (hi.size() != n || seeds.size() != n)
+        throw std::invalid_argument("maximizeOnBoxesBatched: input size mismatch");
+    constexpr int NV = Dim + 1;
+
+    auto evaluate = [&](const std::vector<VecD<Dim>>& points,
+                        std::vector<double>& values) {
+        if (points.empty()) {
+            values.clear();
+            return;
+        }
+        batch(points, values);
+        if (values.size() != points.size())
+            throw std::runtime_error(
+                "maximizeOnBoxesBatched: batch implementation returned wrong result size");
+    };
+
+    struct State {
+        std::array<VecD<Dim>, NV> sx;
+        std::array<double, NV> sv;
+    };
+    std::vector<State> states(n);
+
+    // Initial simplex around the best pre-evaluated seed for every cell.
+    std::vector<VecD<Dim>> initialPoints;
+    initialPoints.reserve(n * NV);
+    for (size_t cell = 0; cell < n; ++cell) {
+        if (seeds[cell].empty())
+            throw std::invalid_argument("maximizeOnBoxesBatched: empty seed set");
+        auto clip = [&](VecD<Dim> x) {
+            for (int d = 0; d < Dim; ++d)
+                x[d] = std::min(hi[cell][d], std::max(lo[cell][d], x[d]));
+            return x;
+        };
+        VecD<Dim> best;
+        double bestV = -1e300;
+        for (const auto& s : seeds[cell]) {
+            if (s.second > bestV) {
+                bestV = s.second;
+                best = s.first;
+            }
+        }
+        State& st = states[cell];
+        st.sx[0] = best;
+        for (int d = 0; d < Dim; ++d) {
+            st.sx[d + 1] = best;
+            st.sx[d + 1][d] += 0.05 * (hi[cell][d] - lo[cell][d]);
+            st.sx[d + 1] = clip(st.sx[d + 1]);
+        }
+        for (int i = 0; i < NV; ++i)
+            initialPoints.push_back(st.sx[i]);
+    }
+    std::vector<double> initialValues;
+    evaluate(initialPoints, initialValues);
+    for (size_t cell = 0; cell < n; ++cell)
+        for (int i = 0; i < NV; ++i)
+            states[cell].sv[i] = initialValues[cell * NV + static_cast<size_t>(i)];
+
+    struct StepInfo {
+        std::array<int, NV> ord{};
+        int worst = 0;
+        int secondWorst = 0;
+        int best = 0;
+        VecD<Dim> centroid = VecD<Dim>::Zero();
+        VecD<Dim> reflected = VecD<Dim>::Zero();
+    };
+
+    for (int iter = 0; iter < iters; ++iter) {
+        std::vector<StepInfo> steps(n);
+        std::vector<VecD<Dim>> reflectionPoints;
+        reflectionPoints.reserve(n);
+
+        for (size_t cell = 0; cell < n; ++cell) {
+            State& st = states[cell];
+            StepInfo& step = steps[cell];
+            for (int i = 0; i < NV; ++i)
+                step.ord[static_cast<size_t>(i)] = i;
+            std::sort(step.ord.begin(), step.ord.end(),
+                      [&](int a, int b) { return st.sv[a] < st.sv[b]; });
+            step.worst = step.ord[0];
+            step.secondWorst = step.ord[NV - 2];
+            step.best = step.ord[NV - 1];
+
+            step.centroid = VecD<Dim>::Zero();
+            for (int i = 1; i < NV; ++i)
+                step.centroid += st.sx[step.ord[static_cast<size_t>(i)]];
+            step.centroid /= Dim;
+
+            auto clip = [&](VecD<Dim> x) {
+                for (int d = 0; d < Dim; ++d)
+                    x[d] = std::min(hi[cell][d], std::max(lo[cell][d], x[d]));
+                return x;
+            };
+            step.reflected = clip(step.centroid + (step.centroid - st.sx[step.worst]));
+            reflectionPoints.push_back(step.reflected);
+        }
+
+        std::vector<double> reflectionValues;
+        evaluate(reflectionPoints, reflectionValues);
+
+        struct SecondaryEval {
+            int cell;
+            bool expansion;
+            VecD<Dim> point;
+            VecD<Dim> reflected;
+            double reflectionValue;
+        };
+        std::vector<SecondaryEval> secondary;
+        secondary.reserve(n);
+
+        for (size_t cell = 0; cell < n; ++cell) {
+            State& st = states[cell];
+            const StepInfo& step = steps[cell];
+            const double vr = reflectionValues[cell];
+            auto clip = [&](VecD<Dim> x) {
+                for (int d = 0; d < Dim; ++d)
+                    x[d] = std::min(hi[cell][d], std::max(lo[cell][d], x[d]));
+                return x;
+            };
+            if (vr > st.sv[step.best]) {
+                const VecD<Dim> expanded = clip(
+                    step.centroid + 2.0 * (step.reflected - step.centroid));
+                secondary.push_back({static_cast<int>(cell), true, expanded,
+                                     step.reflected, vr});
+            } else if (vr > st.sv[step.secondWorst]) {
+                st.sx[step.worst] = step.reflected;
+                st.sv[step.worst] = vr;
+            } else {
+                const VecD<Dim> contracted = clip(
+                    step.centroid + 0.5 * (st.sx[step.worst] - step.centroid));
+                secondary.push_back({static_cast<int>(cell), false, contracted,
+                                     step.reflected, vr});
+            }
+        }
+
+        std::vector<VecD<Dim>> secondaryPoints;
+        secondaryPoints.reserve(secondary.size());
+        for (const auto& s : secondary)
+            secondaryPoints.push_back(s.point);
+        std::vector<double> secondaryValues;
+        evaluate(secondaryPoints, secondaryValues);
+
+        std::vector<int> shrinkCells;
+        for (size_t k = 0; k < secondary.size(); ++k) {
+            const auto& se = secondary[k];
+            State& st = states[static_cast<size_t>(se.cell)];
+            const StepInfo& step = steps[static_cast<size_t>(se.cell)];
+            const double value = secondaryValues[k];
+            if (se.expansion) {
+                if (value > se.reflectionValue) {
+                    st.sx[step.worst] = se.point;
+                    st.sv[step.worst] = value;
+                } else {
+                    st.sx[step.worst] = se.reflected;
+                    st.sv[step.worst] = se.reflectionValue;
+                }
+            } else {
+                if (value > st.sv[step.worst]) {
+                    st.sx[step.worst] = se.point;
+                    st.sv[step.worst] = value;
+                } else {
+                    shrinkCells.push_back(se.cell);
+                }
+            }
+        }
+
+        if (!shrinkCells.empty()) {
+            struct Rewrite {
+                int cell;
+                int vertex;
+            };
+            std::vector<Rewrite> rewrites;
+            std::vector<VecD<Dim>> shrinkPoints;
+            for (int cellIndex : shrinkCells) {
+                const size_t cell = static_cast<size_t>(cellIndex);
+                State& st = states[cell];
+                const StepInfo& step = steps[cell];
+                auto clip = [&](VecD<Dim> x) {
+                    for (int d = 0; d < Dim; ++d)
+                        x[d] = std::min(hi[cell][d], std::max(lo[cell][d], x[d]));
+                    return x;
+                };
+                for (int i = 0; i < NV; ++i) {
+                    const int idx = step.ord[static_cast<size_t>(i)];
+                    if (idx == step.best)
+                        continue;
+                    const VecD<Dim> p = clip(
+                        st.sx[step.best] + 0.5 * (st.sx[idx] - st.sx[step.best]));
+                    shrinkPoints.push_back(p);
+                    rewrites.push_back({cellIndex, idx});
+                }
+            }
+            std::vector<double> shrinkValues;
+            evaluate(shrinkPoints, shrinkValues);
+            for (size_t k = 0; k < rewrites.size(); ++k) {
+                states[static_cast<size_t>(rewrites[k].cell)].sx[rewrites[k].vertex] =
+                    shrinkPoints[k];
+                states[static_cast<size_t>(rewrites[k].cell)].sv[rewrites[k].vertex] =
+                    shrinkValues[k];
+            }
+        }
+    }
+
+    std::vector<double> out(n, -1e300);
+    for (size_t cell = 0; cell < n; ++cell)
+        for (int i = 0; i < NV; ++i)
+            out[cell] = std::max(out[cell], states[cell].sv[i]);
+    return out;
+}
+
+} // namespace detail
+
+namespace detail {
+
+template <int Dim>
+void inflateOctreeBatched(OctreeGrid<Dim>& grid,
+                          const BatchScalarFunction<Dim>& batch,
+                          const OctreeInflationConfig<Dim>& cfg) {
+    using Coord = typename OctreeGrid<Dim>::Coord;
+    constexpr int NC = OctreeGrid<Dim>::NC;
+    const std::vector<int> leaves = grid.leaves();
+    const size_t leafCount = leaves.size();
+
+    // First pass: enumerate every lattice seed and deduplicate bit-exactly
+    // across cells before evaluating anything. Positions are regenerated
+    // in the identical arithmetic order in the second pass, so the same
+    // bit keys are produced without storing one copy per cell.
+    std::vector<VecD<Dim>> uniqueSeedPoints;
+    std::map<typename BitExactMemo<Dim>::Key, size_t> uniqueSeedIndex;
+    const int ns = cfg.latticeSamples;
+    if (ns < 1)
+        throw std::invalid_argument("inflateOctree: latticeSamples must be >= 1");
+    const int seedsPerCell = [&] {
+        int t = 1;
+        for (int d = 0; d < Dim; ++d)
+            t *= (ns + 1);
+        return t;
+    }();
+
+    auto cellBox = [&](int cell, VecD<Dim>& lo, VecD<Dim>& hi) {
+        const auto& c = grid.cells()[cell];
+        lo = grid.position(c.min);
+        Coord cornerMax = c.min;
+        for (int d = 0; d < Dim; ++d)
+            cornerMax[d] += c.size;
+        hi = grid.position(cornerMax);
+    };
+
+    for (int cell : leaves) {
+        VecD<Dim> lo, hi;
+        cellBox(cell, lo, hi);
+        for (int t = 0; t < seedsPerCell; ++t) {
+            int rem = t;
+            VecD<Dim> p;
+            for (int d = 0; d < Dim; ++d) {
+                const int k = rem % (ns + 1);
+                rem /= (ns + 1);
+                p[d] = lo[d] + (hi[d] - lo[d]) * double(k) / double(ns);
+            }
+            const auto key = BitExactMemo<Dim>::keyOf(p);
+            if (uniqueSeedIndex.emplace(key, uniqueSeedPoints.size()).second)
+                uniqueSeedPoints.push_back(p);
+        }
+    }
+
+    std::vector<double> uniqueSeedValues;
+    if (!uniqueSeedPoints.empty()) {
+        batch(uniqueSeedPoints, uniqueSeedValues);
+        if (uniqueSeedValues.size() != uniqueSeedPoints.size())
+            throw std::runtime_error(
+                "inflateOctreeBatched: batch implementation returned wrong result size");
+    }
+
+    std::vector<VecD<Dim>> lo(leafCount), hi(leafCount);
+    std::vector<std::vector<std::pair<VecD<Dim>, double>>> seeds(leafCount);
+    std::vector<double> seedMax(leafCount, -1e300);
+    for (size_t li = 0; li < leafCount; ++li) {
+        cellBox(leaves[li], lo[li], hi[li]);
+        seeds[li].reserve(static_cast<size_t>(seedsPerCell));
+        for (int t = 0; t < seedsPerCell; ++t) {
+            int rem = t;
+            VecD<Dim> p;
+            for (int d = 0; d < Dim; ++d) {
+                const int k = rem % (ns + 1);
+                rem /= (ns + 1);
+                p[d] = lo[li][d] + (hi[li][d] - lo[li][d]) * double(k) / double(ns);
+            }
+            const auto key = BitExactMemo<Dim>::keyOf(p);
+            const size_t index = uniqueSeedIndex.at(key);
+            const double value = uniqueSeedValues[index];
+            seeds[li].emplace_back(p, value);
+            seedMax[li] = std::max(seedMax[li], value);
+        }
+    }
+
+    std::vector<double> cellMax(grid.cells().size(), -1e300);
+    if (cfg.nelderMead) {
+        const std::vector<double> polished = maximizeOnBoxesBatched<Dim>(
+            batch, lo, hi, seeds, cfg.nelderMeadIters);
+        for (size_t li = 0; li < leafCount; ++li)
+            cellMax[leaves[li]] = std::max(seedMax[li], polished[li]);
+    } else {
+        for (size_t li = 0; li < leafCount; ++li)
+            cellMax[leaves[li]] = seedMax[li];
+    }
+
+    // Ring dilation: every vertex adopts the max over touching cells.
+    for (auto& v : grid.vertices()) {
+        double mx = v.value; // never below its own exact value
+        const int64_t root = int64_t{1} << OctreeGrid<Dim>::maxDepth;
+        for (int bits = 0; bits < NC; ++bits) {
+            Coord probe = v.coord;
+            for (int d = 0; d < Dim; ++d)
+                probe[d] += (bits & (1 << d)) ? 1 : -1;
+            bool inside = true;
+            for (int d = 0; d < Dim; ++d)
+                if (probe[d] < 0 || probe[d] > root)
+                    inside = false;
+            if (!inside)
+                continue;
+            const int leaf = grid.leafAt(probe);
+            mx = std::max(mx, cellMax[leaf]);
+        }
+        mx += cfg.marginAbs + cfg.marginRel * std::abs(mx);
+        v.value = std::max(v.value, mx);
+    }
+}
+
 } // namespace detail
 
 /**
@@ -206,6 +587,11 @@ template <int Dim>
 void inflateOctree(OctreeGrid<Dim>& grid,
                    const std::function<double(const VecD<Dim>&)>& f,
                    const OctreeInflationConfig<Dim>& cfg = {}) {
+    if (cfg.batch) {
+        detail::inflateOctreeBatched<Dim>(grid, cfg.batch, cfg);
+        return;
+    }
+
     using Coord = typename OctreeGrid<Dim>::Coord;
     constexpr int NC = OctreeGrid<Dim>::NC;
     // Lattice seed evaluations are memoized bit-exactly across cells:
@@ -300,12 +686,17 @@ struct OctreeScanResult {
  * violation locations, most severe first, at most one per leaf cell —
  * one insertion/refinement fixes the cell-scale defect, so several
  * points in the same defective cell waste refinement budget.
+ *
+ * When batch is non-empty all independent exact-function evaluations
+ * are computed in one batch after the deterministic RNG stream has been
+ * generated; sample coordinates are identical to the scalar path.
  */
 template <int Dim>
 OctreeScanResult<Dim> scanConservativeness(
     const OctreeGrid<Dim>& grid,
     const std::function<double(const VecD<Dim>&)>& f, int samples = 20000,
-    uint64_t seed = 12345, int maxFeedback = 0) {
+    uint64_t seed = 12345, int maxFeedback = 0,
+    const BatchScalarFunction<Dim>& batch = {}) {
     OctreeScanResult<Dim> res;
     uint64_t state = seed;
     auto nextf = [&]() {
@@ -318,13 +709,24 @@ OctreeScanResult<Dim> scanConservativeness(
         int leaf;
     };
     std::vector<Cand> cands;
+
+    std::vector<VecD<Dim>> points;
+    points.reserve(static_cast<size_t>(std::max(0, samples)));
     for (int i = 0; i < samples; ++i) {
         VecD<Dim> x;
         for (int d = 0; d < Dim; ++d) {
             const double t = nextf();
             x[d] = grid.boxMin()[d] + t * (grid.boxMax()[d] - grid.boxMin()[d]);
         }
-        const double exact = f(x);
+        points.push_back(x);
+    }
+
+    std::vector<double> exactValues;
+    evaluateScalarBatch<Dim>(f, batch, points, exactValues);
+
+    for (int i = 0; i < samples; ++i) {
+        const VecD<Dim>& x = points[static_cast<size_t>(i)];
+        const double exact = exactValues[static_cast<size_t>(i)];
         int leaf = -1;
         const double interp = (maxFeedback > 0)
             ? grid.eval(x, &leaf)

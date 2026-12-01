@@ -64,7 +64,7 @@ documented in [DimensionReduction](DimensionReduction.md).
 
 ## Test evidence (as of the exact-predicate rewrite)
 
-- 88/88 mesh tests green after phase 2, including adversarial predicate
+- 98/98 mesh tests green after batch-evaluation integration, including adversarial predicate
   tests, stress tests validating after *every* insertion (grids, dyadic
   boundary sequences, random clouds, 2D/3D/4D), serialization, the Sibson
   correctness suite, and 14 reduced-space/box-maximizer tests covering both
