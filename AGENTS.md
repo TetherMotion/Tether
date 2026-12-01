@@ -927,3 +927,38 @@ Notes:
   against a live server — run it after any schema width change.
 - UI state that must survive the polling re-render (SDO form fields, command
   target ticks) lives in the component state, not only in the DOM.
+
+## Mesh component (tether_mesh — header-only)
+
+Dimension-generic adaptive meshing/interpolation in `include/tether/mesh/`,
+built for offline uncertainty-grid generation. Two paths coexist:
+
+- **Delaunay path** (`DelaunayMesh`, `MeshInterpolation`, `MeshInflation`,
+  `MeshValidation`, `AdaptiveRefinement`): Bowyer-Watson incremental
+  insertion with **exact geometric predicates** (`ExactPredicates.hpp` —
+  bigint/Bareiss exact determinant signs with an outward-rounded
+  interval-arithmetic filter fast path). Exactness is not optional:
+  FP-tolerance tie-breaking provably corrupts topology in dyadic
+  refinement (overlapping simplices, broken adjacency). Interpolation:
+  simplex-linear (all dims), Laplace natural-neighbor (2D/3D), exact
+  Sibson (2D — machine-precision linear reproduction incl. boundary;
+  the Voronoi cell legitimately extends outside the hull, so the
+  clipping frame grows adaptively). `validate()` checks orientation,
+  adjacency, manifoldness, volume coverage AND the exact Delaunay
+  property — run it liberally in tests, it is O(n²) and worth it.
+  Known trap fixed once: during insertion fan simplices must NOT reuse
+  free slots (they hold retired cavity data the rollback needs).
+- **Octree path** (`OctreeGrid`, `OctreeRefinement`, `OctreeInflation`):
+  integer-lattice arithmetic — no geometric FP predicates at all.
+  Multilinear interpolation with hanging-node constraints, convex
+  weights everywhere. Cheaper to trust for high-dim/very large meshes;
+  Delaunay path is the accurate/interpolating one for 2D/3D.
+
+Both share the design contract: interpolation weights are convex
+combinations (no fake extrema, conservative inflation inherits),
+refinement is RK45-analogous embedded-error greedy, inflation by ring
+dilation + Nelder-Mead cell maxima, validation by Monte-Carlo scan.
+
+Test runtime note: mesh tests are slow (~4-7 min full suite) because
+exact predicates and validate() cost real time — acceptable for
+offline-grade correctness, do not "optimize" them back to tolerances.
