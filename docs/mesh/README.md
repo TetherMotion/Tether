@@ -15,6 +15,7 @@ interpolate conservatively, ship a validated grid"). Header-only, in
 | [Interpolation](Interpolation.md) | Simplex-linear, Laplace natural-neighbor, exact Sibson — full mathematics |
 | [RefinementValidation](RefinementValidation.md) | Embedded error estimation, adaptive drivers, conservative inflation, Monte-Carlo validation scans |
 | [OctreeGrid](OctreeGrid.md) | Integer-lattice octree path: hanging nodes, multilinear interpolation, zero geometric predicates |
+| [DimensionReduction](DimensionReduction.md) | Explicit/invariant/marginalized coordinates, q1-invariance modes, worst-case reduced bounds |
 
 ## Design contract
 
@@ -56,13 +57,18 @@ hanging-node constraints. Cheaper to trust for high dimensions or very
 large meshes; interpolation is $C^0$ across cell boundaries.
 
 Both paths share the refinement/inflation/validation architecture
-described in [RefinementValidation](RefinementValidation.md).
+described in [RefinementValidation](RefinementValidation.md). The
+coordinate-reduction layer that maps full robot joint space onto explicit,
+exactly invariant, or conservatively marginalized mesh dimensions is
+documented in [DimensionReduction](DimensionReduction.md).
 
 ## Test evidence (as of the exact-predicate rewrite)
 
-- 66/66 mesh tests green including adversarial predicate tests, stress
-  tests validating after *every* insertion (grids, dyadic boundary
-  sequences, random clouds, 2D/3D/4D), and the Sibson correctness suite.
+- 88/88 mesh tests green after phase 2, including adversarial predicate
+  tests, stress tests validating after *every* insertion (grids, dyadic
+  boundary sequences, random clouds, 2D/3D/4D), serialization, the Sibson
+  correctness suite, and 14 reduced-space/box-maximizer tests covering both
+  q1 modes and worst-case marginalization.
 - Sibson 2D linear reproduction is machine-precision ($\sim10^{-14}$)
   across the whole domain including the boundary.
 - Adaptive convergence on the multi-peak stress case with empirical scan

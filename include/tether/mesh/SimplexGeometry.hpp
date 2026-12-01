@@ -6,10 +6,11 @@
  *        algorithm in this component builds on.
  *
  * Everything here is plain double-precision linear algebra on small
- * fixed-size Eigen types. No exact predicates: callers that need
- * robustness guarantees must scale inputs to O(1) magnitudes and use
- * the tolerance-aware predicates (inCircumsphere etc.) rather than
- * raw comparisons.
+ * fixed-size Eigen types. These helpers compute continuous geometry
+ * (coordinates, centers, volumes); they deliberately make no topology
+ * decisions. Topology predicates live in ExactPredicates.hpp and are
+ * exact — never reintroduce tolerance-based side/inside tests for
+ * mesh-construction or cavity decisions.
  */
 #pragma once
 
@@ -111,17 +112,6 @@ template <int Dim>
 inline double simplexVolume(const SimplexVerts<Dim>& v) {
     return std::abs(orientationDet(v)) /
            static_cast<double>(factorial(Dim));
-}
-
-/**
- * In-circumsphere predicate with relative tolerance.
- * True when |p − cc|² < r2·(1 + tol). The small positive tolerance
- * treats borderline (cospherical) configurations as "inside" — for
- * Bowyer-Watson that tie-break is harmless: any triangulation of a
- * cospherical cavity is equally Delaunay.
- */
-inline bool inCircumsphere(double dist2, double r2, double tol = 1e-12) {
-    return dist2 < r2 * (1.0 + tol);
 }
 
 } // namespace tether::mesh

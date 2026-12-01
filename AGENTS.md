@@ -958,6 +958,20 @@ Both share the design contract: interpolation weights are convex
 combinations (no fake extrema, conservative inflation inherits),
 refinement is RK45-analogous embedded-error greedy, inflation by ring
 dilation + Nelder-Mead cell maxima, validation by Monte-Carlo scan.
+There are no super vertices anywhere in the current design; do not
+reintroduce legacy real/super vertex filtering.
+
+**Coordinate reduction** (`ReducedSpace.hpp`, `BoxMaximizer.hpp`): full
+configuration coordinates are explicit mesh dimensions, exactly invariant
+omitted dimensions, or worst-case marginalized dimensions. This encodes
+both robot q1 modes: full/non-invariant (safe default; q1 explicit,
+possibly periodic) and reduced/q1-invariant (valid only for quantities
+invariant under base rotation; gravity-coupled quantities additionally
+require base axis ∥ gravity). Marginalized dimensions use
+`F(x)=sup_z f(x,z)`; a conservative reduced-space bound then bounds the
+full space by composition. The maximizer is empirical, not a certificate —
+always validate against full-dimensional samples. Mapping metadata has
+binary sidecar serialization (`writeReducedSpaceFile`).
 
 Test runtime note: mesh tests are slow (~4-7 min full suite) because
 exact predicates and validate() cost real time — acceptable for

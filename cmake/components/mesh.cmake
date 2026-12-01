@@ -5,7 +5,9 @@
 # simplex-linear / Laplace / Sibson interpolation, greedy adaptive
 # refinement with an embedded error estimator, conservative
 # (upper-bound) node inflation, Monte-Carlo conservativeness
-# validation, and a predicate-free octree-grid alternative path.
+# validation, bit-exact serialization, coordinate reduction with
+# invariant/marginalized dimensions, and a predicate-free octree-grid
+# alternative path.
 #
 # All code is header-only — no .cpp sources are compiled. The component
 # provides an INTERFACE library that exports the include directories and

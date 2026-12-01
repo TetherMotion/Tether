@@ -15,6 +15,7 @@
 #include <cstdint>
 #include "OctreeGrid.hpp"
 #include "DelaunayMesh.hpp"
+#include "ReducedSpace.hpp"
 
 namespace tether::mesh {
 
@@ -52,6 +53,29 @@ DelaunayMesh<Dim> readDelaunayFile(const std::string& path) {
     if (!is)
         throw std::runtime_error("readDelaunayFile: cannot open " + path);
     return DelaunayMesh<Dim>::readBinary(is);
+}
+
+/// Write/read the coordinate-reduction metadata belonging to a reduced mesh.
+/// This is deliberately a sidecar envelope: the grid payload remains minimal
+/// and bit-exact, while the mapping tells the online consumer how a full
+/// configuration projects into mesh coordinates.
+template <int FullDim, int MeshDim>
+void writeReducedSpaceFile(const ReducedSpace<FullDim, MeshDim>& space,
+                           const std::string& path) {
+    std::ofstream os(path, std::ios::binary | std::ios::trunc);
+    if (!os)
+        throw std::runtime_error("writeReducedSpaceFile: cannot open " + path);
+    space.writeBinary(os);
+    if (!os)
+        throw std::runtime_error("writeReducedSpaceFile: write failed on " + path);
+}
+
+template <int FullDim, int MeshDim>
+ReducedSpace<FullDim, MeshDim> readReducedSpaceFile(const std::string& path) {
+    std::ifstream is(path, std::ios::binary);
+    if (!is)
+        throw std::runtime_error("readReducedSpaceFile: cannot open " + path);
+    return ReducedSpace<FullDim, MeshDim>::readBinary(is);
 }
 
 } // namespace tether::mesh

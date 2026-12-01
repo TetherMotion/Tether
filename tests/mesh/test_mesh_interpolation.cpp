@@ -37,7 +37,7 @@ struct BoxOf<3> {
 /**
  * Build a mesh over the unit box whose box corners are inserted first
  * (so the real-vertex hull covers the box), then n random interior
- * points. Returns mesh + random values per vertex (super slots zero).
+ * points. Returns mesh + random values per vertex.
  */
 template <int Dim>
 struct Fixture {
@@ -71,8 +71,7 @@ struct Fixture {
     template <typename F>
     void assignValues(F&& f) {
         for (int v = 0; v < mesh.vertexCount(); ++v)
-            if (mesh.isRealVertex(v))
-                values[v] = f(mesh.point(v));
+            values[v] = f(mesh.point(v));
     }
 
     /// Random values uniformly in [-1, 1].
@@ -80,8 +79,7 @@ struct Fixture {
         std::mt19937 rng(seed);
         std::uniform_real_distribution<double> dist(-1.0, 1.0);
         for (int v = 0; v < mesh.vertexCount(); ++v)
-            if (mesh.isRealVertex(v))
-                values[v] = dist(rng);
+            values[v] = dist(rng);
     }
 
     tether::mesh::VecD<Dim> randomInteriorPoint(std::mt19937& rng,
@@ -105,8 +103,6 @@ TEST(MeshInterp2D, ExactAtNodesBothSchemes) {
     fx.assignRandomValues(1);
     MeshInterpolator<2> interp(fx.mesh, fx.values);
     for (int v = 0; v < fx.mesh.vertexCount(); ++v) {
-        if (!fx.mesh.isRealVertex(v))
-            continue;
         for (auto scheme : {MeshInterpScheme::SimplexLinear,
                             MeshInterpScheme::Laplace}) {
             int hint = -1;
@@ -122,8 +118,6 @@ TEST(MeshInterp3D, ExactAtNodesBothSchemes) {
     fx.assignRandomValues(2);
     MeshInterpolator<3> interp(fx.mesh, fx.values);
     for (int v = 0; v < fx.mesh.vertexCount(); ++v) {
-        if (!fx.mesh.isRealVertex(v))
-            continue;
         for (auto scheme : {MeshInterpScheme::SimplexLinear,
                             MeshInterpScheme::Laplace}) {
             int hint = -1;
@@ -205,11 +199,10 @@ TEST(MeshInterp2D, NeverExceedsGlobalDataRange) {
     fx.assignRandomValues(3);
     MeshInterpolator<2> interp(fx.mesh, fx.values);
     double vmin = 1e300, vmax = -1e300;
-    for (int v = 0; v < fx.mesh.vertexCount(); ++v)
-        if (fx.mesh.isRealVertex(v)) {
-            vmin = std::min(vmin, fx.values[v]);
-            vmax = std::max(vmax, fx.values[v]);
-        }
+    for (int v = 0; v < fx.mesh.vertexCount(); ++v) {
+        vmin = std::min(vmin, fx.values[v]);
+        vmax = std::max(vmax, fx.values[v]);
+    }
     std::mt19937 rng(103);
     for (auto scheme : {MeshInterpScheme::SimplexLinear,
                         MeshInterpScheme::Laplace}) {
@@ -227,14 +220,13 @@ TEST(MeshInterp2D, SingleSpikeNonnegativeEverywhere) {
     Fixture<2> fx(50, 17);
     // Values: 0 everywhere except a single interior spike of height 1.
     int spikeV = -1;
-    for (int v = 0; v < fx.mesh.vertexCount(); ++v)
-        if (fx.mesh.isRealVertex(v)) {
-            const auto& p = fx.mesh.point(v);
-            if (spikeV < 0 && std::abs(p[0] - 0.5) < 0.2 &&
-                std::abs(p[1] - 0.5) < 0.2)
-                spikeV = v;
-            fx.values[v] = 0.0;
-        }
+    for (int v = 0; v < fx.mesh.vertexCount(); ++v) {
+        const auto& p = fx.mesh.point(v);
+        if (spikeV < 0 && std::abs(p[0] - 0.5) < 0.2 &&
+            std::abs(p[1] - 0.5) < 0.2)
+            spikeV = v;
+        fx.values[v] = 0.0;
+    }
     ASSERT_GE(spikeV, 0);
     fx.values[spikeV] = 1.0;
     MeshInterpolator<2> interp(fx.mesh, fx.values);

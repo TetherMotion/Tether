@@ -20,11 +20,14 @@
  *  - insertion points must lie inside the box (the refinement driver
  *    guarantees this by construction); locate() returns -1 outside.
  *
- * Numerical contract: double precision throughout, no exact
- * predicates. Inputs are expected to be scaled to O(1) magnitudes.
- * Exact cospherical degeneracies are tie-broken by a relative
- * tolerance in the in-circumsphere test — any resulting triangulation
- * is equally Delaunay; strict positive orientation of every simplex
+ * Numerical contract: vertex coordinates are double precision, but
+ * every topology decision uses the exact predicates in
+ * ExactPredicates.hpp (interval-filtered bigint determinant signs).
+ * Exact cospherical/coplanar degeneracies are therefore classified
+ * exactly, not guessed through tolerances. Interior insertion fans
+ * that are exactly degenerate are retried transactionally with a
+ * documented ulp-scale jitter; rollback never reuses freed simplex
+ * slots before commit. Strict positive orientation of every simplex
  * is enforced and verified.
  *
  * Complexity: insertion is O(cavity size) plus one point location;
@@ -110,9 +113,6 @@ public:
 
     /// Number of vertices — every vertex is a real data vertex.
     int vertexCount() const { return static_cast<int>(m_points.size()); }
-    /// Legacy API compatibility: there are no super vertices anymore.
-    bool isSuperVertex(int) const { return false; }
-    bool isRealVertex(int v) const { return v >= 0 && v < vertexCount(); }
     const Vec& point(int v) const { return m_points[v]; }
     const std::vector<Vec>& points() const { return m_points; }
     const Vec& boxMin() const { return m_boxMin; }

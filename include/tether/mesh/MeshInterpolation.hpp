@@ -62,8 +62,7 @@ public:
 
     /**
      * @param mesh    triangulation (must outlive this interpolator)
-     * @param values  scalar data per vertex, indexed like mesh points;
-     *                entries for super vertices are never read
+     * @param values  scalar data per vertex, indexed like mesh points
      */
     MeshInterpolator(const DelaunayMesh<Dim>& mesh,
                      std::vector<double> values)
@@ -113,24 +112,18 @@ public:
         if (!m_mesh.barycentricIn(s, x, lam))
             return nearestVertexValue(x);
         const auto& sm = m_mesh.simplices()[s];
-        // Clamp tiny negative weights (boundary numerics) and split off
-        // super vertices by renormalizing the real remainder.
-        double sumReal = 0.0;
+        // Clamp tiny negative weights (boundary numerics). Every vertex is
+        // a real data vertex in the no-super-vertex mesh design.
+        double sum = 0.0;
         double acc = 0.0;
-        double sumAll = 0.0;
         for (int i = 0; i < NV; ++i) {
             const double w = std::max(0.0, lam[i]);
-            sumAll += w;
-            if (m_mesh.isRealVertex(sm.verts[i])) {
-                acc += w * m_values[sm.verts[i]];
-                sumReal += w;
-            }
+            acc += w * m_values[sm.verts[i]];
+            sum += w;
         }
-        if (sumReal <= 0.0)
+        if (sum <= 0.0)
             return nearestVertexValue(x);
-        if (sumReal < sumAll * 0.999) // super vertices were dropped
-            return acc / sumReal;
-        return acc / sumAll;
+        return acc / sum;
     }
 
     /**
@@ -154,15 +147,35 @@ public:
 
         // Exactness shortcut: x coinciding with a vertex.
         for (int vi : m_mesh.simplices()[s0].verts)
-            if (m_mesh.isRealVertex(vi) &&
-                (m_mesh.point(vi) - x).norm() < 1e-13)
+            if ((m_mesh.point(vi) - x).norm() < 1e-13)
                 return m_values[vi];
 
-        // --- Flood the cavity of x.
+        // --- Flood the cavity of x with the same exact predicates used
+        // to construct the mesh. Tolerance-based circumsphere tests are
+        // not acceptable here either: at cospherical adaptive refinement
+        // degeneracies they can choose a different cavity than insertion,
+        // which makes the natural-neighbor stencil topology-dependent.
+        auto inSphereOf = [&](int s) {
+            SimplexVerts<Dim> sv;
+            for (int i = 0; i < NV; ++i)
+                sv[i] = m_mesh.point(m_mesh.simplices()[s].verts[i]);
+            return exact::inSphereSignFiltered<Dim>(sv, x) > 0;
+        };
+        int seed = s0;
+        if (!inSphereOf(seed)) {
+            seed = -1;
+            for (int cand : m_mesh.activeSimplices())
+                if (inSphereOf(cand)) {
+                    seed = cand;
+                    break;
+                }
+            if (seed < 0)
+                return evalSimplexLinear(x, hint);
+        }
         std::vector<int> cavity;
         std::vector<char> inCavity(m_mesh.simplices().size(), 0);
-        std::vector<int> stack{s0};
-        inCavity[s0] = 1;
+        std::vector<int> stack{seed};
+        inCavity[seed] = 1;
         while (!stack.empty()) {
             const int s = stack.back();
             stack.pop_back();
@@ -171,8 +184,7 @@ public:
                 const int n = m_mesh.simplices()[s].nbr[i];
                 if (n < 0 || inCavity[n] || !m_mesh.simplices()[n].active)
                     continue;
-                const double d2 = (x - m_mesh.simplices()[n].cc).squaredNorm();
-                if (inCircumsphere(d2, m_mesh.simplices()[n].cr2)) {
+                if (inSphereOf(n)) {
                     inCavity[n] = 1;
                     stack.push_back(n);
                 }
@@ -262,8 +274,7 @@ public:
             return nearestVertexValue(x);
         hint = s0;
         for (int vi : m_mesh.simplices()[s0].verts)
-            if (m_mesh.isRealVertex(vi) &&
-                (m_mesh.point(vi) - x).norm() < 1e-13)
+            if ((m_mesh.point(vi) - x).norm() < 1e-13)
                 return m_values[vi];
 
         // --- Cavity of x with exact predicates (consistent with the
@@ -551,8 +562,6 @@ private:
         double best = 1e300;
         int bestV = -1;
         for (int v = 0; v < m_mesh.vertexCount(); ++v) {
-            if (!m_mesh.isRealVertex(v))
-                continue;
             const double d2 = (m_mesh.point(v) - x).squaredNorm();
             if (d2 < best) {
                 best = d2;
