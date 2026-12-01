@@ -554,6 +554,15 @@ if(TARGET tether_terminal_ui)
                        "tether_common;tether_terminal_ui" "")
 endif()
 
+# Mesh tests (Delaunay triangulation, point location, interpolation,
+# adaptive refinement, conservative bounds, serialization)
+file(GLOB MESH_TEST_SOURCES CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/mesh/*.cpp"
+)
+if(MESH_TEST_SOURCES)
+    create_module_test(mesh "${MESH_TEST_SOURCES}" "tether_common;tether_mesh" "")
+endif()
+
 # Analysis tests (G-code / motion path analysis)
 set(ANALYSIS_TEST_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/analysis/test_analysis.cpp"
