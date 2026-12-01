@@ -36,6 +36,11 @@
  */
 #pragma once
 
+#include <ostream>
+#include <istream>
+#include <cstring>
+#include <stdexcept>
+#include <cstdint>
 #include "SimplexGeometry.hpp"
 
 #include <Eigen/Dense>
@@ -313,6 +318,84 @@ public:
         if (v.constrainingLeaf < 0)
             return v.value; // structural inconsistency — best effort
         return evalInLeaf(v.constrainingLeaf, position(cc));
+    }
+
+    // ---- binary serialization (see docs/mesh/RefinementValidation.md) ----
+    /// Writes the complete exact state (box, cells, vertices) to a binary
+    /// stream. Bit-exact round-trip: lattice coords are integers, values
+    /// are raw doubles. Use mesh::writeOctreeFile/readOctreeFile for files.
+    void writeBinary(std::ostream& os) const {
+        auto wr = [&](const void* p, size_t n) { os.write(reinterpret_cast<const char*>(p), n); };
+        const char magic[8] = {'T','M','O','C','T','0','0','1'};
+        wr(magic, 8);
+        uint32_t dim = Dim;
+        wr(&dim, 4);
+        for (int d = 0; d < Dim; ++d) { wr(&m_boxMin[d], 8); wr(&m_boxMax[d], 8); }
+        uint64_t nc = m_cells.size(), nv = m_vertices.size();
+        wr(&nc, 8); wr(&nv, 8);
+        for (const Cell& c : m_cells) {
+            wr(c.min.data(), 8 * Dim);
+            wr(&c.size, 8); wr(&c.level, 4);
+            wr(c.children.data(), 4 * NC);
+            uint8_t lf = c.leaf ? 1 : 0;
+            wr(&lf, 1);
+        }
+        for (const Vertex& v : m_vertices) {
+            wr(v.coord.data(), 8 * Dim);
+            wr(&v.value, 8);
+            uint8_t fl = (v.hanging ? 1 : 0) | (v.assigned ? 2 : 0);
+            wr(&fl, 1);
+            wr(&v.constrainingLeaf, 4);
+        }
+    }
+
+    /// Inverse of writeBinary. Throws std::runtime_error on corrupt input.
+    static OctreeGrid readBinary(std::istream& is) {
+        auto rd = [&](void* p, size_t n) {
+            is.read(reinterpret_cast<char*>(p), n);
+            if (!is) throw std::runtime_error("OctreeGrid::readBinary: truncated stream");
+        };
+        char magic[8];
+        rd(magic, 8);
+        if (std::memcmp(magic, "TMOCT001", 8) != 0)
+            throw std::runtime_error("OctreeGrid::readBinary: bad magic");
+        uint32_t dim;
+        rd(&dim, 4);
+        if (dim != Dim)
+            throw std::runtime_error("OctreeGrid::readBinary: dimension mismatch");
+        Vec bmin, bmax;
+        for (int d = 0; d < Dim; ++d) { rd(&bmin[d], 8); rd(&bmax[d], 8); }
+        OctreeGrid g(bmin, bmax);
+        g.m_cells.clear();
+        g.m_vertices.clear();
+        g.m_vertexMap.clear();
+        uint64_t nc, nv;
+        rd(&nc, 8); rd(&nv, 8);
+        if (nc > (1u << 28) || nv > (1u << 28))
+            throw std::runtime_error("OctreeGrid::readBinary: implausible counts");
+        for (uint64_t i = 0; i < nc; ++i) {
+            Cell c;
+            rd(c.min.data(), 8 * Dim);
+            rd(&c.size, 8); rd(&c.level, 4);
+            rd(c.children.data(), 4 * NC);
+            uint8_t lf;
+            rd(&lf, 1);
+            c.leaf = lf != 0;
+            g.m_cells.push_back(c);
+        }
+        for (uint64_t i = 0; i < nv; ++i) {
+            Vertex v;
+            rd(v.coord.data(), 8 * Dim);
+            rd(&v.value, 8);
+            uint8_t fl;
+            rd(&fl, 1);
+            v.hanging = fl & 1;
+            v.assigned = fl & 2;
+            rd(&v.constrainingLeaf, 4);
+            g.m_vertexMap[v.coord] = static_cast<int>(g.m_vertices.size());
+            g.m_vertices.push_back(v);
+        }
+        return g;
     }
 
 private:

@@ -33,6 +33,11 @@
  */
 #pragma once
 
+#include <ostream>
+#include <istream>
+#include <cstring>
+#include <stdexcept>
+#include <cstdint>
 #include "ExactPredicates.hpp"
 #include "SimplexGeometry.hpp"
 
@@ -605,6 +610,80 @@ public:
             }
         }
         return {};
+    }
+
+    // ---- binary serialization ----
+    /// Bit-exact state dump: box, vertex positions (raw doubles), simplices
+    /// incl. caches, free slots. A loaded mesh validate()s identically.
+    void writeBinary(std::ostream& os) const {
+        auto wr = [&](const void* p, size_t n) { os.write(reinterpret_cast<const char*>(p), n); };
+        const char magic[8] = {'T','M','D','E','L','0','0','1'};
+        wr(magic, 8);
+        uint32_t dim = Dim;
+        wr(&dim, 4);
+        for (int d = 0; d < Dim; ++d) { wr(&m_boxMin[d], 8); wr(&m_boxMax[d], 8); }
+        uint64_t np = m_points.size(), ns = m_simplices.size(), nf = m_freeSlots.size();
+        wr(&np, 8); wr(&ns, 8); wr(&nf, 8);
+        for (const Vec& p : m_points)
+            wr(p.data(), 8 * Dim);
+        for (const Simplex& s : m_simplices) {
+            wr(s.verts.data(), 4 * NV);
+            wr(s.nbr.data(), 4 * NV);
+            wr(s.cc.data(), 8 * Dim);
+            wr(&s.cr2, 8);
+            uint8_t ac = s.active ? 1 : 0;
+            wr(&ac, 1);
+        }
+        for (int f : m_freeSlots)
+            wr(&f, 4);
+    }
+
+    /// Inverse of writeBinary. Throws std::runtime_error on corrupt input.
+    static DelaunayMesh readBinary(std::istream& is) {
+        auto rd = [&](void* p, size_t n) {
+            is.read(reinterpret_cast<char*>(p), n);
+            if (!is) throw std::runtime_error("DelaunayMesh::readBinary: truncated stream");
+        };
+        char magic[8];
+        rd(magic, 8);
+        if (std::memcmp(magic, "TMDEL001", 8) != 0)
+            throw std::runtime_error("DelaunayMesh::readBinary: bad magic");
+        uint32_t dim;
+        rd(&dim, 4);
+        if (dim != Dim)
+            throw std::runtime_error("DelaunayMesh::readBinary: dimension mismatch");
+        Vec bmin, bmax;
+        for (int d = 0; d < Dim; ++d) { rd(&bmin[d], 8); rd(&bmax[d], 8); }
+        DelaunayMesh mesh(bmin, bmax);
+        mesh.m_points.clear();
+        mesh.m_simplices.clear();
+        mesh.m_freeSlots.clear();
+        uint64_t np, ns, nf;
+        rd(&np, 8); rd(&ns, 8); rd(&nf, 8);
+        if (np > (1u << 28) || ns > (1u << 28))
+            throw std::runtime_error("DelaunayMesh::readBinary: implausible counts");
+        for (uint64_t i = 0; i < np; ++i) {
+            Vec p;
+            rd(p.data(), 8 * Dim);
+            mesh.m_points.push_back(p);
+        }
+        for (uint64_t i = 0; i < ns; ++i) {
+            Simplex s;
+            rd(s.verts.data(), 4 * NV);
+            rd(s.nbr.data(), 4 * NV);
+            rd(s.cc.data(), 8 * Dim);
+            rd(&s.cr2, 8);
+            uint8_t ac;
+            rd(&ac, 1);
+            s.active = ac != 0;
+            mesh.m_simplices.push_back(s);
+        }
+        for (uint64_t i = 0; i < nf; ++i) {
+            int f;
+            rd(&f, 4);
+            mesh.m_freeSlots.push_back(f);
+        }
+        return mesh;
     }
 
 private:
