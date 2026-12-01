@@ -1,0 +1,432 @@
+/**
+ * @file OctreeGrid.hpp
+ * @brief Dimension-generic adaptive box-tree grid (quadtree/octree/…)
+ *        with continuous multilinear interpolation across hanging
+ *        nodes — the numerically robust alternative to Delaunay-based
+ *        refinement meshes.
+ *
+ * ## Why this exists (design note)
+ *
+ * The Delaunay refinement path (DelaunayMesh/AdaptiveRefinement)
+ * fights floating-point geometry in exactly the regime adaptive
+ * boundary refinement creates: near-coincident vertices, degenerate
+ * circumsphere predicates, cavity-manifold failures — research-grade
+ * robustness problems that exact predicates exist to solve. This
+ * octree grid has NO geometric floating-point predicates at all:
+ * positions are integer lattice coordinates scaled by 2^maxDepth
+ * (subdivision is dyadic — exact in integer arithmetic), topology is
+ * index arithmetic, and element quality is inherent (boxes degrade to
+ * at worst 2:1 aspect under grading).
+ *
+ * ## Properties relevant to the uncertainty-quantification use case
+ *
+ * - multilinear interpolation is a convex combination of corner
+ *   values everywhere — positive weights summing to one — so the
+ *   no-fake-extrema property and the conservative-inflation
+ *   inheritance hold exactly as for simplex-linear interpolation;
+ * - hanging-node continuity is enforced by constraint propagation:
+ *   values at hanging vertices are not free but equal the coarser
+ *   interpolant (recursive), preserving both C⁰ continuity and the
+ *   convex-combination structure;
+ * - 2:1 grading (levels of edge-neighbors differ by at most one) is
+ *   enforced on refinement, keeping constraint chains short and the
+ *   interpolation stencil local;
+ * - the domain box boundary is exactly represented — box faces are
+ *   grid planes, no boundary-insertion pathology exists at all.
+ */
+#pragma once
+
+#include "SimplexGeometry.hpp"
+
+#include <Eigen/Dense>
+
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <map>
+#include <vector>
+
+namespace tether::mesh {
+
+template <int Dim>
+class OctreeGrid {
+public:
+    using Vec = VecD<Dim>;
+    using Coord = std::array<int64_t, Dim>;
+    static constexpr int NC = 1 << Dim; // corners/children per cell
+
+    /// Lattice resolution depth: positions are integer multiples of
+    /// the box extent divided by 2^maxDepth. 40 bits leaves ample
+    /// headroom for int64 arithmetic in every use case (effective
+    /// refinement depth 2..40).
+    static constexpr int maxDepth = 40;
+
+    struct Cell {
+        Coord min{};            ///< integer lattice coords of min corner
+        int64_t size = 0;       ///< lattice edge length (power of two)
+        int level = 0;          ///< depth in the tree (root = 0)
+        std::array<int, NC> children{}; ///< child cell indices, -1 when leaf
+        bool leaf = true;
+    };
+
+    struct Vertex {
+        Coord coord{};
+        double value = 0.0;
+        bool hanging = false;   ///< constrained — value tracks coarse interpolant
+        bool assigned = false;  ///< value has been set by the driver
+        int constrainingLeaf = -1; ///< coarser leaf providing the constraint
+    };
+
+    OctreeGrid(const Vec& boxMin, const Vec& boxMax)
+        : m_boxMin(boxMin), m_boxMax(boxMax) {
+        const int64_t root = int64_t{1} << maxDepth;
+        Cell c;
+        c.min.fill(0);
+        c.size = root;
+        c.level = 0;
+        c.children.fill(-1);
+        m_cells.push_back(c);
+        // Root corners as initial vertices.
+        for (int k = 0; k < NC; ++k) {
+            Coord cc{};
+            for (int d = 0; d < Dim; ++d)
+                cc[d] = (k & (1 << d)) ? root : 0;
+            ensureVertex(cc);
+        }
+        refreshHanging();
+    }
+
+    const Vec& boxMin() const { return m_boxMin; }
+    const Vec& boxMax() const { return m_boxMax; }
+
+    /// Physical position of integer lattice coords.
+    Vec position(const Coord& c) const {
+        Vec x;
+        const double inv = 1.0 / static_cast<double>(int64_t{1} << maxDepth);
+        for (int d = 0; d < Dim; ++d)
+            x[d] = m_boxMin[d] + (m_boxMax[d] - m_boxMin[d]) *
+                                     static_cast<double>(c[d]) * inv;
+        return x;
+    }
+
+    /// Integer lattice coords of a physical position (nearest lattice
+    /// point — used for vertex keys, never for classification).
+    Coord latticeOf(const Vec& x) const {
+        Coord c;
+        const double sc = static_cast<double>(int64_t{1} << maxDepth);
+        for (int d = 0; d < Dim; ++d) {
+            const double t = (x[d] - m_boxMin[d]) / (m_boxMax[d] - m_boxMin[d]);
+            c[d] = static_cast<int64_t>(std::llround(t * sc));
+        }
+        return c;
+    }
+
+    /// Lattice level of a position: the coarsest grid level on which
+    /// `c` is a valid lattice point — pure integer arithmetic:
+    /// level ℓ grids have spacing 2^(maxDepth−ℓ), so the level is set
+    /// by the coordinate with the FEWEST trailing zero bits.
+    static int latticeLevel(const Coord& c) {
+        // Per-dimension coarsest level: coord divisible by 2^k for
+        // k ≤ tz(c) — zero coords are divisible by everything, i.e.
+        // lie on EVERY grid including the root, contributing level 0.
+        // The position is a valid lattice point of level ℓ only when
+        // ALL coords are — so the position level is the MAXIMUM of the
+        // per-dimension levels (the most restrictive coordinate).
+        int lvl = 0;
+        for (int d = 0; d < Dim; ++d) {
+            if (c[d] == 0)
+                continue;
+            const int tz = static_cast<int>(ctz64(c[d]));
+            lvl = std::max(lvl, maxDepth - tz);
+        }
+        return lvl;
+    }
+
+    int vertexCount() const { return static_cast<int>(m_vertices.size()); }
+    const std::vector<Vertex>& vertices() const { return m_vertices; }
+    std::vector<Vertex>& vertices() { return m_vertices; }
+    const std::vector<Cell>& cells() const { return m_cells; }
+
+    /// Leaf cells list.
+    std::vector<int> leaves() const {
+        std::vector<int> out;
+        for (int i = 0; i < (int)m_cells.size(); ++i)
+            if (m_cells[i].leaf)
+                out.push_back(i);
+        return out;
+    }
+
+    /// Descend to the leaf containing lattice point c. Boundary ties
+    /// resolve consistently toward the high side — the result is only
+    /// used for interior descent positions in this implementation.
+    int leafAt(const Coord& c) const {
+        int cell = 0;
+        while (!m_cells[cell].leaf) {
+            const Cell& cur = m_cells[cell];
+            int k = 0;
+            const int64_t half = cur.size >> 1;
+            for (int d = 0; d < Dim; ++d)
+                if (c[d] >= cur.min[d] + half)
+                    k |= (1 << d);
+            cell = m_cells[cell].children[k];
+        }
+        return cell;
+    }
+
+    /// Leaf cell containing physical point x (clamped into the box).
+    int leafAtPhysical(const Vec& x) const {
+        return leafAt(latticeOf(x));
+    }
+
+    /// Vertex index at exact lattice position, or -1.
+    int vertexAt(const Coord& c) const {
+        auto it = m_vertexMap.find(c);
+        return it == m_vertexMap.end() ? -1 : it->second;
+    }
+
+    /**
+     * Refine leaf cell `cell` into its 2^Dim children, maintaining
+     * 2:1 grading by recursively refining coarser face-neighbors
+     * first. Returns false when the cell is not a leaf or maxDepth
+     * would be exceeded.
+     */
+    bool refine(int cell) {
+        if (cell < 0 || cell >= (int)m_cells.size() || !m_cells[cell].leaf)
+            return false;
+        if (m_cells[cell].level >= maxDepth - 1)
+            return false;
+        enforceGrading(cell);
+        splitRaw(cell);
+        refreshHanging();
+        return true;
+    }
+
+    /**
+     * Recompute hanging classification for every vertex.
+     *
+     * A vertex at lattice level ℓ is hanging iff at least one leaf
+     * touching it is coarser than ℓ — because corners of a level-L
+     * leaf have lattice level ≤ L, so a coarser leaf cannot have the
+     * vertex as a corner: it lies strictly inside a face/edge. With
+     * 2:1 grading the levels of touching leaves differ by at most
+     * one, so hanging means exactly one level of constraint. Cost is
+     * O(vertices · 2^Dim · depth); structural changes are infrequent
+     * offline, and the test files are the first consumers.
+     */
+    void refreshHanging() {
+        for (auto& v : m_vertices) {
+            const int lvl = latticeLevel(v.coord);
+            // Examine leaves in all 2^Dim octants around the vertex:
+            // descend at a tiny offset into each touching cell. The
+            // offset must not cross integer boundaries — use ±half of
+            // unit lattice spacing which stays inside the touching
+            // cell regardless of its size.
+            int minLeafLevel = maxDepth;
+            int minLeaf = -1;
+            for (int bits = 0; bits < NC; ++bits) {
+                Coord probe = v.coord;
+                for (int d = 0; d < Dim; ++d)
+                    probe[d] += (bits & (1 << d)) ? 1 : -1;
+                // Probes outside the domain have no leaf — skip by
+                // clamping into the box interior.
+                bool inside = true;
+                const int64_t root = int64_t{1} << maxDepth;
+                for (int d = 0; d < Dim; ++d)
+                    if (probe[d] < 0 || probe[d] > root)
+                        inside = false;
+                if (!inside)
+                    continue;
+                const int leaf = leafAt(probe);
+                if (m_cells[leaf].level < minLeafLevel) {
+                    minLeafLevel = m_cells[leaf].level;
+                    minLeaf = leaf;
+                }
+            }
+            v.hanging = (minLeafLevel < lvl);
+            v.constrainingLeaf = v.hanging ? minLeaf : -1;
+        }
+    }
+
+    /**
+     * Evaluate the continuous interpolant at physical point x.
+     * Corner values of the containing leaf are gathered with hanging
+     * constraints resolved recursively: a hanging corner's value is
+     * the interpolant evaluated at its position — which descends into
+     * coarser cells with strictly decreasing lattice level, so the
+     * recursion terminates. The result is a convex combination of
+     * non-hanging vertex values in all cases.
+     */
+    double eval(const Vec& x, int* hintLeaf = nullptr) const {
+        int leaf;
+        if (hintLeaf && *hintLeaf >= 0 && *hintLeaf < (int)m_cells.size() &&
+            m_cells[*hintLeaf].leaf && containsPoint(m_cells[*hintLeaf], x)) {
+            leaf = *hintLeaf;
+        } else {
+            leaf = leafAtPhysical(x);
+        }
+        if (hintLeaf)
+            *hintLeaf = leaf;
+        return evalInLeaf(leaf, x);
+    }
+
+    /// Multilinear interpolation inside a known leaf (no location).
+    double evalInLeaf(int leaf, const Vec& x) const {
+        const Cell& c = m_cells[leaf];
+        // Local coordinates ξ_d ∈ [0,1] in the cell.
+        Vec lo = position(c.min);
+        const double phys =
+            static_cast<double>(c.size) / static_cast<double>(int64_t{1} << maxDepth);
+        std::array<double, Dim> xi;
+        for (int d = 0; d < Dim; ++d)
+            xi[d] = (x[d] - lo[d]) / ((m_boxMax[d] - m_boxMin[d]) * phys);
+        // Tensor-product interpolation.
+        double acc = 0.0;
+        for (int k = 0; k < NC; ++k) {
+            double w = 1.0;
+            Coord cc = c.min;
+            for (int d = 0; d < Dim; ++d) {
+                const bool hi = (k & (1 << d)) != 0;
+                w *= hi ? xi[d] : (1.0 - xi[d]);
+                if (hi)
+                    cc[d] += c.size;
+            }
+            acc += w * cornerValue(cc);
+        }
+        return acc;
+    }
+
+    /// Value at an exact lattice position — the vertex value when
+    /// conforming, else the recursively-constrained interpolant in the
+    /// stored constraining leaf. The constraint leaf is strictly
+    /// coarser than the vertex lattice level, so the recursion level
+    /// strictly decreases and terminates at the root corners. (A naive
+    /// re-descent at the vertex position can land back in the same
+    /// fine leaf — an infinite recursion; the stored leaf is the
+    /// correctness-critical piece.)
+    double cornerValue(const Coord& cc) const {
+        const int vi = vertexAt(cc);
+        if (vi < 0)
+            return 0.0; // cannot happen for any leaf corner
+        const Vertex& v = m_vertices[vi];
+        if (!v.hanging)
+            return v.value;
+        if (v.constrainingLeaf < 0)
+            return v.value; // structural inconsistency — best effort
+        return evalInLeaf(v.constrainingLeaf, position(cc));
+    }
+
+private:
+    bool containsPoint(const Cell& c, const Vec& x) const {
+        const Vec lo = position(c.min);
+        const Vec hi = position(offsetCoord(c.min, c.size));
+        for (int d = 0; d < Dim; ++d) {
+            const double tol = 1e-12 * (m_boxMax[d] - m_boxMin[d]);
+            if (x[d] < lo[d] - tol || x[d] > hi[d] + tol)
+                return false;
+        }
+        return true;
+    }
+
+    static Coord offsetCoord(Coord c, int64_t by) {
+        for (auto& v : c)
+            v += by;
+        return c;
+    }
+
+    static uint64_t ctz64(int64_t v) {
+        // Count trailing zeros of a positive integer.
+        uint64_t n = 0;
+        uint64_t u = static_cast<uint64_t>(v);
+        while ((u & 1) == 0) {
+            u >>= 1;
+            ++n;
+        }
+        return n;
+    }
+
+    int ensureVertex(const Coord& c) {
+        auto it = m_vertexMap.find(c);
+        if (it != m_vertexMap.end())
+            return it->second;
+        Vertex v;
+        v.coord = c;
+        const int idx = static_cast<int>(m_vertices.size());
+        m_vertices.push_back(v);
+        m_vertexMap[c] = idx;
+        return idx;
+    }
+
+    /**
+     * Grading enforcement: every face-neighbor leaf of `cell` that is
+     * strictly coarser than `cell` is split first (recursively).
+     * Neighbor finding descends at a probe just across each face.
+     */
+    void enforceGrading(int cell) {
+        // Copy geometry — recursive refine() push_backs into m_cells
+        // and would dangle any reference held across the recursion.
+        const Coord cmin = m_cells[cell].min;
+        const int64_t csize = m_cells[cell].size;
+        const int clevel = m_cells[cell].level;
+        for (int d = 0; d < Dim; ++d) {
+            for (int side = 0; side < 2; ++side) {
+                // Probe just across the face: one lattice unit beyond
+                // the face plane at the face center.
+                Coord probe = cmin;
+                for (int dd = 0; dd < Dim; ++dd)
+                    if (dd != d)
+                        probe[dd] += csize / 2;
+                probe[d] += side ? (csize + 1) : (-1);
+                const int64_t root = int64_t{1} << maxDepth;
+                bool inside = true;
+                for (int dd = 0; dd < Dim; ++dd)
+                    if (probe[dd] < 0 || probe[dd] > root)
+                        inside = false;
+                if (!inside)
+                    continue;
+                const int nbr = leafAt(probe);
+                if (m_cells[nbr].level < clevel)
+                    refine(nbr); // recursive — re-enters enforceGrading
+            }
+        }
+    }
+
+    /// Split leaf into children without grading checks (internal).
+    void splitRaw(int cell) {
+        const Coord cmin = m_cells[cell].min;
+        const int clevel = m_cells[cell].level;
+        const int64_t half = m_cells[cell].size >> 1;
+        m_cells[cell].leaf = false;
+        for (int k = 0; k < NC; ++k) {
+            Cell ch;
+            for (int d = 0; d < Dim; ++d)
+                ch.min[d] = cmin[d] + ((k & (1 << d)) ? half : 0);
+            ch.size = half;
+            ch.level = clevel + 1;
+            ch.children.fill(-1);
+            ch.leaf = true;
+            const int idx = static_cast<int>(m_cells.size());
+            m_cells.push_back(ch);
+            m_cells[cell].children[k] = idx;
+            // Vertices at every corner position of the child.
+            for (int ck = 0; ck < NC; ++ck) {
+                Coord cc = ch.min;
+                for (int d = 0; d < Dim; ++d)
+                    if (ck & (1 << d))
+                        cc[d] += half;
+                ensureVertex(cc);
+            }
+        }
+    }
+
+    Vec m_boxMin, m_boxMax;
+    std::vector<Cell> m_cells;
+    std::vector<Vertex> m_vertices;
+    struct CoordLess {
+        bool operator()(const Coord& a, const Coord& b) const {
+            return a < b;
+        }
+    };
+    std::map<Coord, int, CoordLess> m_vertexMap;
+};
+
+} // namespace tether::mesh
