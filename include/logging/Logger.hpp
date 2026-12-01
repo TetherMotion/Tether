@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <cstdarg>
 #include <cstdio>
@@ -44,10 +45,19 @@ public:
     void setLevel(LogLevel level) {
         std::lock_guard<std::mutex> lock(mutex_);
         level_ = level;
+        level_fast_.store(level, std::memory_order_relaxed);
     }
     LogLevel getLevel() const {
         std::lock_guard<std::mutex> lock(mutex_);
         return level_;
+    }
+
+    // Lock-free level check for the TETHER_LOGx macros: without it every
+    // call site pays the std::format/vformat cost even when the message
+    // would be filtered out — which matters on realtime paths that log
+    // per cycle or per queued move.
+    bool isEnabled(LogLevel level) const {
+        return level_fast_.load(std::memory_order_relaxed) >= level;
     }
 
     void log(LogLevel level, const char* tag, const char* format, ...);
@@ -78,6 +88,7 @@ public:
 private:
     Logger() = default;
     LogLevel level_ = LogLevel::Info;
+    std::atomic<LogLevel> level_fast_{LogLevel::Info};
     LogHandler handler_;
     std::vector<std::pair<HandlerId, LogHandler>> handlers_;
     HandlerId nextHandlerId_ = 1;
@@ -96,33 +107,53 @@ inline std::string logFormat(const char* fmt, Args... args) {
 // Convenience macros matching ESP-IDF style (std::format-style, runtime vformat)
 #ifndef TETHER_LOGE
 #define TETHER_LOGE(tag, fmt, ...) \
-    Tether::Platform::Logger::instance().logFormatted( \
-        Tether::Platform::LogLevel::Error, tag, \
-        Tether::Platform::logFormat(fmt __VA_OPT__(,) __VA_ARGS__))
+    do { \
+        if (Tether::Platform::Logger::instance().isEnabled( \
+                Tether::Platform::LogLevel::Error)) \
+            Tether::Platform::Logger::instance().logFormatted( \
+                Tether::Platform::LogLevel::Error, tag, \
+                Tether::Platform::logFormat(fmt __VA_OPT__(,) __VA_ARGS__)); \
+    } while (0)
 #endif
 #ifndef TETHER_LOGW
 #define TETHER_LOGW(tag, fmt, ...) \
-    Tether::Platform::Logger::instance().logFormatted( \
-        Tether::Platform::LogLevel::Warn, tag, \
-        Tether::Platform::logFormat(fmt __VA_OPT__(,) __VA_ARGS__))
+    do { \
+        if (Tether::Platform::Logger::instance().isEnabled( \
+                Tether::Platform::LogLevel::Warn)) \
+            Tether::Platform::Logger::instance().logFormatted( \
+                Tether::Platform::LogLevel::Warn, tag, \
+                Tether::Platform::logFormat(fmt __VA_OPT__(,) __VA_ARGS__)); \
+    } while (0)
 #endif
 #ifndef TETHER_LOGI
 #define TETHER_LOGI(tag, fmt, ...) \
-    Tether::Platform::Logger::instance().logFormatted( \
-        Tether::Platform::LogLevel::Info, tag, \
-        Tether::Platform::logFormat(fmt __VA_OPT__(,) __VA_ARGS__))
+    do { \
+        if (Tether::Platform::Logger::instance().isEnabled( \
+                Tether::Platform::LogLevel::Info)) \
+            Tether::Platform::Logger::instance().logFormatted( \
+                Tether::Platform::LogLevel::Info, tag, \
+                Tether::Platform::logFormat(fmt __VA_OPT__(,) __VA_ARGS__)); \
+    } while (0)
 #endif
 #ifndef TETHER_LOGD
 #define TETHER_LOGD(tag, fmt, ...) \
-    Tether::Platform::Logger::instance().logFormatted( \
-        Tether::Platform::LogLevel::Debug, tag, \
-        Tether::Platform::logFormat(fmt __VA_OPT__(,) __VA_ARGS__))
+    do { \
+        if (Tether::Platform::Logger::instance().isEnabled( \
+                Tether::Platform::LogLevel::Debug)) \
+            Tether::Platform::Logger::instance().logFormatted( \
+                Tether::Platform::LogLevel::Debug, tag, \
+                Tether::Platform::logFormat(fmt __VA_OPT__(,) __VA_ARGS__)); \
+    } while (0)
 #endif
 #ifndef TETHER_LOGV
 #define TETHER_LOGV(tag, fmt, ...) \
-    Tether::Platform::Logger::instance().logFormatted( \
-        Tether::Platform::LogLevel::Verbose, tag, \
-        Tether::Platform::logFormat(fmt __VA_OPT__(,) __VA_ARGS__))
+    do { \
+        if (Tether::Platform::Logger::instance().isEnabled( \
+                Tether::Platform::LogLevel::Verbose)) \
+            Tether::Platform::Logger::instance().logFormatted( \
+                Tether::Platform::LogLevel::Verbose, tag, \
+                Tether::Platform::logFormat(fmt __VA_OPT__(,) __VA_ARGS__)); \
+    } while (0)
 #endif
 
 // Compile-time validated std::format variants. These give compile-time
@@ -132,33 +163,53 @@ inline std::string logFormat(const char* fmt, Args... args) {
 // immediate-escalation of the lambda's operator()).
 #ifndef TETHER_LOGE_FMT
 #define TETHER_LOGE_FMT(tag, fmt, ...) \
-    Tether::Platform::Logger::instance().logFormatted( \
-        Tether::Platform::LogLevel::Error, tag, \
-        std::format(fmt __VA_OPT__(,) __VA_ARGS__))
+    do { \
+        if (Tether::Platform::Logger::instance().isEnabled( \
+                Tether::Platform::LogLevel::Error)) \
+            Tether::Platform::Logger::instance().logFormatted( \
+                Tether::Platform::LogLevel::Error, tag, \
+                std::format(fmt __VA_OPT__(,) __VA_ARGS__)); \
+    } while (0)
 #endif
 #ifndef TETHER_LOGW_FMT
 #define TETHER_LOGW_FMT(tag, fmt, ...) \
-    Tether::Platform::Logger::instance().logFormatted( \
-        Tether::Platform::LogLevel::Warn, tag, \
-        std::format(fmt __VA_OPT__(,) __VA_ARGS__))
+    do { \
+        if (Tether::Platform::Logger::instance().isEnabled( \
+                Tether::Platform::LogLevel::Warn)) \
+            Tether::Platform::Logger::instance().logFormatted( \
+                Tether::Platform::LogLevel::Warn, tag, \
+                std::format(fmt __VA_OPT__(,) __VA_ARGS__)); \
+    } while (0)
 #endif
 #ifndef TETHER_LOGI_FMT
 #define TETHER_LOGI_FMT(tag, fmt, ...) \
-    Tether::Platform::Logger::instance().logFormatted( \
-        Tether::Platform::LogLevel::Info, tag, \
-        std::format(fmt __VA_OPT__(,) __VA_ARGS__))
+    do { \
+        if (Tether::Platform::Logger::instance().isEnabled( \
+                Tether::Platform::LogLevel::Info)) \
+            Tether::Platform::Logger::instance().logFormatted( \
+                Tether::Platform::LogLevel::Info, tag, \
+                std::format(fmt __VA_OPT__(,) __VA_ARGS__)); \
+    } while (0)
 #endif
 #ifndef TETHER_LOGD_FMT
 #define TETHER_LOGD_FMT(tag, fmt, ...) \
-    Tether::Platform::Logger::instance().logFormatted( \
-        Tether::Platform::LogLevel::Debug, tag, \
-        std::format(fmt __VA_OPT__(,) __VA_ARGS__))
+    do { \
+        if (Tether::Platform::Logger::instance().isEnabled( \
+                Tether::Platform::LogLevel::Debug)) \
+            Tether::Platform::Logger::instance().logFormatted( \
+                Tether::Platform::LogLevel::Debug, tag, \
+                std::format(fmt __VA_OPT__(,) __VA_ARGS__)); \
+    } while (0)
 #endif
 #ifndef TETHER_LOGV_FMT
 #define TETHER_LOGV_FMT(tag, fmt, ...) \
-    Tether::Platform::Logger::instance().logFormatted( \
-        Tether::Platform::LogLevel::Verbose, tag, \
-        std::format(fmt __VA_OPT__(,) __VA_ARGS__))
+    do { \
+        if (Tether::Platform::Logger::instance().isEnabled( \
+                Tether::Platform::LogLevel::Verbose)) \
+            Tether::Platform::Logger::instance().logFormatted( \
+                Tether::Platform::LogLevel::Verbose, tag, \
+                std::format(fmt __VA_OPT__(,) __VA_ARGS__)); \
+    } while (0)
 #endif
 
 static inline void log_buffer_hex(const char* tag, const void* buffer, size_t len, LogLevel lvl) {
