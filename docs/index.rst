@@ -68,6 +68,17 @@ Welcome to the Tether library documentation. Tether is a modular C++ library for
 
 .. toctree::
    :maxdepth: 2
+   :caption: Mesh
+
+   mesh/README
+   mesh/ExactPredicates
+   mesh/DelaunayMesh
+   mesh/Interpolation
+   mesh/RefinementValidation
+   mesh/OctreeGrid
+
+.. toctree::
+   :maxdepth: 2
    :caption: G-Code
 
    gcode/GCodeInterpreterGuide
