@@ -466,7 +466,7 @@ bool FSoESlave::processRxFrame(const uint8_t* data, size_t len) {
 size_t FSoESlave::prepareTxFrame(uint8_t* data, size_t maxLen) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
 
-    if (!initialized_ || maxLen < 8) {
+    if (!initialized_ || maxLen < CRC::MIN_FSOE_FRAME_SIZE) {
         return 0;
     }
 

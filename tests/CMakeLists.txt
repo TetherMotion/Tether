@@ -412,6 +412,7 @@ set(SLAVE_EMULATION_ETG5000_SOURCES
 )
 set(SLAVE_EMULATION_PROFILES_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/slave_emulation/test_slave_profiles_full.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/slave_emulation/test_beckhoff_exact_behavior.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/slave_emulation/test_PcapLogger_coverage.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/slave_emulation/test_cia4xx_profiles.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/slave_emulation/test_slave_logger.cpp"

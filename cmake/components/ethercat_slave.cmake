@@ -56,6 +56,13 @@ if(TETHER_ETHERCAT_SLAVE_SOURCES)
             PUBLIC tether_common tether_hal tether_ethercat_common
         )
 
+        # Exact Beckhoff terminal emulation reuses the library's ETG.5100
+        # slave implementation when the optional FSoE component is enabled.
+        if(TARGET tether_fsoe)
+            target_link_libraries(${_tgt} PUBLIC tether_fsoe)
+            target_compile_definitions(${_tgt} PRIVATE TETHER_SLAVE_HAS_FSOE=1)
+        endif()
+
         set_target_properties(${_tgt} PROPERTIES
             POSITION_INDEPENDENT_CODE ON
             CXX_STANDARD 20

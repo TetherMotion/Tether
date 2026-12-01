@@ -193,7 +193,9 @@ inline EsiChannelLayout esiChannelLayout(const esi::DeviceDef& d) {
         if (e.bit_length == 16 && std::strcmp(e.name, "Value") == 0 && e.tx) ++r.ai;
         if (e.bit_length == 16 && !e.tx &&
             (std::strcmp(e.name, "Analog output") == 0 ||
-             std::strcmp(e.name, "Output") == 0)) ++r.ao;
+             std::strcmp(e.name, "Output") == 0 ||
+             std::strcmp(e.name, "PWM output") == 0 ||
+             std::strcmp(e.name, "Data Out") == 0)) ++r.ao;
     }
     return r;
 }
@@ -265,7 +267,13 @@ fleetInfosFromText(const std::string& text, std::string* err = nullptr) {
             return fail("fleet: unknown module type '" + word + "'");
         const EsiChannelLayout lay = esiChannelLayout(*ed);
         const std::string part = ed->part;
-        std::string base = part + ".c" + std::to_string(coupler);
+        // Order-option suffixes (ELM7211-9019, EL3403-0333, ...) are
+        // revision/order details of the same terminal family.  Runtime
+        // endpoint keys use the canonical family name so the slave-side
+        // control surface, pump endpoint files, and WebUI pdo= names all
+        // spell the same key.
+        const std::string keyPart = part.substr(0, part.find('-'));
+        std::string base = keyPart + ".c" + std::to_string(coupler);
         std::string baseLower = lowerStr(base);
         int occ = ++seen[baseLower];
         FleetSlaveInfo mi;

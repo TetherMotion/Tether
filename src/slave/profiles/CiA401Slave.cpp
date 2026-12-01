@@ -88,6 +88,13 @@ bool nameIs(const char* got, const char* want) {
     return got && want && std::strcmp(got, want) == 0;
 }
 
+bool nameStarts(const char* got, const char* prefix) {
+    if (!got || !prefix) return false;
+    const size_t n = std::strlen(prefix);
+    return std::strncmp(got, prefix, n) == 0 &&
+           (got[n] == '\0' || got[n] == ' ' || got[n] == '_');
+}
+
 void writeBitsLE(uint8_t* ram, uint32_t bit, uint32_t value, uint8_t bits) {
     for (uint8_t i = 0; i < bits; ++i) {
         const uint32_t at = bit + i;
@@ -130,6 +137,7 @@ CiA401Slave::CiA401Slave(const CiA401SlaveConfig& config)
     if (ioConfig_.esiDevice) {
         exactEsi_ = true;
         buildExactEsiLayout();
+        exactBehavior_ = std::make_unique<BeckhoffExactEmulator>(*ioConfig_.esiDevice);
         getCore().setSIIData(buildSiiImage(*ioConfig_.esiDevice,
                                            ioConfig_.identity.vendorId,
                                            ioConfig_.identity.serialNumber,
@@ -160,16 +168,18 @@ void CiA401Slave::buildExactEsiLayout() {
                     static_cast<uint32_t>(sm.phys - 0x1000) * 8 + bitInSm;
 
                 if (tx) {
-                    if (e.bit_length == 1 && nameIs(e.name, "Input"))
+                    if (e.bit_length == 1 && nameStarts(e.name, "Input"))
                         exactDi_.push_back({exactDi_.size(), ramBit});
                     else if (e.bit_length == 16 && nameIs(e.name, "Value"))
                         exactAi_.push_back({exactAi_.size(), ramBit});
                 } else {
-                    if (e.bit_length == 1 && nameIs(e.name, "Output"))
+                    if (e.bit_length == 1 && nameStarts(e.name, "Output"))
                         exactDo_.push_back({exactDo_.size(), ramBit});
                     else if (e.bit_length == 16 &&
                              (nameIs(e.name, "Analog output") ||
-                              nameIs(e.name, "Output")))
+                              nameIs(e.name, "Output") ||
+                              nameIs(e.name, "PWM output") ||
+                              nameIs(e.name, "Data Out")))
                         exactAo_.push_back({exactAo_.size(), ramBit});
                 }
                 bitInSm += e.bit_length;
@@ -329,6 +339,7 @@ void CiA401Slave::updateTxPDO() {
                 (digitalInputs_[byte] & (1u << (e.channel % 8)));
             writeBitsLE(ram, e.ram_bit, v ? 1 : 0, 1);
         }
+        if (exactBehavior_) exactBehavior_->updateTx(ram);
         return;
     }
 
@@ -352,6 +363,7 @@ void CiA401Slave::processRxPDO() {
     if (exactEsi_) {
         const auto* ram = getCore().getProcessDataRAM();
         if (!ram) return;
+        if (exactBehavior_) exactBehavior_->processRx(ram);
         bool digitalChanged = false;
         for (const auto& e : exactDo_) {
             const size_t byte = e.channel / 8;
@@ -407,8 +419,25 @@ void CiA401Slave::processRxPDO() {
 }
 
 void CiA401Slave::simulate(uint64_t deltaNs) {
-    (void)deltaNs;
+    if (exactBehavior_) {
+        if (const auto* ram = getCore().getProcessDataRAM())
+            exactBehavior_->processRx(ram);
+        exactBehavior_->simulate(deltaNs);
+    }
     checkInterrupts();
+}
+
+const std::vector<CiA401Slave::SimulationVariable>& CiA401Slave::simulationVariables() const {
+    static const std::vector<SimulationVariable> empty;
+    return exactBehavior_ ? exactBehavior_->variables() : empty;
+}
+
+bool CiA401Slave::setSimulationVariable(const std::string& key, double value) {
+    return exactBehavior_ && exactBehavior_->setVariable(key, value);
+}
+
+double CiA401Slave::simulationVariable(const std::string& key) const {
+    return exactBehavior_ ? exactBehavior_->variable(key) : 0.0;
 }
 
 // ========================================================================

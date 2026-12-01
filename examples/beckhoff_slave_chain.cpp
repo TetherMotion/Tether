@@ -241,6 +241,59 @@ bool collectFleetIo(std::vector<PendingIo>& out, IoSchemas& s,
                           std::memcpy(dst, &v, 2);
                       });
         }
+
+        // Complex-device physical simulation surface.  The exact ESI
+        // behavior publishes stable, device-oriented variables (encoder
+        // position/velocity, drive faults and digital inputs, serial peer
+        // bytes, power measurements, safe inputs/outputs).  Writable values
+        // are params; read-only values are signals.
+        uint8_t complexOrdinal = 0;
+        for (const auto& var : sl.simulationVariables()) {
+            const std::string suffix = var.key;
+            const std::string nm = inf.key + "." + suffix;
+            ValueType vt = ValueType::I32;
+            if (var.type == EtherCAT::slave::BeckhoffExactEmulator::VariableType::Bool)
+                vt = ValueType::Bool;
+            else if (var.type == EtherCAT::slave::BeckhoffExactEmulator::VariableType::F32)
+                vt = ValueType::F32;
+            PendingIo e;
+            e.ref = s.addScalar(nodeIdx, 8, complexOrdinal++, vt, nm);
+            auto read = [&sl, suffix, vt](void* dst) {
+                const double v = sl.simulationVariable(suffix);
+                if (vt == ValueType::Bool) {
+                    const uint8_t x = v != 0.0;
+                    std::memcpy(dst, &x, 1);
+                } else if (vt == ValueType::F32) {
+                    const float x = static_cast<float>(v);
+                    std::memcpy(dst, &x, 4);
+                } else {
+                    const int32_t x = static_cast<int32_t>(v);
+                    std::memcpy(dst, &x, 4);
+                }
+            };
+            if (var.writable) {
+                auto write = [&sl, suffix, vt](const void* src) {
+                    double v = 0.0;
+                    if (vt == ValueType::Bool) {
+                        uint8_t x = 0;
+                        std::memcpy(&x, src, 1);
+                        v = x != 0;
+                    } else if (vt == ValueType::F32) {
+                        float x = 0.0f;
+                        std::memcpy(&x, src, 4);
+                        v = x;
+                    } else {
+                        int32_t x = 0;
+                        std::memcpy(&x, src, 4);
+                        v = x;
+                    }
+                    sl.setSimulationVariable(suffix, v);
+                };
+                addParam(e, nm, var.description, vt, read, write);
+            } else {
+                addSignal(e, nm, var.description, vt, read);
+            }
+        }
     }
 
     // Liveness counter.

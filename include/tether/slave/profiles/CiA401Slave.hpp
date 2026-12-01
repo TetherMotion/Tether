@@ -44,6 +44,7 @@
 
 #include "slave/profiles/ProfileSlave.hpp"
 #include "profiles/cia401/CiA401Defs.hpp"
+#include "tether/slave/BeckhoffExactEmulator.hpp"
 
 #include <array>
 #include <atomic>
@@ -314,6 +315,24 @@ public:
      */
     using InterruptCallback = std::function<void(size_t group, uint8_t changedBits)>;
     void setInterruptCallback(InterruptCallback callback);
+
+    // ========================================================================
+    // Exact-device simulation variables
+    // ========================================================================
+
+    using SimulationVariable = BeckhoffExactEmulator::Variable;
+
+    /**
+     * Simulation variables exposed by the exact Beckhoff device behavior
+     * (encoder position/velocity, drive digital inputs/faults, serial peer
+     * bytes, power measurements, safe inputs, ...).  Empty for devices that
+     * only have plain digital/analog channels.
+     */
+    const std::vector<SimulationVariable>& simulationVariables() const;
+    /**Write one simulation variable.  Returns false for unknown/read-only keys. */
+    bool setSimulationVariable(const std::string& key, double value);
+    /**Read one simulation variable (0 for unknown keys). */
+    double simulationVariable(const std::string& key) const;
     
     // ========================================================================
     // Error Handling
@@ -407,6 +426,7 @@ private:
     std::vector<ExactBitEntry> exactAi_;
     std::vector<ExactBitEntry> exactAo_;
     bool exactEsi_ = false;
+    std::unique_ptr<BeckhoffExactEmulator> exactBehavior_;
 
     void buildExactEsiLayout();
 
