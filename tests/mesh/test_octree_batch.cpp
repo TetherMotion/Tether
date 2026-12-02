@@ -11,6 +11,7 @@
 #include "mesh/OctreeRefinement.hpp"
 
 #include <cmath>
+#include <cstring>
 #include <functional>
 
 using namespace tether::mesh;
@@ -134,4 +135,49 @@ TEST(OctreeBatch, ShortBatchResultIsRejected) {
         v.assigned = true;
     }
     EXPECT_THROW(inflateOctree<2>(grid, f, icfg), std::runtime_error);
+}
+
+// The shard-parallel Nelder-Mead driver partitions cells across worker
+// threads. Per-cell simplex trajectories are independent of shard
+// composition by construction — vertex values after inflation must be
+// bit-identical to the serial driver regardless of thread count.
+TEST(OctreeBatch, ShardedNelderMeadIsBitIdenticalToSerial) {
+    auto f = objective();
+    auto makeGrid = [&] {
+        OctreeRefineConfig<2> cfg;
+        cfg.tolAbs = 2e-3;
+        cfg.tolRel = 2e-3;
+        cfg.maxVertices = 3000;
+        cfg.seedDepth = 2; // enough leaves that sharding actually engages
+        return refineOctreeAdaptive<2>(VecD<2>(0, 0), VecD<2>(1, 1), f, cfg);
+    };
+    auto inflatedGrid = [&](int threads) {
+        auto res = makeGrid();
+        BatchScalarFunction<2> batch =
+            [&f](const std::vector<VecD<2>>& pts, std::vector<double>& values) {
+                values.resize(pts.size());
+                for (size_t i = 0; i < pts.size(); ++i)
+                    values[i] = f(pts[i]);
+            };
+        OctreeInflationConfig<2> icfg;
+        icfg.batch = batch;
+        icfg.nelderMeadThreads = threads;
+        inflateOctree<2>(res.grid, f, icfg);
+        return res;
+    };
+    auto serial = inflatedGrid(1);
+    auto parallel = inflatedGrid(0); // hardware concurrency
+    ASSERT_GT((int)serial.grid.leaves().size(), 128)
+        << "test requires enough leaves for sharding to engage";
+    expectSameGrid(serial.grid, parallel.grid);
+    // Stricter than EXPECT_DOUBLE_EQ: raw bit equality.
+    for (size_t i = 0; i < serial.grid.vertices().size(); ++i) {
+        uint64_t ba = 0, bb = 0;
+        const double va = serial.grid.vertices()[i].value;
+        const double vb = parallel.grid.vertices()[i].value;
+        static_assert(sizeof(ba) == sizeof(va));
+        std::memcpy(&ba, &va, 8);
+        std::memcpy(&bb, &vb, 8);
+        EXPECT_EQ(ba, bb) << "vertex " << i;
+    }
 }

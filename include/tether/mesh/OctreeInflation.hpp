@@ -35,6 +35,10 @@
 #include <cstring>
 #include <functional>
 #include <map>
+#include <mutex>
+#include <span>
+#include <thread>
+#include <unordered_map>
 #include <vector>
 #include <algorithm>
 
@@ -117,7 +121,24 @@ public:
 
 private:
     std::function<double(const VecD<Dim>&)> m_f;
-    std::map<Key, double> m_cache;
+    struct KeyHash {
+        size_t operator()(const Key& k) const {
+            uint64_t h = 14695981039346656037ULL;
+            for (int d = 0; d < Dim; ++d) {
+                uint64_t bits = k[static_cast<size_t>(d)];
+                for (int b = 0; b < 8; ++b) {
+                    h ^= (bits & 0xff);
+                    h *= 1099511628211ULL;
+                    bits >>= 8;
+                }
+            }
+            return static_cast<size_t>(h);
+        }
+    };
+    /// Point lookups only — ordering is never observed, so a hash table
+    /// replaces the red-black tree purely as a constant-factor host
+    /// optimization. Keys remain exact bit patterns; hashing is exact.
+    std::unordered_map<Key, double, KeyHash> m_cache;
     uint64_t m_hits = 0;
     uint64_t m_misses = 0;
 };
@@ -134,6 +155,16 @@ struct OctreeInflationConfig {
     /// Optional vectorized objective. It must implement the same
     /// mathematical function as the scalar argument of inflateOctree.
     BatchScalarFunction<Dim> batch;
+    /// Worker threads for the shard-parallel batched Nelder-Mead driver.
+    /// 1 = serial (default), >1 or 0 (hardware concurrency) shards cells
+    /// across workers. Sharding is exact — per-cell results are
+    /// independent of shard composition — but measured end-to-end it is
+    /// a pessimization on evaluation-bound backends: shard-smaller
+    /// batches lose vectorization efficiency and dispatch serialization
+    /// through the backend mutex costs more than the parallelized
+    /// bookkeeping saves. Retained as an opt-in because the trade may
+    /// invert for very cheap evaluators on many-core hosts.
+    int nelderMeadThreads = 1;
 };
 
 namespace detail {
@@ -239,11 +270,11 @@ double maximizeOnBox(const std::function<double(const VecD<Dim>&)>& f,
  * the batch.
  */
 template <int Dim>
-std::vector<double> maximizeOnBoxesBatched(
+std::vector<double> maximizeOnBoxesBatchedSerial(
     const BatchScalarFunction<Dim>& batch,
-    const std::vector<VecD<Dim>>& lo,
-    const std::vector<VecD<Dim>>& hi,
-    const std::vector<std::vector<std::pair<VecD<Dim>, double>>>& seeds,
+    std::span<const VecD<Dim>> lo,
+    std::span<const VecD<Dim>> hi,
+    std::span<const std::vector<std::pair<VecD<Dim>, double>>> seeds,
     int iters) {
     if (!batch)
         throw std::invalid_argument("maximizeOnBoxesBatched: empty batch objective");
@@ -457,6 +488,79 @@ std::vector<double> maximizeOnBoxesBatched(
     return out;
 }
 
+/**
+ * Shard-parallel counterpart driver. The per-cell maximization result is
+ * documented to be independent of batch composition — every simplex
+ * follows the same branch decisions and the batch contract is exact
+ * per-point evaluation — so partitioning cells across threads produces
+ * bit-identical results while the serial host bookkeeping (sorting,
+ * centroids, clipping per cell per iteration) parallelizes near-linearly.
+ *
+ * The shared batch objective is serialized through a mutex: accelerated
+ * backends are not required to be thread-safe (the Vulkan evaluator is
+ * explicitly not), and evaluation is typically fast compared with the
+ * host-side simplex bookkeeping this parallelizes. While one shard is
+ * inside its dispatch the others overlap their bookkeeping phases.
+ *
+ * threads: 0 = hardware concurrency, 1 = serial, capped so every shard
+ * holds enough cells to amortize dispatch synchronization.
+ */
+template <int Dim>
+std::vector<double> maximizeOnBoxesBatched(
+    const BatchScalarFunction<Dim>& batch,
+    std::span<const VecD<Dim>> lo,
+    std::span<const VecD<Dim>> hi,
+    std::span<const std::vector<std::pair<VecD<Dim>, double>>> seeds,
+    int iters, int threads = 0) {
+    const size_t n = lo.size();
+    if (threads == 0)
+        threads = static_cast<int>(std::thread::hardware_concurrency());
+    if (threads < 1)
+        threads = 1;
+    // At least ~64 cells per shard — below that the synchronization
+    // overhead exceeds the bookkeeping being parallelized.
+    const size_t maxUseful = std::max<size_t>(1, n / 64);
+    const int t = static_cast<int>(
+        std::min<size_t>(static_cast<size_t>(threads), maxUseful));
+    if (t <= 1)
+        return maximizeOnBoxesBatchedSerial<Dim>(batch, lo, hi, seeds, iters);
+
+    // Contiguous shards: costs per cell are uniform, and contiguity
+    // keeps shard-local vectors cache-friendly.
+    std::mutex batchMutex;
+    auto guardedBatch = [&](const std::vector<VecD<Dim>>& points,
+                            std::vector<double>& values) {
+        std::lock_guard<std::mutex> lock(batchMutex);
+        batch(points, values);
+    };
+
+    std::vector<std::vector<double>> shardResults(static_cast<size_t>(t));
+    std::vector<std::thread> workers;
+    workers.reserve(static_cast<size_t>(t));
+    for (int shard = 0; shard < t; ++shard) {
+        const size_t begin = n * static_cast<size_t>(shard) / static_cast<size_t>(t);
+        const size_t end = n * static_cast<size_t>(shard + 1) / static_cast<size_t>(t);
+        workers.emplace_back([&, begin, end, shard] {
+            shardResults[static_cast<size_t>(shard)] =
+                maximizeOnBoxesBatchedSerial<Dim>(
+                    guardedBatch,
+                    std::span<const VecD<Dim>>(lo).subspan(begin, end - begin),
+                    std::span<const VecD<Dim>>(hi).subspan(begin, end - begin),
+                    std::span<const std::vector<std::pair<VecD<Dim>, double>>>(
+                        seeds).subspan(begin, end - begin),
+                    iters);
+        });
+    }
+    for (auto& w : workers)
+        w.join();
+
+    std::vector<double> out;
+    out.reserve(n);
+    for (const auto& sr : shardResults)
+        out.insert(out.end(), sr.begin(), sr.end());
+    return out;
+}
+
 } // namespace detail
 
 namespace detail {
@@ -475,7 +579,23 @@ void inflateOctreeBatched(OctreeGrid<Dim>& grid,
     // in the identical arithmetic order in the second pass, so the same
     // bit keys are produced without storing one copy per cell.
     std::vector<VecD<Dim>> uniqueSeedPoints;
-    std::map<typename BitExactMemo<Dim>::Key, size_t> uniqueSeedIndex;
+    struct SeedKeyHash {
+        size_t operator()(const typename BitExactMemo<Dim>::Key& k) const {
+            uint64_t h = 14695981039346656037ULL;
+            for (int d = 0; d < Dim; ++d) {
+                uint64_t bits = k[static_cast<size_t>(d)];
+                for (int b = 0; b < 8; ++b) {
+                    h ^= (bits & 0xff);
+                    h *= 1099511628211ULL;
+                    bits >>= 8;
+                }
+            }
+            return static_cast<size_t>(h);
+        }
+    };
+    std::unordered_map<typename BitExactMemo<Dim>::Key, size_t, SeedKeyHash> uniqueSeedIndex;
+    uniqueSeedIndex.reserve(leafCount * 4);
+    uniqueSeedPoints.reserve(leafCount * 4);
     const int ns = cfg.latticeSamples;
     if (ns < 1)
         throw std::invalid_argument("inflateOctree: latticeSamples must be >= 1");
@@ -495,9 +615,19 @@ void inflateOctreeBatched(OctreeGrid<Dim>& grid,
         hi = grid.position(cornerMax);
     };
 
-    for (int cell : leaves) {
+    // Single enumeration pass: per-cell seed indices into the
+    // deduplicated point list are stored as they are built, so the
+    // gather below needs no second lattice reconstruction and no second
+    // round of hash lookups — historically the largest serial host cost
+    // of inflation in high dimensions ((ns+1)^Dim positions per cell,
+    // twice). Positions are regenerated in the identical arithmetic
+    // order, so per-cell seed ordering is unchanged.
+    std::vector<std::vector<size_t>> cellSeedIndex(leafCount);
+    for (size_t li = 0; li < leafCount; ++li) {
         VecD<Dim> lo, hi;
-        cellBox(cell, lo, hi);
+        cellBox(leaves[li], lo, hi);
+        auto& indices = cellSeedIndex[li];
+        indices.reserve(static_cast<size_t>(seedsPerCell));
         for (int t = 0; t < seedsPerCell; ++t) {
             int rem = t;
             VecD<Dim> p;
@@ -507,8 +637,11 @@ void inflateOctreeBatched(OctreeGrid<Dim>& grid,
                 p[d] = lo[d] + (hi[d] - lo[d]) * double(k) / double(ns);
             }
             const auto key = BitExactMemo<Dim>::keyOf(p);
-            if (uniqueSeedIndex.emplace(key, uniqueSeedPoints.size()).second)
+            const auto [it, inserted] =
+                uniqueSeedIndex.emplace(key, uniqueSeedPoints.size());
+            if (inserted)
                 uniqueSeedPoints.push_back(p);
+            indices.push_back(it->second);
         }
     }
 
@@ -526,6 +659,9 @@ void inflateOctreeBatched(OctreeGrid<Dim>& grid,
     for (size_t li = 0; li < leafCount; ++li) {
         cellBox(leaves[li], lo[li], hi[li]);
         seeds[li].reserve(static_cast<size_t>(seedsPerCell));
+        // Rebuild positions in enumeration order — identical arithmetic
+        // to the first pass, but now without any hash lookups: seed
+        // values come straight from the stored dedup indices.
         for (int t = 0; t < seedsPerCell; ++t) {
             int rem = t;
             VecD<Dim> p;
@@ -534,9 +670,7 @@ void inflateOctreeBatched(OctreeGrid<Dim>& grid,
                 rem /= (ns + 1);
                 p[d] = lo[li][d] + (hi[li][d] - lo[li][d]) * double(k) / double(ns);
             }
-            const auto key = BitExactMemo<Dim>::keyOf(p);
-            const size_t index = uniqueSeedIndex.at(key);
-            const double value = uniqueSeedValues[index];
+            const double value = uniqueSeedValues[cellSeedIndex[li][static_cast<size_t>(t)]];
             seeds[li].emplace_back(p, value);
             seedMax[li] = std::max(seedMax[li], value);
         }
@@ -545,7 +679,7 @@ void inflateOctreeBatched(OctreeGrid<Dim>& grid,
     std::vector<double> cellMax(grid.cells().size(), -1e300);
     if (cfg.nelderMead) {
         const std::vector<double> polished = maximizeOnBoxesBatched<Dim>(
-            batch, lo, hi, seeds, cfg.nelderMeadIters);
+            batch, lo, hi, seeds, cfg.nelderMeadIters, cfg.nelderMeadThreads);
         for (size_t li = 0; li < leafCount; ++li)
             cellMax[leaves[li]] = std::max(seedMax[li], polished[li]);
     } else {
@@ -559,24 +693,54 @@ void inflateOctreeBatched(OctreeGrid<Dim>& grid,
     // subsequent interpolant evaluations would reuse pre-inflation
     // hanging-node constraints.
     grid.invalidateCornerCache();
-    for (auto& v : grid.vertices()) {
-        double mx = v.value; // never below its own exact value
+    // Ring dilation: every vertex adopts the max over touching cells.
+    // Vertices are independent — reads are shared/immutable and writes
+    // are disjoint per vertex, so results are bit-identical under
+    // parallel chunking. The per-vertex cost is 2^Dim tree descents,
+    // the second-largest serial host cost of inflation.
+    {
+        auto& verts = grid.vertices();
+        const size_t nv = verts.size();
+        unsigned nthreads = std::thread::hardware_concurrency();
+        if (nthreads < 1)
+            nthreads = 1;
+        const size_t maxUseful = std::max<size_t>(1, nv / 256);
+        const int t = static_cast<int>(std::min<size_t>(nthreads, maxUseful));
         const int64_t root = int64_t{1} << OctreeGrid<Dim>::maxDepth;
-        for (int bits = 0; bits < NC; ++bits) {
-            Coord probe = v.coord;
-            for (int d = 0; d < Dim; ++d)
-                probe[d] += (bits & (1 << d)) ? 1 : -1;
-            bool inside = true;
-            for (int d = 0; d < Dim; ++d)
-                if (probe[d] < 0 || probe[d] > root)
-                    inside = false;
-            if (!inside)
-                continue;
-            const int leaf = grid.leafAt(probe);
-            mx = std::max(mx, cellMax[leaf]);
+        auto dilate = [&](size_t begin, size_t end) {
+            for (size_t vi = begin; vi < end; ++vi) {
+                auto& v = verts[vi];
+                double mx = v.value; // never below its own exact value
+                for (int bits = 0; bits < NC; ++bits) {
+                    Coord probe = v.coord;
+                    for (int d = 0; d < Dim; ++d)
+                        probe[d] += (bits & (1 << d)) ? 1 : -1;
+                    bool inside = true;
+                    for (int d = 0; d < Dim; ++d)
+                        if (probe[d] < 0 || probe[d] > root)
+                            inside = false;
+                    if (!inside)
+                        continue;
+                    const int leaf = grid.leafAt(probe);
+                    mx = std::max(mx, cellMax[leaf]);
+                }
+                mx += cfg.marginAbs + cfg.marginRel * std::abs(mx);
+                v.value = std::max(v.value, mx);
+            }
+        };
+        if (t <= 1) {
+            dilate(0, nv);
+        } else {
+            std::vector<std::thread> pool;
+            pool.reserve(static_cast<size_t>(t));
+            for (int shard = 0; shard < t; ++shard) {
+                const size_t begin = nv * static_cast<size_t>(shard) / static_cast<size_t>(t);
+                const size_t end = nv * static_cast<size_t>(shard + 1) / static_cast<size_t>(t);
+                pool.emplace_back(dilate, begin, end);
+            }
+            for (auto& th : pool)
+                th.join();
         }
-        mx += cfg.marginAbs + cfg.marginRel * std::abs(mx);
-        v.value = std::max(v.value, mx);
     }
 }
 
