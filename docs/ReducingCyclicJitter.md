@@ -254,11 +254,12 @@ The knobs, what they cost, and when to use them:
 
 ### Validate the isolation empirically
 
-Build and run the Linux-only `cpu_isolation_test` example.  It starts an
+Build and run the Linux-only `cpu_isolation_test` tool.  It starts an
 external adversarial process pinned to the claimed CPU (and, with
-`--isolate-siblings`, every reserved hyperthread sibling), counts where that
-process actually executes, measures RT-worker throughput loss, and checks
-cgroup teardown afterwards:
+`--isolate-siblings`, every reserved hyperthread sibling), runs separate
+CPU-load and memory-bandwidth proofs at 0%/50%/100% generated load, counts
+where that process actually executes, measures RT-worker throughput loss,
+and checks cgroup teardown afterwards:
 
 ```bash
 cmake --build build --target cpu_isolation_test -j8
