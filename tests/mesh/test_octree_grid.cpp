@@ -8,6 +8,7 @@
 #include "mesh/OctreeRefinement.hpp"
 
 #include <cmath>
+#include <sstream>
 
 using namespace tether::mesh;
 
@@ -171,4 +172,81 @@ TEST(OctreeGrid, ThreeDimensionalSmoke) {
     }
     EXPECT_LT(worst, 5e-2) << "verts=" << res.grid.vertexCount();
     EXPECT_GT(res.grid.vertexCount(), 100);
+}
+
+// ---------------------------------------------------------------------------
+// Regression tests for the constrained-value cache and the incremental
+// hanging-classification update.
+// ---------------------------------------------------------------------------
+
+// The corner-value cache memoizes hanging-node constraint resolutions
+// per structural generation. Mutating vertex values without structural
+// refinement (inflation!) must invalidate it, or subsequent evals would
+// reuse pre-mutation constraints and silently underestimate. Ground
+// truth: a serialize/deserialize round-trip restarts with cold caches,
+// so both states must agree bit-exactly.
+TEST(OctreeGrid, CachedConstraintsBitExactAfterValueMutation) {
+    OctreeGrid<3> g(VecD<3>(0, 0, 0), VecD<3>(1, 1, 1));
+    // Targeted refinement producing hanging nodes at several levels.
+    for (int step = 0; step < 4; ++step) {
+        const double t = 0.13 + 0.17 * step;
+        g.refine(g.leafAtPhysical(VecD<3>(t, 0.31, 0.57)));
+    }
+    ASSERT_GT([&] {
+        int n = 0;
+        for (const auto& v : g.vertices())
+            if (v.hanging)
+                ++n;
+        return n;
+    }(), 0);
+    for (auto& v : g.vertices()) {
+        const auto p = g.position(v.coord);
+        v.value = p[0] * p[0] + p[1] * p[2] + 0.3 * p[2];
+    }
+    std::vector<VecD<3>> probes;
+    for (int i = 0; i < 300; ++i) {
+        const double a = 0.021 + 0.0031 * i;
+        probes.emplace_back(a, 0.5 * a + 0.1, 1.0 - 0.7 * a);
+    }
+    // Populate caches before mutation.
+    for (const auto& q : probes)
+        (void)g.eval(q);
+    // Inflation-style mutation: raise values without structural change.
+    for (auto& v : g.vertices())
+        v.value += 0.25 + 0.1 * v.coord[0] / double(int64_t{1} << OctreeGrid<3>::maxDepth);
+    g.invalidateCornerCache();
+    std::vector<double> mutated;
+    for (const auto& q : probes)
+        mutated.push_back(g.eval(q));
+
+    std::stringstream ss;
+    g.writeBinary(ss);
+    auto fresh = OctreeGrid<3>::readBinary(ss);
+    for (size_t i = 0; i < probes.size(); ++i) {
+        const double truth = fresh.eval(probes[i]);
+        EXPECT_EQ(mutated[i], truth)
+            << "probe " << i << " — stale or incorrect constraint cache";
+    }
+}
+
+// refine() reclassifies hanging vertices locally. The local update must
+// reproduce the full refreshHanging() recomputation bit-exactly after
+// every split, including deep grading cascades.
+TEST(OctreeGrid, IncrementalHangingMatchesFullRecompute) {
+    for (uint64_t seed : {7ULL, 99ULL}) {
+        OctreeGrid<3> g(VecD<3>(0, 0, 0), VecD<3>(1, 1, 1));
+        uint64_t state = seed * 2862933555777941757ULL + 3037000493ULL;
+        for (int op = 0; op < 30; ++op) {
+            const auto leaves = g.leaves();
+            state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+            g.refine(leaves[state % leaves.size()]);
+            std::vector<char> before;
+            for (const auto& v : g.vertices())
+                before.push_back(v.hanging ? 1 : 0);
+            g.refreshHanging(); // ground truth, idempotent when correct
+            for (size_t i = 0; i < g.vertices().size(); ++i)
+                EXPECT_EQ((g.vertices()[i].hanging ? 1 : 0), before[i])
+                    << "seed " << seed << " op " << op << " vertex " << i;
+        }
+    }
 }

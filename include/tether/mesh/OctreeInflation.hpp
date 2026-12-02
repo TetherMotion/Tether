@@ -554,6 +554,11 @@ void inflateOctreeBatched(OctreeGrid<Dim>& grid,
     }
 
     // Ring dilation: every vertex adopts the max over touching cells.
+    // The writes below change vertex values without any structural
+    // refinement — invalidate memoized constrained-value resolutions or
+    // subsequent interpolant evaluations would reuse pre-inflation
+    // hanging-node constraints.
+    grid.invalidateCornerCache();
     for (auto& v : grid.vertices()) {
         double mx = v.value; // never below its own exact value
         const int64_t root = int64_t{1} << OctreeGrid<Dim>::maxDepth;
@@ -643,6 +648,7 @@ void inflateOctree(OctreeGrid<Dim>& grid,
         cellMax[cell] = mx;
     }
     // Ring dilation: every vertex adopts the max over touching cells.
+    grid.invalidateCornerCache(); // values change without structural refinement
     for (auto& v : grid.vertices()) {
         double mx = v.value; // never below its own exact value
         const int64_t root = int64_t{1} << OctreeGrid<Dim>::maxDepth;

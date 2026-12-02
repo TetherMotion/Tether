@@ -280,6 +280,11 @@ refineOctreeAdaptive(const VecD<Dim>& boxMin, const VecD<Dim>& boxMax,
                 break;
             }
             const auto before = grid.cells().size();
+            // New vertices are appended contiguously by splitRaw (grading
+            // cascades included), and previously assigned vertices never
+            // revert — scanning the whole vertex vector per split is an
+            // unnecessary O(vertices) pass on top of refine() itself.
+            const size_t vBefore = grid.vertices().size();
             grid.refine(cell);
             ind.erase(cell);
 
@@ -293,15 +298,17 @@ refineOctreeAdaptive(const VecD<Dim>& boxMin, const VecD<Dim>& boxMax,
             // unassigned vertices are independent lattice positions and
             // can be evaluated in one batch.
             std::vector<VecD<Dim>> newPositions;
-            for (const auto& v : grid.vertices())
-                if (!v.assigned)
-                    newPositions.push_back(grid.position(v.coord));
+            for (size_t vi = vBefore; vi < grid.vertices().size(); ++vi)
+                if (!grid.vertices()[vi].assigned)
+                    newPositions.push_back(grid.position(grid.vertices()[vi].coord));
             evalFm.prime(newPositions);
-            for (auto& v : grid.vertices())
+            for (size_t vi = vBefore; vi < grid.vertices().size(); ++vi) {
+                auto& v = grid.vertices()[vi];
                 if (!v.assigned) {
                     v.value = evalFm.value(grid.position(v.coord));
                     v.assigned = true;
                 }
+            }
 
             // Prime all child-probe positions in a single batch before
             // computing the per-cell indicators. This preserves the exact

@@ -49,6 +49,7 @@
 #include <cmath>
 #include <cstdint>
 #include <map>
+#include <unordered_map>
 #include <vector>
 
 namespace tether::mesh {
@@ -80,6 +81,15 @@ public:
         bool hanging = false;   ///< constrained — value tracks coarse interpolant
         bool assigned = false;  ///< value has been set by the driver
         int constrainingLeaf = -1; ///< coarser leaf providing the constraint
+        /// Memoized constrained-interpolant resolution, valid only while
+        /// the mesh structure is unchanged (tagged by m_generation).
+        /// Within a fixed structure cornerValue is a pure function of the
+        /// vertex position, but naive resolution fans out recursively over
+        /// 2^Dim corners per level — the dominant cost of high-dimensional
+        /// refinement. The cache is never serialized; it is a pure
+        /// performance device with no effect on results.
+        mutable double constrainedCache = 0.0;
+        mutable int cacheGeneration = -1;
     };
 
     OctreeGrid(const Vec& boxMin, const Vec& boxMax)
@@ -200,9 +210,16 @@ public:
             return false;
         if (m_cells[cell].level >= maxDepth - 1)
             return false;
-        enforceGrading(cell);
-        splitRaw(cell);
-        refreshHanging();
+        // Grading cascades split cells recursively; every split cell is
+        // collected so the hanging reclassification below can be LOCAL.
+        // A full refreshHanging() per split is O(vertices x 2^Dim x depth)
+        // and dominates generation cost quadratically in high dimensions,
+        // while a split can only change the classification of vertices
+        // whose +-1 lattice-unit probes reach into the split cell — a
+        // tiny subset tested by cheap integer box containment.
+        std::vector<std::pair<Coord, int64_t>> splits;
+        splitRecursive(cell, splits);
+        refreshHangingLocal(splits);
         return true;
     }
 
@@ -219,38 +236,80 @@ public:
      * offline, and the test files are the first consumers.
      */
     void refreshHanging() {
+        for (auto& v : m_vertices)
+            classifyVertex(v);
+    }
+
+private:
+    /// Recompute the hanging classification of one vertex — the probe
+    /// logic factored out of refreshHanging so local updates can apply
+    /// exactly the same classification rule.
+    void classifyVertex(Vertex& v) const {
+        const int lvl = latticeLevel(v.coord);
+        // Examine leaves in all 2^Dim octants around the vertex:
+        // descend at a tiny offset into each touching cell. The
+        // offset must not cross integer boundaries — use ±half of
+        // unit lattice spacing which stays inside the touching
+        // cell regardless of its size.
+        int minLeafLevel = maxDepth;
+        int minLeaf = -1;
+        for (int bits = 0; bits < NC; ++bits) {
+            Coord probe = v.coord;
+            for (int d = 0; d < Dim; ++d)
+                probe[d] += (bits & (1 << d)) ? 1 : -1;
+            // Probes outside the domain have no leaf — skip by
+            // clamping into the box interior.
+            bool inside = true;
+            const int64_t root = int64_t{1} << maxDepth;
+            for (int d = 0; d < Dim; ++d)
+                if (probe[d] < 0 || probe[d] > root)
+                    inside = false;
+            if (!inside)
+                continue;
+            const int leaf = leafAt(probe);
+            if (m_cells[leaf].level < minLeafLevel) {
+                minLeafLevel = m_cells[leaf].level;
+                minLeaf = leaf;
+            }
+        }
+        v.hanging = (minLeafLevel < lvl);
+        v.constrainingLeaf = v.hanging ? minLeaf : -1;
+    }
+
+    /// Reclassify only vertices whose probe neighborhood can reach a
+    /// split cell. A vertex classification depends only on the leaves
+    /// its 2^Dim probes (at +-1 lattice unit per axis) descend into;
+    /// splitting a cell changes leaf structure strictly inside that
+    /// cell, so vertices whose expanded-box test fails are provably
+    /// invariant — including their constrainingLeaf pointer, because a
+    /// constraining leaf must geometrically contain the vertex. The
+    /// +-1 expansion covers boundary-tie descents on face planes.
+    void refreshHangingLocal(
+        const std::vector<std::pair<Coord, int64_t>>& splits) {
         for (auto& v : m_vertices) {
-            const int lvl = latticeLevel(v.coord);
-            // Examine leaves in all 2^Dim octants around the vertex:
-            // descend at a tiny offset into each touching cell. The
-            // offset must not cross integer boundaries — use ±half of
-            // unit lattice spacing which stays inside the touching
-            // cell regardless of its size.
-            int minLeafLevel = maxDepth;
-            int minLeaf = -1;
-            for (int bits = 0; bits < NC; ++bits) {
-                Coord probe = v.coord;
-                for (int d = 0; d < Dim; ++d)
-                    probe[d] += (bits & (1 << d)) ? 1 : -1;
-                // Probes outside the domain have no leaf — skip by
-                // clamping into the box interior.
+            bool affected = false;
+            for (const auto& sp : splits) {
+                const Coord& cmin = sp.first;
+                const int64_t csize = sp.second;
                 bool inside = true;
-                const int64_t root = int64_t{1} << maxDepth;
-                for (int d = 0; d < Dim; ++d)
-                    if (probe[d] < 0 || probe[d] > root)
+                for (int d = 0; d < Dim; ++d) {
+                    if (v.coord[d] < cmin[d] - 1 ||
+                        v.coord[d] > cmin[d] + csize + 1) {
                         inside = false;
-                if (!inside)
-                    continue;
-                const int leaf = leafAt(probe);
-                if (m_cells[leaf].level < minLeafLevel) {
-                    minLeafLevel = m_cells[leaf].level;
-                    minLeaf = leaf;
+                        break;
+                    }
+                }
+                if (inside) {
+                    affected = true;
+                    break;
                 }
             }
-            v.hanging = (minLeafLevel < lvl);
-            v.constrainingLeaf = v.hanging ? minLeaf : -1;
+            if (affected)
+                classifyVertex(v);
         }
     }
+
+public:
 
     /**
      * Evaluate the continuous interpolant at physical point x.
@@ -273,6 +332,16 @@ public:
             *hintLeaf = leaf;
         return evalInLeaf(leaf, x);
     }
+
+    /// Invalidate memoized constrained-value resolutions. MUST be called
+    /// after any external write to vertex values that is not accompanied
+    /// by a structural refinement (structural splits bump the generation
+    /// internally). Inflation-style value raising is the canonical case:
+    /// a hanging vertex's constrained value is the interpolant of its
+    /// constraining leaf's corners, so raising those corner values
+    /// invalidates every cached resolution transitively dependent on
+    /// them — only a global generation bump is correct.
+    void invalidateCornerCache() { ++m_generation; }
 
     /// Multilinear interpolation inside a known leaf (no location).
     double evalInLeaf(int leaf, const Vec& x) const {
@@ -317,7 +386,12 @@ public:
             return v.value;
         if (v.constrainingLeaf < 0)
             return v.value; // structural inconsistency — best effort
-        return evalInLeaf(v.constrainingLeaf, position(cc));
+        if (v.cacheGeneration == m_generation)
+            return v.constrainedCache;
+        const double resolved = evalInLeaf(v.constrainingLeaf, position(cc));
+        v.constrainedCache = resolved;
+        v.cacheGeneration = m_generation;
+        return resolved;
     }
 
     // ---- binary serialization (see docs/mesh/RefinementValidation.md) ----
@@ -444,8 +518,24 @@ private:
      * strictly coarser than `cell` is split first (recursively).
      * Neighbor finding descends at a probe just across each face.
      */
-    void enforceGrading(int cell) {
-        // Copy geometry — recursive refine() push_backs into m_cells
+    /// Grading-cascade driver: enforce grading around cell, then split
+    /// it, recording every split cell (min,size) in splits. Splitting a
+    /// strictly coarser neighbor can never split the target cell itself
+    /// (the cascade only ever propagates to coarser cells), so the
+    /// target is still a leaf when its own splitRaw runs — the same
+    /// ordering invariant the recursive refine() implementation had.
+    void splitRecursive(int cell,
+                        std::vector<std::pair<Coord, int64_t>>& splits) {
+        enforceGrading(cell, splits);
+        const Coord cmin = m_cells[cell].min;
+        const int64_t csize = m_cells[cell].size;
+        splitRaw(cell);
+        splits.push_back({cmin, csize});
+    }
+
+    void enforceGrading(int cell,
+                        std::vector<std::pair<Coord, int64_t>>& splits) {
+        // Copy geometry — recursive splitting push_backs into m_cells
         // and would dangle any reference held across the recursion.
         const Coord cmin = m_cells[cell].min;
         const int64_t csize = m_cells[cell].size;
@@ -467,8 +557,9 @@ private:
                 if (!inside)
                     continue;
                 const int nbr = leafAt(probe);
-                if (m_cells[nbr].level < clevel)
-                    refine(nbr); // recursive — re-enters enforceGrading
+                if (m_cells[nbr].level < clevel &&
+                    m_cells[nbr].leaf)
+                    splitRecursive(nbr, splits); // recursive cascade
             }
         }
     }
@@ -479,6 +570,11 @@ private:
         const int clevel = m_cells[cell].level;
         const int64_t half = m_cells[cell].size >> 1;
         m_cells[cell].leaf = false;
+        // Structural change: constrained-value resolutions memoized in
+        // the vertices are no longer guaranteed to match the new leaf
+        // structure. Tagging with a fresh generation lazily invalidates
+        // them without an O(vertices) pass.
+        ++m_generation;
         for (int k = 0; k < NC; ++k) {
             Cell ch;
             for (int d = 0; d < Dim; ++d)
@@ -504,12 +600,28 @@ private:
     Vec m_boxMin, m_boxMax;
     std::vector<Cell> m_cells;
     std::vector<Vertex> m_vertices;
-    struct CoordLess {
-        bool operator()(const Coord& a, const Coord& b) const {
-            return a < b;
+    int m_generation = 0;
+    struct CoordHash {
+        size_t operator()(const Coord& c) const {
+            // FNV-1a over the integer lattice coordinates. Coordinates
+            // are exact integers, so hashing is exact — never approximate.
+            uint64_t h = 14695981039346656037ULL;
+            for (int d = 0; d < Dim; ++d) {
+                uint64_t bits = static_cast<uint64_t>(c[d]);
+                for (int b = 0; b < 8; ++b) {
+                    h ^= (bits & 0xff);
+                    h *= 1099511628211ULL;
+                    bits >>= 8;
+                }
+            }
+            return static_cast<size_t>(h);
         }
     };
-    std::map<Coord, int, CoordLess> m_vertexMap;
+    /// Vertex lookup is the hottest operation of interpolation (once per
+    /// corner per evalInLeaf). Only point lookups are ever performed, so
+    /// ordering is irrelevant and a hash table replaces the red-black
+    /// tree purely as a constant-factor optimization.
+    std::unordered_map<Coord, int, CoordHash> m_vertexMap;
 };
 
 } // namespace tether::mesh
