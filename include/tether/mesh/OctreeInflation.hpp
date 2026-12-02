@@ -611,7 +611,7 @@ void inflateOctreeBatched(OctreeGrid<Dim>& grid,
         lo = grid.position(c.min);
         Coord cornerMax = c.min;
         for (int d = 0; d < Dim; ++d)
-            cornerMax[d] += c.size;
+            cornerMax[d] += c.size[static_cast<size_t>(d)];
         hi = grid.position(cornerMax);
     };
 
@@ -775,7 +775,7 @@ void inflateOctree(OctreeGrid<Dim>& grid,
         const VecD<Dim> lo = grid.position(c.min);
         Coord cornerMax = c.min;
         for (int d = 0; d < Dim; ++d)
-            cornerMax[d] += c.size;
+            cornerMax[d] += c.size[static_cast<size_t>(d)];
         const VecD<Dim> hi = grid.position(cornerMax);
         // Lattice seeds, pre-evaluated through the memo.
         std::vector<std::pair<VecD<Dim>, double>> seeds;

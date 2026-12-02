@@ -69,9 +69,16 @@ public:
 
     struct Cell {
         Coord min{};            ///< integer lattice coords of min corner
-        int64_t size = 0;       ///< lattice edge length (power of two)
+        Coord size{};           ///< per-axis lattice edge lengths (powers of two)
         int level = 0;          ///< depth in the tree (root = 0)
-        std::array<int, NC> children{}; ///< child cell indices, -1 when leaf
+        /// Axis this cell is split along, -1 for leaves. Anisotropic
+        /// refinement splits ONE axis at a time: curvature in smooth
+        /// dimensions (e.g. the nearly-invariant terminal spin of a
+        /// robot arm) no longer pays the 2^Dim vertex fanout of
+        /// isotropic splits. Binary splits keep the dyadic integer
+        /// lattice exact in every axis.
+        int splitAxis = -1;
+        std::array<int, 2> children{-1, -1}; ///< low/high along splitAxis
         bool leaf = true;
     };
 
@@ -97,7 +104,7 @@ public:
         const int64_t root = int64_t{1} << maxDepth;
         Cell c;
         c.min.fill(0);
-        c.size = root;
+        c.size.fill(root);
         c.level = 0;
         c.children.fill(-1);
         m_cells.push_back(c);
@@ -178,12 +185,10 @@ public:
         int cell = 0;
         while (!m_cells[cell].leaf) {
             const Cell& cur = m_cells[cell];
-            int k = 0;
-            const int64_t half = cur.size >> 1;
-            for (int d = 0; d < Dim; ++d)
-                if (c[d] >= cur.min[d] + half)
-                    k |= (1 << d);
-            cell = m_cells[cell].children[k];
+            const int ax = cur.splitAxis;
+            const int64_t half = cur.size[static_cast<size_t>(ax)] >> 1;
+            cell = cur.children[
+                (c[ax] >= cur.min[ax] + half) ? 1 : 0];
         }
         return cell;
     }
@@ -205,11 +210,28 @@ public:
      * first. Returns false when the cell is not a leaf or maxDepth
      * would be exceeded.
      */
-    bool refine(int cell) {
+    /// Refine leaf cell `cell` by bisecting it along `axis` (-1 = longest
+    /// lattice axis, the deterministic default). Single-axis splitting is
+    /// the anisotropic-refinement primitive: curvature localized in a
+    /// subset of dimensions no longer pays the full 2^Dim fanout.
+    bool refine(int cell, int axis = -1) {
         if (cell < 0 || cell >= (int)m_cells.size() || !m_cells[cell].leaf)
             return false;
         if (m_cells[cell].level >= maxDepth - 1)
             return false;
+        if (axis < 0) {
+            // Longest-axis splitting keeps isotropic-shaped cells roughly
+            // cubic when the driver has no axis preference; ties resolve
+            // to the lower axis index for determinism.
+            int64_t best = -1;
+            for (int d = 0; d < Dim; ++d)
+                if (m_cells[cell].size[static_cast<size_t>(d)] > best) {
+                    best = m_cells[cell].size[static_cast<size_t>(d)];
+                    axis = d;
+                }
+        }
+        if (m_cells[cell].size[static_cast<size_t>(axis)] < 2)
+            return false; // axis at maximum dyadic depth
         // Grading cascades split cells recursively; every split cell is
         // collected so the hanging reclassification below can be LOCAL.
         // A full refreshHanging() per split is O(vertices x 2^Dim x depth)
@@ -217,8 +239,8 @@ public:
         // while a split can only change the classification of vertices
         // whose +-1 lattice-unit probes reach into the split cell — a
         // tiny subset tested by cheap integer box containment.
-        std::vector<std::pair<Coord, int64_t>> splits;
-        splitRecursive(cell, splits);
+        std::vector<std::tuple<Coord, Coord>> splits;
+        splitRecursive(cell, axis, splits);
         refreshHangingLocal(splits);
         return true;
     }
@@ -245,20 +267,24 @@ private:
     /// logic factored out of refreshHanging so local updates can apply
     /// exactly the same classification rule.
     void classifyVertex(Vertex& v) const {
-        const int lvl = latticeLevel(v.coord);
-        // Examine leaves in all 2^Dim octants around the vertex:
-        // descend at a tiny offset into each touching cell. The
-        // offset must not cross integer boundaries — use ±half of
-        // unit lattice spacing which stays inside the touching
-        // cell regardless of its size.
-        int minLeafLevel = maxDepth;
-        int minLeaf = -1;
+        // Geometric corner-membership test, valid for anisotropic cells:
+        // v is a corner of leaf L iff in every axis its coordinate is
+        // aligned with the leaf's dyadic edge grid. Cell min coordinates
+        // are multiples of the per-axis sizes by construction (induction
+        // over binary splits), so alignment reduces to divisibility.
+        // v is hanging iff at least one touching leaf does NOT have it
+        // as a corner — the exact generalization of the isotropic
+        // level-comparison rule. The constraining leaf is the first
+        // failing leaf in probe order; determinism is what matters —
+        // the continuous interpolant is unique across conforming
+        // interfaces, so any touching failing leaf yields the same
+        // mathematical value.
+        int constraining = -1;
+        int64_t bestMinLogSize = -1;
         for (int bits = 0; bits < NC; ++bits) {
             Coord probe = v.coord;
             for (int d = 0; d < Dim; ++d)
                 probe[d] += (bits & (1 << d)) ? 1 : -1;
-            // Probes outside the domain have no leaf — skip by
-            // clamping into the box interior.
             bool inside = true;
             const int64_t root = int64_t{1} << maxDepth;
             for (int d = 0; d < Dim; ++d)
@@ -267,13 +293,42 @@ private:
             if (!inside)
                 continue;
             const int leaf = leafAt(probe);
-            if (m_cells[leaf].level < minLeafLevel) {
-                minLeafLevel = m_cells[leaf].level;
-                minLeaf = leaf;
+            const Cell& lc = m_cells[leaf];
+            bool corner = true;
+            for (int d = 0; d < Dim; ++d) {
+                const int64_t sz = lc.size[static_cast<size_t>(d)];
+                const int64_t rel = v.coord[d] - lc.min[d];
+                if (rel % sz != 0) {
+                    corner = false;
+                    break;
+                }
+            }
+            if (!corner) {
+                // Among failing touching leaves choose the one whose
+                // FINEST axis is coarsest (maximum over leaves of the
+                // minimum per-axis log2 size). Constraint resolution
+                // recurses into the leaf's corners, whose scalar lattice
+                // level is bounded by maxDepth - min_e log2(size_e);
+                // maximizing that bound over candidate leaves gives the
+                // strongest level decrease per resolution step and avoids
+                // the non-terminating chains a first-failing-leaf choice
+                // admits when a vertex fails only in a leaf's non-finest
+                // axis. Ties resolve deterministically by probe order.
+                int64_t minLogSize = 64;
+                for (int d2 = 0; d2 < Dim; ++d2) {
+                    int64_t lz = 0;
+                    for (int64_t sz2 = lc.size[static_cast<size_t>(d2)]; sz2 > 1; sz2 >>= 1)
+                        ++lz;
+                    minLogSize = std::min(minLogSize, lz);
+                }
+                if (minLogSize > bestMinLogSize) {
+                    bestMinLogSize = minLogSize;
+                    constraining = leaf;
+                }
             }
         }
-        v.hanging = (minLeafLevel < lvl);
-        v.constrainingLeaf = v.hanging ? minLeaf : -1;
+        v.hanging = (constraining >= 0);
+        v.constrainingLeaf = constraining;
     }
 
     /// Reclassify only vertices whose probe neighborhood can reach a
@@ -285,16 +340,16 @@ private:
     /// constraining leaf must geometrically contain the vertex. The
     /// +-1 expansion covers boundary-tie descents on face planes.
     void refreshHangingLocal(
-        const std::vector<std::pair<Coord, int64_t>>& splits) {
+        const std::vector<std::tuple<Coord, Coord>>& splits) {
         for (auto& v : m_vertices) {
             bool affected = false;
             for (const auto& sp : splits) {
-                const Coord& cmin = sp.first;
-                const int64_t csize = sp.second;
+                const Coord& cmin = std::get<0>(sp);
+                const Coord& csize = std::get<1>(sp);
                 bool inside = true;
                 for (int d = 0; d < Dim; ++d) {
                     if (v.coord[d] < cmin[d] - 1 ||
-                        v.coord[d] > cmin[d] + csize + 1) {
+                        v.coord[d] > cmin[d] + csize[static_cast<size_t>(d)] + 1) {
                         inside = false;
                         break;
                     }
@@ -346,13 +401,16 @@ public:
     /// Multilinear interpolation inside a known leaf (no location).
     double evalInLeaf(int leaf, const Vec& x) const {
         const Cell& c = m_cells[leaf];
-        // Local coordinates ξ_d ∈ [0,1] in the cell.
+        // Local coordinates ξ_d ∈ [0,1] in the cell — per-axis edge
+        // lengths (anisotropic cells remain axis-aligned boxes).
         Vec lo = position(c.min);
-        const double phys =
-            static_cast<double>(c.size) / static_cast<double>(int64_t{1} << maxDepth);
+        const double inv = 1.0 / static_cast<double>(int64_t{1} << maxDepth);
         std::array<double, Dim> xi;
-        for (int d = 0; d < Dim; ++d)
+        for (int d = 0; d < Dim; ++d) {
+            const double phys =
+                static_cast<double>(c.size[static_cast<size_t>(d)]) * inv;
             xi[d] = (x[d] - lo[d]) / ((m_boxMax[d] - m_boxMin[d]) * phys);
+        }
         // Tensor-product interpolation.
         double acc = 0.0;
         for (int k = 0; k < NC; ++k) {
@@ -362,7 +420,7 @@ public:
                 const bool hi = (k & (1 << d)) != 0;
                 w *= hi ? xi[d] : (1.0 - xi[d]);
                 if (hi)
-                    cc[d] += c.size;
+                    cc[d] += c.size[static_cast<size_t>(d)];
             }
             acc += w * cornerValue(cc);
         }
@@ -400,7 +458,7 @@ public:
     /// are raw doubles. Use mesh::writeOctreeFile/readOctreeFile for files.
     void writeBinary(std::ostream& os) const {
         auto wr = [&](const void* p, size_t n) { os.write(reinterpret_cast<const char*>(p), n); };
-        const char magic[8] = {'T','M','O','C','T','0','0','1'};
+        const char magic[8] = {'T','M','O','C','T','0','0','2'};
         wr(magic, 8);
         uint32_t dim = Dim;
         wr(&dim, 4);
@@ -409,8 +467,10 @@ public:
         wr(&nc, 8); wr(&nv, 8);
         for (const Cell& c : m_cells) {
             wr(c.min.data(), 8 * Dim);
-            wr(&c.size, 8); wr(&c.level, 4);
-            wr(c.children.data(), 4 * NC);
+            wr(c.size.data(), 8 * Dim);
+            wr(&c.level, 4);
+            wr(&c.splitAxis, 4);
+            wr(c.children.data(), 4 * 2);
             uint8_t lf = c.leaf ? 1 : 0;
             wr(&lf, 1);
         }
@@ -431,7 +491,7 @@ public:
         };
         char magic[8];
         rd(magic, 8);
-        if (std::memcmp(magic, "TMOCT001", 8) != 0)
+        if (std::memcmp(magic, "TMOCT002", 8) != 0)
             throw std::runtime_error("OctreeGrid::readBinary: bad magic");
         uint32_t dim;
         rd(&dim, 4);
@@ -450,8 +510,10 @@ public:
         for (uint64_t i = 0; i < nc; ++i) {
             Cell c;
             rd(c.min.data(), 8 * Dim);
-            rd(&c.size, 8); rd(&c.level, 4);
-            rd(c.children.data(), 4 * NC);
+            rd(c.size.data(), 8 * Dim);
+            rd(&c.level, 4);
+            rd(&c.splitAxis, 4);
+            rd(c.children.data(), 4 * 2);
             uint8_t lf;
             rd(&lf, 1);
             c.leaf = lf != 0;
@@ -475,19 +537,16 @@ public:
 private:
     bool containsPoint(const Cell& c, const Vec& x) const {
         const Vec lo = position(c.min);
-        const Vec hi = position(offsetCoord(c.min, c.size));
+        Coord cmax = c.min;
+        for (int d = 0; d < Dim; ++d)
+            cmax[d] += c.size[static_cast<size_t>(d)];
+        const Vec hi = position(cmax);
         for (int d = 0; d < Dim; ++d) {
             const double tol = 1e-12 * (m_boxMax[d] - m_boxMin[d]);
             if (x[d] < lo[d] - tol || x[d] > hi[d] + tol)
                 return false;
         }
         return true;
-    }
-
-    static Coord offsetCoord(Coord c, int64_t by) {
-        for (auto& v : c)
-            v += by;
-        return c;
     }
 
     static uint64_t ctz64(int64_t v) {
@@ -524,74 +583,82 @@ private:
     /// (the cascade only ever propagates to coarser cells), so the
     /// target is still a leaf when its own splitRaw runs — the same
     /// ordering invariant the recursive refine() implementation had.
-    void splitRecursive(int cell,
-                        std::vector<std::pair<Coord, int64_t>>& splits) {
-        enforceGrading(cell, splits);
+    void splitRecursive(int cell, int axis,
+                        std::vector<std::tuple<Coord, Coord>>& splits) {
+        enforceGrading(cell, axis, splits);
         const Coord cmin = m_cells[cell].min;
-        const int64_t csize = m_cells[cell].size;
-        splitRaw(cell);
+        const Coord csize = m_cells[cell].size;
+        splitRaw(cell, axis);
         splits.push_back({cmin, csize});
     }
 
-    void enforceGrading(int cell,
-                        std::vector<std::pair<Coord, int64_t>>& splits) {
+    /// Per-axis 2:1 grading: splitting cell along `axis` must not create
+    /// neighbors across the split-axis faces that are strictly coarser
+    /// IN THAT AXIS. Tangential axes are unaffected by the split, so —
+    /// unlike isotropic refinement — grading enforcement is only needed
+    /// across the two faces perpendicular to the split axis. The cascade
+    /// invariant (splits only ever propagate to coarser cells) is the
+    /// same induction as before.
+    void enforceGrading(int cell, int axis,
+                        std::vector<std::tuple<Coord, Coord>>& splits) {
         // Copy geometry — recursive splitting push_backs into m_cells
         // and would dangle any reference held across the recursion.
         const Coord cmin = m_cells[cell].min;
-        const int64_t csize = m_cells[cell].size;
-        const int clevel = m_cells[cell].level;
-        for (int d = 0; d < Dim; ++d) {
-            for (int side = 0; side < 2; ++side) {
-                // Probe just across the face: one lattice unit beyond
-                // the face plane at the face center.
-                Coord probe = cmin;
-                for (int dd = 0; dd < Dim; ++dd)
-                    if (dd != d)
-                        probe[dd] += csize / 2;
-                probe[d] += side ? (csize + 1) : (-1);
-                const int64_t root = int64_t{1} << maxDepth;
-                bool inside = true;
-                for (int dd = 0; dd < Dim; ++dd)
-                    if (probe[dd] < 0 || probe[dd] > root)
-                        inside = false;
-                if (!inside)
-                    continue;
-                const int nbr = leafAt(probe);
-                if (m_cells[nbr].level < clevel &&
-                    m_cells[nbr].leaf)
-                    splitRecursive(nbr, splits); // recursive cascade
-            }
+        const Coord csize = m_cells[cell].size;
+        for (int side = 0; side < 2; ++side) {
+            // Probe just across the face: one lattice unit beyond
+            // the face plane at the face center.
+            Coord probe = cmin;
+            for (int dd = 0; dd < Dim; ++dd)
+                if (dd != axis)
+                    probe[dd] += csize[static_cast<size_t>(dd)] / 2;
+            probe[axis] += side ? (csize[static_cast<size_t>(axis)] + 1) : (-1);
+            const int64_t root = int64_t{1} << maxDepth;
+            bool inside = true;
+            for (int dd = 0; dd < Dim; ++dd)
+                if (probe[dd] < 0 || probe[dd] > root)
+                    inside = false;
+            if (!inside)
+                continue;
+            const int nbr = leafAt(probe);
+            if (m_cells[nbr].leaf &&
+                m_cells[nbr].size[static_cast<size_t>(axis)] >
+                    csize[static_cast<size_t>(axis)])
+                splitRecursive(nbr, axis, splits); // recursive cascade
         }
     }
 
-    /// Split leaf into children without grading checks (internal).
-    void splitRaw(int cell) {
+    /// Split leaf along one axis into two children (internal).
+    void splitRaw(int cell, int axis) {
         const Coord cmin = m_cells[cell].min;
         const int clevel = m_cells[cell].level;
-        const int64_t half = m_cells[cell].size >> 1;
+        const int64_t half = m_cells[cell].size[static_cast<size_t>(axis)] >> 1;
         m_cells[cell].leaf = false;
+        m_cells[cell].splitAxis = axis;
         // Structural change: constrained-value resolutions memoized in
         // the vertices are no longer guaranteed to match the new leaf
         // structure. Tagging with a fresh generation lazily invalidates
         // them without an O(vertices) pass.
         ++m_generation;
-        for (int k = 0; k < NC; ++k) {
+        for (int k = 0; k < 2; ++k) {
             Cell ch;
-            for (int d = 0; d < Dim; ++d)
-                ch.min[d] = cmin[d] + ((k & (1 << d)) ? half : 0);
-            ch.size = half;
+            ch.min = cmin;
+            if (k)
+                ch.min[static_cast<size_t>(axis)] += half;
+            ch.size = m_cells[cell].size;
+            ch.size[static_cast<size_t>(axis)] = half;
             ch.level = clevel + 1;
             ch.children.fill(-1);
             ch.leaf = true;
             const int idx = static_cast<int>(m_cells.size());
             m_cells.push_back(ch);
-            m_cells[cell].children[k] = idx;
+            m_cells[cell].children[static_cast<size_t>(k)] = idx;
             // Vertices at every corner position of the child.
             for (int ck = 0; ck < NC; ++ck) {
                 Coord cc = ch.min;
                 for (int d = 0; d < Dim; ++d)
                     if (ck & (1 << d))
-                        cc[d] += half;
+                        cc[d] += ch.size[static_cast<size_t>(d)];
                 ensureVertex(cc);
             }
         }

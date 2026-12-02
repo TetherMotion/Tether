@@ -46,6 +46,13 @@ struct OctreeRefineConfig {
     /// same mathematical function as the scalar argument of
     /// refineOctreeAdaptive; it is used only for independent evaluations.
     BatchScalarFunction<Dim> batch;
+    /// Axis-selective (anisotropic) refinement: split each cell along the
+    /// axis its interpolation error is attributed to, instead of the
+    /// longest axis. In dimensions where the objective is smooth the mesh
+    /// stays coarse, concentrating the vertex budget where curvature
+    /// actually is — in high dimensions the vertex cost per split drops
+    /// from the full 2^Dim fanout toward a single split plane.
+    bool axisSelective = true;
 };
 
 template <int Dim>
@@ -173,6 +180,9 @@ refineOctreeAdaptive(const VecD<Dim>& boxMin, const VecD<Dim>& boxMax,
 
     // Error indicator per leaf cell: max over probe points (center +
     // face centers) of |f - interp|, times the criticality weight.
+    // Probe ordering is fixed: index 0 is the center, indices 1+2d and
+    // 2+2d are the face centers perpendicular to axis d — the per-axis
+    // grouping is what axis-selective refinement attributes error with.
     auto probePositions = [&](int cell) {
         const auto& c = grid.cells()[cell];
         std::vector<VecD<Dim>> out;
@@ -181,7 +191,7 @@ refineOctreeAdaptive(const VecD<Dim>& boxMin, const VecD<Dim>& boxMax,
         {
             Coord cc = c.min;
             for (int d = 0; d < Dim; ++d)
-                cc[d] += c.size / 2;
+                cc[d] += c.size[static_cast<size_t>(d)] / 2;
             out.push_back(grid.position(cc));
         }
         // face centers
@@ -189,8 +199,8 @@ refineOctreeAdaptive(const VecD<Dim>& boxMin, const VecD<Dim>& boxMax,
             for (int side = 0; side < 2; ++side) {
                 Coord cc = c.min;
                 for (int dd = 0; dd < Dim; ++dd)
-                    cc[dd] += c.size / 2;
-                cc[d] = c.min[d] + (side ? c.size : 0);
+                    cc[dd] += c.size[static_cast<size_t>(dd)] / 2;
+                cc[d] = c.min[d] + (side ? c.size[static_cast<size_t>(d)] : 0);
                 out.push_back(grid.position(cc));
             }
         return out;
@@ -206,19 +216,45 @@ refineOctreeAdaptive(const VecD<Dim>& boxMin, const VecD<Dim>& boxMax,
         valueRange = std::max(mx - mn, 1e-300);
     }
 
-    auto indicatorM = [&](int cell) {
+    // Indicator plus per-axis attribution. Face probes perpendicular to
+    // axis d lie exactly on grid planes of axis d (xi_d ∈ {0,1}), so
+    // their interpolation error carries no axis-d component — the center
+    // probe carries all axes. score[d] = centerErr − maxFaceErr[d] is
+    // therefore a signed measure of how much of the cell's error is
+    // attributable to axis d: positive means the axis dominates and
+    /// should be split. Heuristic, deterministic, and validated
+    /// end-to-end by the conservativeness scans — refinement quality
+    /// affects sharpness and vertex economy, never correctness.
+    auto indicatorMAxes = [&](int cell, std::array<double, Dim>* axisScore) {
         const auto probes = probePositions(cell);
         evalFm.prime(probes);
+        std::array<double, Dim> faceErr{};
+        double centerErr = 0.0;
         double worst = 0.0;
-        for (const auto& p : probes) {
+        for (size_t pi = 0; pi < probes.size(); ++pi) {
+            const auto& p = probes[pi];
             const double exact = evalFm.value(p);
             const double interp = grid.evalInLeaf(cell, p);
             double err = std::abs(exact - interp);
             if (cfg.weight)
                 err *= cfg.weight(p);
             worst = std::max(worst, err);
+            if (pi == 0) {
+                centerErr = err;
+            } else {
+                const int d = static_cast<int>((pi - 1) / 2);
+                faceErr[static_cast<size_t>(d)] =
+                    std::max(faceErr[static_cast<size_t>(d)], err);
+            }
         }
+        if (axisScore)
+            for (int d = 0; d < Dim; ++d)
+                (*axisScore)[static_cast<size_t>(d)] =
+                    centerErr - faceErr[static_cast<size_t>(d)];
         return worst;
+    };
+    auto indicatorM = [&](int cell) {
+        return indicatorMAxes(cell, nullptr);
     };
 
     auto primeIndicators = [&](const std::vector<int>& cells) {
@@ -279,13 +315,32 @@ refineOctreeAdaptive(const VecD<Dim>& boxMin, const VecD<Dim>& boxMax,
                 res.terminationReason = "tolerance met";
                 break;
             }
+            int splitAxis = -1;
+            if (cfg.axisSelective) {
+                std::array<double, Dim> score{};
+                indicatorMAxes(cell, &score);
+                // Attribute the split to the dominant-error axis; fall
+                // back to the longest axis when no axis dominates (e.g.
+                // balanced curvature) or the winning axis is already at
+                // maximum dyadic depth.
+                int bestAxis = -1;
+                double bestScore = 0.0;
+                for (int d = 0; d < Dim; ++d) {
+                    if (score[static_cast<size_t>(d)] > bestScore &&
+                        grid.cells()[cell].size[static_cast<size_t>(d)] >= 2) {
+                        bestScore = score[static_cast<size_t>(d)];
+                        bestAxis = d;
+                    }
+                }
+                splitAxis = bestAxis; // -1 -> longest-axis fallback in refine()
+            }
             const auto before = grid.cells().size();
             // New vertices are appended contiguously by splitRaw (grading
             // cascades included), and previously assigned vertices never
             // revert — scanning the whole vertex vector per split is an
             // unnecessary O(vertices) pass on top of refine() itself.
             const size_t vBefore = grid.vertices().size();
-            grid.refine(cell);
+            grid.refine(cell, splitAxis);
             ind.erase(cell);
 
             std::vector<int> newLeaves;
