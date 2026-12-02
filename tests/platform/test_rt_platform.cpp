@@ -48,6 +48,7 @@ TEST_F(CpuIsolationTest, CpusetBackendDefaultsToAutoAndInactive) {
     CpuIsolation::Spec spec;
     EXPECT_EQ(spec.cpuset_backend, CpuIsolation::CpusetBackend::Auto);
     EXPECT_TRUE(spec.steer_irqs);
+    EXPECT_FALSE(spec.isolate_siblings);
     EXPECT_EQ(CpuIsolation::backendName(CpuIsolation::CpusetBackend::Auto),
               std::string("auto"));
     EXPECT_EQ(CpuIsolation::backendName(CpuIsolation::CpusetBackend::CgroupV2),
@@ -110,6 +111,116 @@ TEST_F(CpuIsolationTest, ExplicitRequestHonouredAndConflictDetected) {
     // Second claim for the same CPU must be denied.
     auto dup = iso.claim(spec);
     EXPECT_FALSE(dup.valid());
+}
+
+TEST_F(CpuIsolationTest, SiblingReservationClaimsAndReleasesWholeCore) {
+    auto& iso = CpuIsolation::instance();
+    if (iso.onlineCount() < 4) GTEST_SKIP() << "need spare housekeeping CPUs";
+
+    int target = -1;
+    std::vector<int> topology;
+    for (int c = 0; c < 256; ++c) {
+        auto siblings = iso.threadSiblings(c);
+        if (siblings.size() > 1) {
+            target = c;
+            topology = siblings;
+            break;
+        }
+    }
+    if (target < 0) GTEST_SKIP() << "no hyperthread siblings on this host";
+
+    auto spec = noIrqSpec();
+    spec.requested_cpu = target;
+    spec.isolate_siblings = true;
+    auto c = iso.claim(spec);
+    ASSERT_TRUE(c.valid());
+    EXPECT_EQ(c.cpu, target);
+    ASSERT_FALSE(c.reserved_cpus.empty());
+    EXPECT_NE(std::find(c.reserved_cpus.begin(), c.reserved_cpus.end(), target),
+              c.reserved_cpus.end());
+
+    if (iso.onlineCount() - static_cast<int>(topology.size()) >= 1) {
+        for (int sib : topology) {
+            EXPECT_NE(std::find(c.reserved_cpus.begin(), c.reserved_cpus.end(), sib),
+                      c.reserved_cpus.end())
+                << "sibling " << sib << " should be reserved when capacity allows";
+        }
+    }
+
+    // Ancillary siblings are not independently claimable.
+    for (int sib : c.reserved_cpus) {
+        if (sib == target) continue;
+        auto conflict_spec = noIrqSpec();
+        conflict_spec.requested_cpu = sib;
+        EXPECT_FALSE(iso.claim(conflict_spec).valid());
+    }
+
+    const auto held_before = iso.claimedCpus();
+    for (int member : c.reserved_cpus) {
+        EXPECT_NE(std::find(held_before.begin(), held_before.end(), member),
+                  held_before.end());
+    }
+
+    iso.release(target);
+    const auto held_after = iso.claimedCpus();
+    for (int member : c.reserved_cpus) {
+        EXPECT_EQ(std::find(held_after.begin(), held_after.end(), member),
+                  held_after.end())
+            << "releasing the primary must release sibling reservation " << member;
+    }
+}
+
+TEST_F(CpuIsolationTest, SiblingAutoPickPrefersUncontendedPhysicalCore) {
+    auto& iso = CpuIsolation::instance();
+    if (iso.onlineCount() < 4) GTEST_SKIP() << "need multiple physical cores";
+
+    // Use the first non-CPU0 logical CPU in scheduler order that has a
+    // sibling.  The legacy allocator would pick this CPU first; sibling-aware
+    // selection should skip it once its sibling is already occupied.
+    int partial_primary = -1;
+    std::vector<int> partial_core;
+    for (int c = 1; c < 256; ++c) {
+        auto siblings = iso.threadSiblings(c);
+        if (siblings.size() > 1 && siblings.front() == c) {
+            partial_primary = c;
+            partial_core = siblings;
+            break;
+        }
+    }
+    if (partial_primary < 0) GTEST_SKIP() << "no suitable hyperthread siblings";
+
+    // There must be at least one other complete physical core to prefer.
+    bool another_core = false;
+    for (int c = 0; c < 256; ++c) {
+        auto siblings = iso.threadSiblings(c);
+        if (!siblings.empty() && siblings.front() == c && siblings != partial_core) {
+            another_core = true;
+            break;
+        }
+    }
+    if (!another_core) GTEST_SKIP() << "only one physical core visible";
+
+    int blocker_cpu = -1;
+    for (int sib : partial_core)
+        if (sib != partial_primary) { blocker_cpu = sib; break; }
+    ASSERT_GE(blocker_cpu, 0);
+
+    auto blocker_spec = noIrqSpec();
+    blocker_spec.requested_cpu = blocker_cpu;
+    auto blocker = iso.claim(blocker_spec);
+    ASSERT_TRUE(blocker.valid());
+
+    auto spec = noIrqSpec();
+    spec.isolate_siblings = true;
+    auto c = iso.claim(spec);
+    ASSERT_TRUE(c.valid());
+    EXPECT_NE(c.cpu, partial_primary)
+        << "sibling-aware auto-pick chose a physical core whose sibling was occupied";
+    for (int member : c.reserved_cpus) {
+        EXPECT_EQ(std::find(partial_core.begin(), partial_core.end(), member),
+                  partial_core.end())
+            << "sibling-aware auto-pick entered the partially occupied core";
+    }
 }
 
 TEST_F(CpuIsolationTest, ReleaseReturnsCpuToPool) {

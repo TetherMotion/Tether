@@ -114,6 +114,7 @@ bool Master::startCyclicLoop(const CyclicLoopConfig& config)
         Tether::Platform::CpuIsolation::Spec spec;
         spec.prefer_isolated = config.cpu_isolation.prefer_isolated;
         spec.avoid_cpu0      = config.cpu_isolation.avoid_cpu0;
+        spec.isolate_siblings = config.cpu_isolation.isolate_siblings;
         spec.create_cpuset   = config.cpu_isolation.create_cpuset;
         spec.cpuset_backend  = config.cpu_isolation.cpuset_backend;
         spec.steer_irqs      = config.cpu_isolation.steer_irqs;

@@ -45,6 +45,7 @@ struct Options {
     int cooldown_ms = 500;
     bool create_cpuset = true;
     bool steer_irqs = true;  // default: automatic best-effort steering
+    bool isolate_siblings = false;
     bool report_only = false;
     CpuIsolation::CpusetBackend backend = CpuIsolation::CpusetBackend::Auto;
 };
@@ -52,6 +53,8 @@ struct Options {
 struct NoiseResult {
     int pin_rc = -1;
     int pin_errno = 0;
+    int target_pin_attempts = 0;
+    int target_pin_failures = 0;
     unsigned long long iterations = 0;
     unsigned long long samples[kMaxCpus] = {};
     char cgroup[160] = {};
@@ -125,6 +128,49 @@ bool cgroupWithPrefixExists(const std::string& prefix) {
     return found;
 }
 
+unsigned long long capabilityField(const char* field) {
+    std::ifstream f("/proc/self/status");
+    std::string key;
+    while (f >> key) {
+        if (key == field) {
+            std::string hex;
+            f >> hex;
+            return std::strtoull(hex.c_str(), nullptr, 16);
+        }
+        std::string rest;
+        std::getline(f, rest);
+    }
+    return 0;
+}
+
+std::string noNewPrivsState() {
+    std::ifstream f("/proc/self/status");
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.rfind("NoNewPrivs:", 0) != 0) continue;
+        std::string v = line.substr(line.find(':') + 1);
+        while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.erase(v.begin());
+        return v;
+    }
+    return "?";
+}
+
+bool hasCapDacOverride() {
+    constexpr unsigned long long kCapDacOverride = 1ULL << 1;
+    return (capabilityField("CapEff:") & kCapDacOverride) != 0;
+}
+
+std::string capDacState() {
+    constexpr unsigned long long bit = 1ULL << 1;
+    std::ostringstream out;
+    out << "eff=" << ((capabilityField("CapEff:") & bit) ? 1 : 0)
+        << " prm=" << ((capabilityField("CapPrm:") & bit) ? 1 : 0)
+        << " inh=" << ((capabilityField("CapInh:") & bit) ? 1 : 0)
+        << " amb=" << ((capabilityField("CapAmb:") & bit) ? 1 : 0)
+        << " no_new_privs=" << noNewPrivsState();
+    return out.str();
+}
+
 std::string affinityString() {
     cpu_set_t set;
     CPU_ZERO(&set);
@@ -136,6 +182,15 @@ std::string affinityString() {
         out += std::to_string(i);
     }
     return out.empty() ? "<empty>" : out;
+}
+
+std::string joinCpus(const std::vector<int>& cpus) {
+    std::string out;
+    for (int c : cpus) {
+        if (!out.empty()) out += ',';
+        out += std::to_string(c);
+    }
+    return out.empty() ? "<none>" : out;
 }
 
 std::string joinMask(const std::atomic<unsigned long long>* samples) {
@@ -191,17 +246,47 @@ double measureRate(Burner& burner, int ms) {
     return sec > 0.0 ? static_cast<double>(c1 - c0) / sec : 0.0;
 }
 
-void burnNoise(int cpu, int duration_ms, int result_fd) {
+void burnNoise(const std::vector<int>& targets, int duration_ms, int result_fd) {
     NoiseResult r;
-    cpu_set_t one;
-    CPU_ZERO(&one);
-    CPU_SET(cpu, &one);
-    r.pin_rc = sched_setaffinity(0, sizeof(one), &one);
-    r.pin_errno = r.pin_rc == 0 ? 0 : errno;
+    if (targets.empty()) _exit(5);
+
+    // Probe every requested target once.  On a hard isolated cpuset each
+    // target outside the caller's effective cpuset fails with EINVAL; in the
+    // affinity-only control case these requests succeed.
+    for (size_t i = 0; i < targets.size(); ++i) {
+        cpu_set_t one;
+        CPU_ZERO(&one);
+        CPU_SET(targets[i], &one);
+        const int rc = sched_setaffinity(0, sizeof(one), &one);
+        if (i == 0) {
+            r.pin_rc = rc;
+            r.pin_errno = rc == 0 ? 0 : errno;
+        }
+        ++r.target_pin_attempts;
+        if (rc != 0) ++r.target_pin_failures;
+    }
+
+    // Rotate across the whole reservation group.  This makes the test
+    // adversarial for the primary logical CPU and, when enabled, its
+    // hyperthread siblings rather than only proving primary-CPU isolation.
+    size_t target_index = 0;
+    cpu_set_t first;
+    CPU_ZERO(&first);
+    CPU_SET(targets[0], &first);
+    sched_setaffinity(0, sizeof(first), &first);
+    auto next_switch = Clock::now() + std::chrono::milliseconds(10);
 
     unsigned long long x = 0x243f6a8885a308d3ULL;
     const auto deadline = Clock::now() + std::chrono::milliseconds(duration_ms);
     while (Clock::now() < deadline) {
+        if (targets.size() > 1 && Clock::now() >= next_switch) {
+            target_index = (target_index + 1) % targets.size();
+            cpu_set_t one;
+            CPU_ZERO(&one);
+            CPU_SET(targets[target_index], &one);
+            sched_setaffinity(0, sizeof(one), &one);
+            next_switch = Clock::now() + std::chrono::milliseconds(10);
+        }
         for (int i = 0; i < 1024; ++i) {
             x ^= x << 13;
             x ^= x >> 7;
@@ -228,10 +313,16 @@ void usage(const char* argv0) {
         "  --contend-ms N       adversarial overlap window (1200)\n"
         "  --cooldown-ms N      post-noise measurement window (500)\n"
         "  --no-cpuset          disable cpuset creation (affinity-only control)\n"
+        "  --isolate-siblings   reserve/isolate the CPU's hyperthread siblings too\n"
         "  --steer-irqs         explicitly enable IRQ steering (default: auto/best-effort)\n"
         "  --no-steer-irqs      disable IRQ steering/restoration\n"
         "  --report-only        always exit 0 after printing the verdict\n"
         "  -h, --help           this help\n"
+        "\nHard cgroup isolation needs cgroupfs write access, normally root or\n"
+        "CAP_DAC_OVERRIDE.  Direct mode:\n"
+        "  runec-cpuisolate ./bin/cpu_isolation_test\n"
+        "High-security broker mode (the test runs without CAP_DAC_OVERRIDE):\n"
+        "  runec-cpuisolate tether-cpuisolate-wrapper -- ./bin/cpu_isolation_test\n"
         "\nExit 0 means external noise executed zero times on the claimed CPU.\n"
         "Exit 2 means interference was observed or no hard isolation existed.\n";
 }
@@ -269,6 +360,7 @@ int main(int argc, char** argv) {
         else if (a == "--contend-ms") opt.contend_ms = std::atoi(need_value("--contend-ms"));
         else if (a == "--cooldown-ms") opt.cooldown_ms = std::atoi(need_value("--cooldown-ms"));
         else if (a == "--no-cpuset") opt.create_cpuset = false;
+        else if (a == "--isolate-siblings") opt.isolate_siblings = true;
         else if (a == "--steer-irqs") opt.steer_irqs = true;
         else if (a == "--no-steer-irqs") opt.steer_irqs = false;
         else if (a == "--report-only") opt.report_only = true;
@@ -287,6 +379,7 @@ int main(int argc, char** argv) {
 
     std::cout << "== cpu_isolation_test ==\n";
     std::cout << "host: pid=" << getpid() << " euid=" << geteuid()
+              << " cap_dac_override=" << (hasCapDacOverride() ? 1 : 0)
               << " online=" << firstLine("/sys/devices/system/cpu/online")
               << " kernel_isolated=[" << firstLine("/sys/devices/system/cpu/isolated") << "]"
               << " affinity=" << affinityString() << "\n";
@@ -323,8 +416,12 @@ int main(int argc, char** argv) {
         close(start_pipe[0]);
         const auto nl = proto.find('\n');
         if (nl == std::string::npos) _exit(3);
-        burnNoise(std::atoi(proto.substr(0, nl).c_str()),
-                  std::atoi(proto.substr(nl + 1).c_str()), result_pipe[1]);
+        std::vector<int> targets;
+        std::istringstream target_text(proto.substr(0, nl));
+        std::string target_token;
+        while (std::getline(target_text, target_token, ','))
+            if (!target_token.empty()) targets.push_back(std::atoi(target_token.c_str()));
+        burnNoise(targets, std::atoi(proto.substr(nl + 1).c_str()), result_pipe[1]);
     }
 
     close(start_pipe[0]);
@@ -336,6 +433,7 @@ int main(int argc, char** argv) {
     spec.create_cpuset = opt.create_cpuset;
     spec.cpuset_backend = opt.backend;
     spec.steer_irqs = opt.steer_irqs;
+    spec.isolate_siblings = opt.isolate_siblings;
 
     // Auto-picking happens in claim().  The already-forked noise child waits
     // for the actual CPU and duration through the start pipe, so auto mode is
@@ -351,6 +449,8 @@ int main(int argc, char** argv) {
     }
 
     std::cout << "claim: cpu=" << claim.cpu
+              << " reserved_cpus=" << joinCpus(claim.reserved_cpus)
+              << " topology_siblings=" << joinCpus(CpuIsolation::instance().threadSiblings(claim.cpu))
               << " kernel_isolated=" << claim.kernel_isolated
               << " cpuset_isolated=" << claim.cpuset_isolated
               << " backend=" << (claim.cpuset_backend
@@ -360,12 +460,16 @@ int main(int argc, char** argv) {
               << " irqs_steered=" << claim.irqs_steered << "\n";
 
     Burner burner;
+    std::atomic<bool> worker_adopted{false};
+    std::atomic<int> worker_pin_rc{-1};
     std::thread worker([&] {
         cpu_set_t one;
         CPU_ZERO(&one);
         CPU_SET(claim.cpu, &one);
         const bool adopted = iso.adoptCurrentThread(claim.cpu);
         const int pin_rc = sched_setaffinity(0, sizeof(one), &one);
+        worker_adopted.store(adopted);
+        worker_pin_rc.store(pin_rc);
         std::cout << "worker: adopted=" << adopted << " pin_rc=" << pin_rc
                   << " affinity=" << affinityString() << "\n";
         burner.run();
@@ -376,7 +480,13 @@ int main(int argc, char** argv) {
 
     // The child was forked before the CPU was known.  It expects CPU and
     // duration as decimal lines terminated by X; write the start command now.
-    const std::string noise_spec = std::to_string(claim.cpu) + "\n" +
+    std::vector<int> noise_targets{claim.cpu};
+    for (int member : claim.reserved_cpus) {
+        if (member != claim.cpu &&
+            std::find(noise_targets.begin(), noise_targets.end(), member) == noise_targets.end())
+            noise_targets.push_back(member);
+    }
+    const std::string noise_spec = joinCpus(noise_targets) + "\n" +
                                    std::to_string(opt.contend_ms) + "\nX";
     writeAll(start_pipe[1], noise_spec.data(), noise_spec.size());
     close(start_pipe[1]);
@@ -397,7 +507,20 @@ int main(int argc, char** argv) {
 
     unsigned long long noise_total = 0;
     for (int i = 0; i < kMaxCpus; ++i) noise_total += noise.samples[i];
-    const unsigned long long noise_target = noise.samples[claim.cpu];
+    unsigned long long noise_target = 0;
+    for (int member : claim.reserved_cpus) {
+        if (member >= 0 && member < kMaxCpus) noise_target += noise.samples[member];
+    }
+    if (claim.reserved_cpus.empty() && claim.cpu >= 0 && claim.cpu < kMaxCpus)
+        noise_target = noise.samples[claim.cpu];
+    unsigned long long worker_target = 0;
+    unsigned long long worker_total = 0;
+    for (int i = 0; i < kMaxCpus; ++i) {
+        const auto n = burner.samples[i].load();
+        worker_total += n;
+        if (i == claim.cpu) worker_target += n;
+    }
+    const unsigned long long worker_off_target = worker_total - worker_target;
     const double target_frac = noise_total ?
         static_cast<double>(noise_target) / static_cast<double>(noise_total) : 0.0;
     const double retention = baseline > 0.0 ? contended / baseline : 0.0;
@@ -412,6 +535,8 @@ int main(int argc, char** argv) {
     }
     std::cout << "noise: pin_rc=" << noise.pin_rc
               << (noise.pin_rc ? std::string(" errno=") + strerror(noise.pin_errno) : "")
+              << " target_pin_failures=" << noise.target_pin_failures
+              << "/" << noise.target_pin_attempts
               << " cgroup=" << noise.cgroup
               << " iterations=" << noise.iterations
               << " cpu_samples: " << joinMask(noise.samples) << "\n";
@@ -422,17 +547,30 @@ int main(int argc, char** argv) {
         std::cout << " cooldown=" << cooldown / 1e6 << "M/s recovery=" << recovery * 100.0 << "%";
     std::cout << "\n";
 
-    bool pass = claim.hardIsolated() && noise_target == 0;
+    const bool worker_placement_ok =
+        worker_pin_rc.load() == 0 &&
+        (!claim.cpuset_isolated || worker_adopted.load()) &&
+        worker_off_target == 0;
+    bool pass = claim.hardIsolated() && noise_target == 0 && worker_placement_ok;
     std::cout << "verdict: ";
     if (!claim.hardIsolated()) {
         std::cout << "NOT HARD-ISOLATED";
+    } else if (!worker_placement_ok) {
+        std::cout << "WORKER-PLACEMENT-FAILED";
     } else if (noise_target == 0) {
         std::cout << "SCHEDULER-ISOLATED";
     } else {
         std::cout << "INTERFERENCE";
     }
     std::cout << " (noise_on_target=" << noise_target
-              << "/" << noise_total << " fraction=" << target_frac * 100.0 << "%)\n";
+              << "/" << noise_total << " fraction=" << target_frac * 100.0 << "%"
+              << " worker_off_target=" << worker_off_target
+              << "/" << worker_total << ")\n";
+    if (!claim.hardIsolated() && opt.create_cpuset) {
+        std::cout << "hint: cpuset isolation was requested but is unavailable. "
+                     "Use runec-cpuisolate, root, or another launcher granting "
+                     "CAP_DAC_OVERRIDE/cgroupfs write access.\n";
+    }
     if (pass && retention < 0.90) {
         std::cout << "warning: no on-CPU scheduling interference, but throughput retention "
                   << retention * 100.0 << "% suggests SMT sibling, IRQ, frequency, or "
@@ -440,7 +578,10 @@ int main(int argc, char** argv) {
     }
 
     iso.release(claim.cpu);
-    const std::string suffix = std::to_string(getpid()) + "_";
+    const char* wrapper_suffix = std::getenv("TETHER_CPUISOLATION_V2_SUFFIX");
+    const std::string suffix = wrapper_suffix && *wrapper_suffix
+        ? std::string(wrapper_suffix) + "_"
+        : std::to_string(getpid()) + "_";
     const bool rt_left = cgroupWithPrefixExists("tether_v2_rt_" + suffix);
     const bool hk_left = cgroupWithPrefixExists("tether_v2_hk_" + suffix);
     std::cout << "cleanup: v2_rt_left=" << rt_left << " v2_hk_left=" << hk_left
@@ -451,6 +592,7 @@ int main(int argc, char** argv) {
               << " active_backend=" << (iso.activeCpusetBackend()
                                          ? CpuIsolation::backendName(*iso.activeCpusetBackend())
                                          : "none")
+              << " cap_dac[" << capDacState() << "]"
               << "\n";
     return (pass || opt.report_only) ? 0 : 2;
 }

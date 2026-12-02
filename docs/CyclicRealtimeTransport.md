@@ -803,7 +803,11 @@ copies the view out — legacy callers keep working.
    housekeeping cgroup.  Legacy cgroup **v1** (`/sys/fs/cgroup/cpuset/
    tether_rt`, `cpu_exclusive=1`) remains available as the fallback/strict
    backend, but v1 is weaker because `cpu_exclusive` does not fully fence
-   tasks already in the parent/root cpuset.  `steer_irqs` is enabled by
+   tasks already in the parent/root cpuset.  Opt-in `isolate_siblings`
+   reads hyperthread topology, prefers completely reservable physical cores
+   during auto-selection, and includes sibling CPUs in the cpuset/IRQ
+   exclusion set while the RT thread remains pinned to the primary logical
+   CPU.  `steer_irqs` is enabled by
    default and rewrites `/proc/irq/*/smp_affinity_list` away from claimed
    CPUs when permitted (originals restored on release).  Both cpuset
    creation and IRQ steering are best effort: failures only degrade coverage
@@ -1027,13 +1031,15 @@ claiming** for systems without boot-time `isolcpus`:
   coverage, never a loop-start failure.  Set it to `false` to opt out.
 * `stopCyclicLoop` releases claims (plus cpuset teardown + IRQ restore);
   an `atexit` handler releases everything the process still holds on
-  normal exit and handled abnormal-exit paths.  A `SIGKILL` cannot run that handler, so the
-  now-empty v2 cgroups may keep CPUs isolated until the next privileged
-  Tether cpuset setup reaps them (they carry unique per-process
-  names and are removed only when empty) or an administrator removes them.
-  IRQ affinity restoration also cannot run after SIGKILL; because IRQ masks
-  are global and have no per-process ownership, they may need administrator
-  restoration in that crash path.
+  normal exit and handled abnormal-exit paths.  In direct/unbrokered mode a
+  `SIGKILL` cannot run that handler, so the now-empty v2 cgroups may keep
+  CPUs isolated until the next privileged Tether cpuset setup reaps them
+  (they carry unique per-process names and are removed only when empty) or
+  an administrator removes them.  IRQ affinity restoration also cannot run
+  after a direct-mode SIGKILL; because IRQ masks are global and have no
+  per-process ownership, they may need administrator restoration in that
+  crash path.  Brokered wrapper mode avoids both crash-cleanup problems
+  because the broker parent performs final cleanup after the child dies.
 
 ```cpp
 cfg.cpu_isolation.enabled       = true;
@@ -1041,34 +1047,81 @@ cfg.cpu_isolation.cyclic_cpu    = 3;      // or -1 → auto
 cfg.cpu_isolation.dc_cpu        = -1;     // auto, prefer isolated
 cfg.cpu_isolation.prefer_isolated = true;
 cfg.cpu_isolation.avoid_cpu0    = true;
-cfg.cpu_isolation.create_cpuset = true;   // root: v2 isolated cpuset, v1 fallback
+cfg.cpu_isolation.create_cpuset = true;   // root/CAP_DAC_OVERRIDE: v2 isolated cpuset, v1 fallback
+cfg.cpu_isolation.isolate_siblings = true; // opt-in: reserve the whole SMT core
 // Optional strict backend selection:
 // cfg.cpu_isolation.cpuset_backend =
 //     Tether::Platform::CpuIsolation::CpusetBackend::CgroupV2;  // or CgroupV1
 cfg.cpu_isolation.steer_irqs    = true;   // default: best-effort IRQ affinity away
 ```
 
+#### Direct versus brokered capability mode
+
+The two supported launch forms are:
+
+```bash
+# Direct mode: the application itself performs scoped privileged operations.
+runec-cpuisolate ./your_tether_program
+
+# Brokered high-security mode: only the small wrapper parent retains DAC.
+runec-cpuisolate tether-cpuisolate-wrapper -- ./your_tether_program
+```
+
+Direct mode keeps `CAP_DAC_OVERRIDE` permitted because teardown must restore
+IRQ affinities, migrate the process back, and remove root-level cgroup
+directories.  Tether minimises exposure by clearing the effective, inheritable, and
+ambient bits on threads entering CpuIsolation outside scoped cpuset/IRQ
+operations.  That is useful hardening, but not
+a security boundary — code in the same process can re-enable a permitted
+capability.
+
+In brokered mode `tether-cpuisolate-wrapper` pre-creates the per-process
+cgroup-v2 housekeeping/isolated pair and remains alive as a small broker.
+The real Tether executable runs with `CAP_DAC_OVERRIDE` removed from all
+capability sets and `no_new_privs=1`, so later execs cannot reacquire it.
+The broker accepts only validated high-level requests: process enter/restore,
+RT-thread adoption for threads belonging to the application, partition
+release, and IRQ steering/restoration.  IRQ masks overlapping the isolated
+cpuset are rejected.  `CAP_NET_RAW`, `CAP_NET_ADMIN`, and `CAP_SYS_NICE` are
+passed to the application by default and can be removed with the wrapper's
+`--no-net-raw`, `--no-net-admin`, and `--no-sys-nice` options.  The broker
+itself keeps those target capabilities permitted because kernel cpuset
+migration security checks require a privilege superset, but enables them
+only around operations.  Because the broker outlives the application, it
+also restores IRQ masks and removes the cgroup pair even when the application
+dies with `SIGKILL`.  This mode is cgroup-v2-only; strict cgroup-v1 backend
+selection is a direct-privilege path.  It is narrower than root or direct DAC
+override, but still not a complete same-user sandbox.
+
 `examples/cpu_isolation_test.cpp` builds the Linux-only
 `cpu_isolation_test` executable.  It performs the adversarial scheduler
 experiment directly: claim a CPU, pin a worker, start an independent
 external process that explicitly requests the same CPU, count the CPUs on
 which both tasks actually execute, and measure worker throughput before,
-during, and after contention.  It reports backend selection, cgroup
-membership, readback state, automatic IRQ steering state, and post-release
-cleanup.  Exit status 0 means the external noise process executed zero
-times on the claimed CPU; status 2 means interference or no hard
-isolation.  Typical use:
+during, and after contention.  With `--isolate-siblings` the adversary
+rotates through the primary CPU and every reserved hyperthread sibling.
+It reports backend selection, cgroup membership, readback state, automatic
+IRQ steering state, and post-release cleanup.  Exit status 0 means the
+external noise process executed zero times on the claimed CPU/reservation
+group; status 2 means interference or no hard isolation.  Typical use:
 
 ```bash
-# automatic backend (v2 preferred, v1 fallback), exact CPU
-sudo ./build/bin/cpu_isolation_test --cpu 7
+# automatic backend (v2 preferred, v1 fallback), exact CPU, direct mode
+runec-cpuisolate ./build/bin/cpu_isolation_test --cpu 7
+
+# same isolation with the real test process stripped of CAP_DAC_OVERRIDE
+runec-cpuisolate ./build/bin/tether-cpuisolate-wrapper -- \
+    ./build/bin/cpu_isolation_test --cpu 7
+
+# reserve/isolate CPU 7's hyperthread sibling as well (for example 3,7)
+runec-cpuisolate ./build/bin/cpu_isolation_test --cpu 7 --isolate-siblings
 
 # compare affinity-only degradation without needing privileges
 ./build/bin/cpu_isolation_test --cpu 7 --no-cpuset --report-only
 
 # force/validate one backend
-sudo ./build/bin/cpu_isolation_test --cpu 7 --backend v2
-sudo ./build/bin/cpu_isolation_test --cpu 7 --backend v1 --report-only
+runec-cpuisolate ./build/bin/cpu_isolation_test --cpu 7 --backend v2
+runec-cpuisolate ./build/bin/cpu_isolation_test --cpu 7 --backend v1 --report-only
 ```
 
 ### 8.4 What this buys at 4 kHz
@@ -1371,7 +1424,12 @@ runec ./build/bin/tests/tether_ethercat_rt_privileged_tests
 `runec` is a setuid helper that launches the binary with
 `CAP_NET_RAW + CAP_NET_ADMIN + CAP_SYS_NICE` while keeping the caller's
 uid — enough for AF_PACKET/TPACKET/cBPF, veth creation, `SCHED_FIFO`,
-`SCHED_DEADLINE`, and CPU affinity.  The suite proves on a **real `veth`
+`SCHED_DEADLINE`, and CPU affinity.  It deliberately does not grant
+`CAP_DAC_OVERRIDE`; use `runec-cpuisolate` (or root/equivalent deployment
+capabilities) for tests that must create cgroup cpusets or rewrite
+`/proc/irq` affinities.  For high-security CPU-isolation runs use
+`runec-cpuisolate tether-cpuisolate-wrapper -- <test-or-app>` so the actual
+test/application process does not carry `CAP_DAC_OVERRIDE`.  The suite proves on a **real `veth`
 pair** (created and torn down by the test):
 
 - `createCyclicChannel` socket/ring/auto backends on a live ifindex.
@@ -1425,7 +1483,8 @@ cfg.shm_image_name = "printer0";                 // export to motion proc
 
 cfg.cpu_isolation.enabled   = true;              // opt-in CPU claiming
 cfg.cpu_isolation.cyclic_cpu = -1;               // auto-select
-cfg.cpu_isolation.create_cpuset = true;          // root: v2 isolated cpuset, v1 fallback
+cfg.cpu_isolation.create_cpuset = true;          // root/CAP_DAC_OVERRIDE: v2 isolated cpuset, v1 fallback
+cfg.cpu_isolation.isolate_siblings = true;         // opt-in: whole-SMT-core reservation
 cfg.cpu_isolation.steer_irqs    = true;          // default: best-effort IRQ steering
 cfg.memory_lock.lock_image  = true;              // per-section opt-out
 cfg.memory_lock.lock_all_process = false;        // heaviest, off default

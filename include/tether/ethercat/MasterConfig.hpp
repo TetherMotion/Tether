@@ -107,6 +107,10 @@ struct RealtimeMotionLoopConfig {
     uint32_t cycle_period_us{1000};
     uint32_t sync_interval_cycles{10};
     bool enable_dc_synchronization{false};
+    /**Optional affinity for the PDO exchange thread (-1 = unpinned). */
+    int pdo_cpu_affinity{-1};
+    /**Optional affinity for the DC sync thread (-1 = unpinned). */
+    int dc_cpu_affinity{-1};
 };
 
 struct PollingMotionLoopConfig {
@@ -123,7 +127,7 @@ struct CpuIsolationConfig {
     bool prefer_isolated = true; /**< prefer /sys-isolated CPUs */
     bool avoid_cpu0      = true; /**< CPU0 handles most default IRQs */
     /**
-     * Q8 (root, opt-in): create a cpuset partition covering the claimed
+     * Q8 (privileged, opt-in): create a cpuset partition covering the claimed
      * CPUs — cgroup v2 isolated partition by default, legacy v1 fallback.
      * Best-effort: failure degrades to the plain affinity pin + a warning.
      */
@@ -140,9 +144,22 @@ struct CpuIsolationConfig {
      * CPUs when permitted.  This is best-effort — missing privileges or
      * per-IRQ restrictions only warn/degrade coverage, never fail the loop.
      * Original masks are restored on final claim release/normal exit;
-     * SIGKILL cannot run that restoration.  Set false to opt out.
+     * Direct-mode SIGKILL cannot run that restoration; brokered wrapper mode
+     * can clean up after the child dies.  Set false to opt out.
      */
     bool steer_irqs    = true;
+    /**
+     * Opt-in: reserve the selected logical CPU's online hyperthread siblings
+     * as part of the same claim.  Auto-selection prefers completely
+     * reservable physical cores; with create_cpuset the sibling CPUs are
+     * included in the cpuset partition and excluded by IRQ steering.  The RT
+     * thread itself still runs only on cyclic_cpu/dc_cpu.  Best-effort:
+     * unavailable siblings only produce a warning/degraded claim; without
+     * create_cpuset the reservation is process-local rather than a hard
+     * systemwide sibling shield.  The cost is that sibling logical CPUs are
+     * removed from general system capacity while the cpuset claim is active.
+     */
+    bool isolate_siblings = false;
 };
 
 struct MemoryLockConfig {

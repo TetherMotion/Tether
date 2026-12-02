@@ -14,8 +14,15 @@
  *     Tether creates a per-process threaded housekeeping cgroup plus a
  *     threaded isolated partition, moves the process into the housekeeping
  *     cgroup, and migrates individual RT threads into the partition with
- *     cgroup.threads.  This requires root on normal systems and temporarily
- *     moves the process out of its original (often systemd) cgroup.
+ *     cgroup.threads.  This requires write access to the root cgroupfs —
+ *     normally root or CAP_DAC_OVERRIDE — and temporarily moves the process
+ *     out of its original (often systemd) cgroup.  In direct mode Tether
+ *     keeps CAP_DAC_OVERRIDE permitted for teardown but clears the effective,
+ *     inheritable, and ambient bits on threads entering CpuIsolation
+ *     outside scoped cgroup/IRQ operations.  When launched
+ *     through tether-cpuisolate-wrapper, the application has no DAC override;
+ *     the wrapper brokers process/thread migration, IRQ steering/restoration,
+ *     and release while the target configures its pre-created cpuset files.
  *   - cgroup v1 cpusets are retained as the legacy fallback for hybrid
  *     systems.  v1 can migrate individual threads through the tasks file,
  *     but cpu_exclusive does not by itself remove CPUs from the parent/root
@@ -35,7 +42,9 @@
  *   - The allocator never hands out the last available CPU: at least one
  *     online CPU always stays unclaimed for the rest of the system.
  *   - Kernel-isolated CPUs and CPUs already claimed (by us) are tracked
- *     separately; auto-pick prefers isolated-then-unclaimed.
+ *     separately; auto-pick prefers isolated-then-unclaimed.  Opt-in
+ *     sibling reservation additionally prefers completely reservable
+ *     hyperthread/physical-core groups.
  */
 
 #include <cstdint>
@@ -68,7 +77,8 @@ public:
         bool prefer_isolated = true; /**< prefer /sys-isolated CPUs */
         bool avoid_cpu0      = true; /**< CPU0 takes most default IRQs */
         /**
-         * Running with sufficient cgroup privileges → create dedicated
+         * Running with sufficient cgroup write privileges (normally root or
+         * CAP_DAC_OVERRIDE) → create dedicated
          * cpuset cgroups covering the claimed CPUs, then join RT threads
          * via adoptCurrentThread().
          *
@@ -91,11 +101,26 @@ public:
          * Set false to opt out.
          */
         bool steer_irqs      = true;
+        /**
+         * Opt-in hyperthread sibling reservation.  When true, the allocator
+         * reads the kernel thread-sibling topology and tries to reserve every
+         * online sibling of the selected logical CPU as part of the same
+         * claim.  The realtime thread still uses only Spec/Claim::cpu; the
+         * siblings are reserved so cpuset creation and IRQ steering can keep
+         * the whole physical core free of other work.  Auto-selection prefers
+         * CPUs whose complete sibling group can be reserved.  This is
+         * best-effort: unavailable siblings only degrade the claim with a
+         * warning.  Without create_cpuset the reservation is process-local
+         * bookkeeping, not hard systemwide sibling isolation.  With cpuset
+         * creation the reserved siblings are also removed from general
+         * system CPU capacity until the grouped claim is released.
+         */
+        bool isolate_siblings = false;
     };
 
     /**A granted claim. */
     struct Claim {
-        int  cpu = -1; /**< -1 = no CPU granted */
+        int  cpu = -1; /**< primary realtime CPU; -1 = no CPU granted */
         bool kernel_isolated = false; /**< isolcpus-managed (true isolation) */
         bool cpuset_isolated = false; /**< cpuset cgroup made/extended */
         /**
@@ -104,6 +129,13 @@ public:
          */
         std::optional<CpusetBackend> cpuset_backend;
         bool irqs_steered    = false; /**< IRQ affinities moved off (Q9) */
+        /**
+         * Every logical CPU reserved by this claim.  Normally exactly {cpu};
+         * with Spec::isolate_siblings it also contains the hyperthread
+         * siblings that could be reserved.  Pin/adopt only cpu itself unless
+         * a secondary thread is deliberately placed on a sibling.
+         */
+        std::vector<int> reserved_cpus;
         bool valid() const { return cpu >= 0; }
         /**
          * @brief True when the CPU is hard-isolated by either mechanism.
@@ -117,6 +149,8 @@ public:
      *
      * Order of preference when requested_cpu < 0:
      *   kernel-isolated & unclaimed → unclaimed non-CPU0 → any unclaimed.
+     * With Spec::isolate_siblings, completely reservable hyperthread/physical
+     * core groups are preferred before partial/best-effort candidates.
      * Never grants a claim that would leave zero unclaimed online CPUs.
      *
      * @return Claim (cpu=-1 on failure — reason is logged).
@@ -125,8 +159,10 @@ public:
 
     /**
      * Release one claim (idempotent — releasing a foreign/free CPU is a
-     * no-op with a debug log).  When the last claim goes away the cpuset
-     * partition is torn down and IRQ masks are restored.
+     * no-op with a debug log).  Hyperthread siblings reserved by
+     * Spec::isolate_siblings are part of the same grouped claim and are
+     * released together with the primary CPU.  When the last claim goes
+     * away the cpuset partition is torn down and IRQ masks are restored.
      */
     void  release(int cpu);
 
@@ -155,7 +191,11 @@ public:
     // ---- introspection ---------------------------------------------------
 
     int  onlineCount()   const; /**< CPUs in /sys/.../online (or sysconf) */
+    /**Online logical CPUs in kernel order. */
+    std::vector<int> onlineCpus() const;
     bool isKernelIsolated(int cpu) const;
+    /**Online hyperthread siblings of cpu, including cpu itself. */
+    std::vector<int> threadSiblings(int cpu) const;
     std::vector<int> isolatedCpus() const;
     std::vector<int> claimedCpus()  const;
     /**CPUs the rest of the process/system can still use. */
@@ -176,14 +216,22 @@ private:
     static std::vector<int> parseCpuListText(const std::string& text);
     static std::string      formatCpuList(std::vector<int> cpus);
     static bool             listContains(const std::vector<int>& v, int cpu);
+    /**Topology lookup while mu_ is held; includes cpu itself. */
+    std::vector<int>        threadSiblingsLocked(int cpu) const;
+    /**Members of the grouped claim whose primary is cpu. Caller holds mu_. */
+    std::vector<int>        claimGroupMembersLocked(int cpu) const;
 
     mutable std::mutex mu_;
     std::vector<int>   online_;
     std::vector<int>   isolated_;
+    /**cpu → online hyperthread siblings (including itself). */
+    std::vector<std::vector<int>> thread_siblings_;
     uint64_t           claimed_[4] = {}; /**< bitmap, up to 256 CPUs */
+    /**claimed cpu → primary cpu of its reservation group, or -1. */
+    std::vector<int>   claim_group_;
     bool               atexit_registered_ = false;
 
-    // ---- root opt-in hardening -------------------------------------------
+    // ---- privileged opt-in hardening -------------------------------------
     /**
      * Apply spec hardening to a granted claim (cpuset cgroup, IRQ
      * steering).  Caller holds mu_.
@@ -210,6 +258,10 @@ private:
     /**Remove empty per-process v2 cgroup directories whose owner pid is gone. */
     void cleanupStaleV2Cgroups();
     void restoreIrqMasks();
+    /**True when launched by tether-cpuisolate-wrapper with a broker fd. */
+    bool wrapperBrokerActive() const { return broker_fd_ >= 0; }
+    /**Send one newline-terminated broker command and read one response line. */
+    bool wrapperCommand(const std::string& command, std::string& response) const;
 
     static bool writeFile(const char* path, const std::string& val,
                           int* error_out = nullptr);
@@ -231,6 +283,8 @@ private:
     bool           v2_dirs_created_ = false;
     bool           v2_process_migrated_ = false;
     std::string    v2_original_cgroup_;
+    /**tether-cpuisolate-wrapper control socket, or -1 in direct mode. */
+    int            broker_fd_ = -1;
 
     /**IRQ number → original smp_affinity_list text (restore on release). */
     std::vector<std::pair<int, std::string>> irq_orig_masks_;

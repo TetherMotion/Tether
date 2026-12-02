@@ -107,7 +107,7 @@ remove.
 | `CAP_SYS_NICE` | `SCHED_FIFO`, CPU affinity pinning |
 | `CAP_IPC_LOCK` (or `RLIMIT_MEMLOCK`) | `mlockall`/`mlock` — page-fault elimination |
 | `CAP_NET_ADMIN` | disabling EEE (`nicDisableEee`), veth, some ethtool writes |
-| root (effectively `CAP_SYS_ADMIN`) | `cpu_isolation.create_cpuset` (cgroup **v2** isolated partition, legacy v1 fallback) and successful automatic `steer_irqs` (/proc/irq rewriting) |
+| cgroupfs and `/proc/irq` write access — normally root or `CAP_DAC_OVERRIDE` | `cpu_isolation.create_cpuset` (cgroup **v2** isolated partition, legacy v1 fallback) and successful automatic `steer_irqs` (/proc/irq rewriting). `CAP_SYS_ADMIN` alone does **not** bypass the root-owned cgroupfs/proc file permissions on typical systems |
 
 Ways to grant them, in order of preference for production:
 
@@ -118,22 +118,68 @@ AmbientCapabilities=CAP_NET_RAW CAP_SYS_NICE CAP_IPC_LOCK CAP_NET_ADMIN
 CapabilityBoundingSet=CAP_NET_RAW CAP_SYS_NICE CAP_IPC_LOCK CAP_NET_ADMIN
 LimitMEMLOCK=infinity
 ExecStart=/usr/local/bin/your_app
+# Add CAP_DAC_OVERRIDE to both capability lists only when runtime cpuset
+# creation / IRQ steering is required; it bypasses filesystem permissions.
 
 # 2. File capabilities — no root shell needed
 sudo setcap 'cap_net_raw,cap_sys_nice,cap_ipc_lock,cap_net_admin=+ep' ./your_app
+# For hard runtime CPU isolation add cap_dac_override to the list.
 
-# 3. runec — dev convenience (repo's setuid helper, grants
-#    NET_RAW+NET_ADMIN+SYS_NICE keeping your uid)
-runec ./your_app
+# 3. runec — dev convenience (setuid helpers keeping your uid)
+runec ./your_app                  # NET_RAW+NET_ADMIN+SYS_NICE only
+runec-cpuisolate ./your_app       # same + CAP_DAC_OVERRIDE for cpuset/IRQ writes
 
 # 4. sudo — simplest, widest blast radius
 sudo ./your_app
 ```
 
-`create_cpuset` and effective IRQ steering need real root.  IRQ steering is
-automatic by default but strictly best-effort: under `runec`/`setcap` it only
+`create_cpuset` and effective IRQ steering need write access to root-owned
+cgroupfs and `/proc/irq` control files — normally root or `CAP_DAC_OVERRIDE`.
+`runec-cpuisolate` is the separate runec variant for exactly this development
+use case (`make cpuisolate && sudo make install-cpuisolate` in the runec
+source tree).  IRQ steering is automatic by default but strictly best-effort:
+under plain `runec` or a capability set lacking `CAP_DAC_OVERRIDE` it only
 emits a warning and never fails the claim or loop.  `create_cpuset` likewise
 degrades to affinity-only with a warning, which is still better than nothing.
+
+There are two transparent launch modes:
+
+```bash
+# Direct mode — smallest operational footprint.
+runec-cpuisolate ./your_app
+
+# Brokered high-security mode — the application does not carry DAC override.
+runec-cpuisolate tether-cpuisolate-wrapper -- ./your_app
+```
+
+In direct mode Tether cannot remove `CAP_DAC_OVERRIDE` permanently because
+final release must restore `/proc/irq` masks, migrate the process back, and
+remove root-level cgroup directories.  It instead removes the capability from
+the effective, inheritable, and ambient sets on threads entering CpuIsolation
+outside scoped setup/adoption/release/IRQ operations while keeping it permitted for teardown.  This reduces accidental
+or casual misuse and prevents ordinary child execs from inheriting it, but it
+is not a security boundary: the same process can legally re-enable a
+permitted capability.
+
+`tether-cpuisolate-wrapper` is the security-separated mode.  The small parent
+broker pre-creates the cgroup-v2 pair and keeps `CAP_DAC_OVERRIDE`; the real
+application is executed without that capability in its effective, permitted,
+inheritable, or ambient sets and with `no_new_privs=1`, so executing a
+setuid/capability-enabled helper later cannot reacquire it.  The broker
+services only Tether's narrow operations: entering/restoring the housekeeping
+cgroup, adopting validated RT thread IDs into the isolated partition,
+releasing the partition, and steering/restoring IRQ affinities (rejecting IRQ
+masks that overlap the isolated cpuset).  It passes `CAP_NET_RAW`,
+`CAP_NET_ADMIN`, and `CAP_SYS_NICE` by default; use `--no-net-raw`,
+`--no-net-admin`, or `--no-sys-nice` to narrow those independently.  The
+broker parent keeps the target's capability set in its own permitted set
+because kernel cpuset migration performs target-security checks, but enables
+those capabilities only around brokered operations.  Because the broker
+outlives the application, it also restores IRQ masks and removes the cgroup
+pair even when the application dies with `SIGKILL`.  Wrapper mode currently
+provides the cgroup-v2 backend; strict legacy v1 mode still requires direct
+privileges.  It is privilege separation for DAC-sensitive host files, not a
+complete sandbox of the same-user application.
 
 ---
 
@@ -161,7 +207,8 @@ cfg.exec.priority        = 80;                // used by the FIFO fallback
 // CPU claiming (runtime isolation without reboot)
 cfg.cpu_isolation.enabled      = true;
 cfg.cpu_isolation.cyclic_cpu   = -1;          // auto: prefer isolated, skip CPU0
-cfg.cpu_isolation.create_cpuset = true;       // root: cgroup v2 isolated cpuset (v1 fallback)
+cfg.cpu_isolation.create_cpuset = true;       // root/CAP_DAC_OVERRIDE: cgroup v2 isolated cpuset (v1 fallback)
+cfg.cpu_isolation.isolate_siblings = true;    // opt-in: reserve the whole SMT core
 cfg.cpu_isolation.steer_irqs    = true;       // default: best-effort IRQ steering
 
 // RX latency — busy-poll inside the deadline instead of sleeping.
@@ -198,7 +245,7 @@ The knobs, what they cost, and when to use them:
 | `dl_auto_measure` | measures P99 work duration for `dl_measure_cycles` (512) on FIFO first, then sets runtime = P99 × (1 + `dl_margin_pct`/100) + the HybridSpin tail if configured | check `es.dl_runtime_ns`/`es.deadline_active` after startup |
 | `exec.disable_rt_throttle` | root: writes `-1` to `sched_rt_runtime_us` at thread start — no more ~50 ms RT-group dequeues | **isolated CPUs only** — on a shared CPU a runaway RT task then starves the core with no recovery window; the exec warns when written non-isolated |
 | `exec.in_cycle_spin_ns` | forwarded `rx_spin_ns + slot_spin_ns` so the exec can warn when spins meet a Deadline runtime | informational — set by `startCyclicLoop`/`startAsyncLoop`, not a user knob |
-| `cpu_isolation.*` | runtime CPU claims; `create_cpuset` auto-selects a cgroup **v2 threaded isolated partition** (preferred) and falls back to the legacy cgroup v1 `cpu_exclusive` cpuset. RT threads join the partition individually; `steer_irqs` automatically moves IRQ affinities off claimed CPUs | claims without a cpuset/`isolcpus=` are *reservations* — other tasks still preempt; `create_cpuset` needs root. The v2 backend temporarily moves the process into a root-level housekeeping cgroup, so systemd-cgroup accounting/limits can be bypassed while active; v1 additionally cannot fully fence parent/root-cpuset tasks |
+| `cpu_isolation.*` | runtime CPU claims; `create_cpuset` auto-selects a cgroup **v2 threaded isolated partition** (preferred) and falls back to the legacy cgroup v1 `cpu_exclusive` cpuset. RT threads join the partition individually; opt-in `isolate_siblings` reserves hyperthread siblings so the whole physical core can be isolated; `steer_irqs` automatically moves IRQ affinities off claimed CPUs | claims without a cpuset/`isolcpus=` are *reservations* — other tasks still preempt; `create_cpuset` needs cgroupfs write access (normally root or `CAP_DAC_OVERRIDE`). The v2 backend temporarily moves the process into a root-level housekeeping cgroup, so systemd-cgroup accounting/limits can be bypassed while active; v1 additionally cannot fully fence parent/root-cpuset tasks |
 | `rx_spin_ns` / `slot_spin_ns` | busy-poll the ring/deposit word instead of ppoll — DMA writes are visible with zero syscalls | **isolated CPUs only** — pure CPU burn inside the deadline AND charged to the SCHED_DEADLINE runtime on shared CPUs; keep `rx_spin_ns` ≪ `rx_budget_ns` |
 | `memory_lock.*` | page faults are 1–10 µs each and can recur forever under memory pressure | all sections default on except `lock_all_process` (heaviest) |
 | `exec.low_timer_slack` | `PR_SET_TIMERSLACK=1ns` — kills the kernel's ~50 µs default slack on sleeps | default on; only matters on the non-RT fallback path |
@@ -208,14 +255,18 @@ The knobs, what they cost, and when to use them:
 ### Validate the isolation empirically
 
 Build and run the Linux-only `cpu_isolation_test` example.  It starts an
-external adversarial process pinned to the same CPU, counts where that
+external adversarial process pinned to the claimed CPU (and, with
+`--isolate-siblings`, every reserved hyperthread sibling), counts where that
 process actually executes, measures RT-worker throughput loss, and checks
 cgroup teardown afterwards:
 
 ```bash
 cmake --build build --target cpu_isolation_test -j8
-sudo ./build/bin/cpu_isolation_test --cpu 7              # auto: v2 → v1
-./build/bin/cpu_isolation_test --cpu 7 --no-cpuset       # affinity-only control
+runec-cpuisolate ./build/bin/cpu_isolation_test --cpu 7              # direct mode
+runec-cpuisolate ./build/bin/cpu_isolation_test --cpu 7 --isolate-siblings
+runec-cpuisolate ./build/bin/tether-cpuisolate-wrapper -- \
+    ./build/bin/cpu_isolation_test --cpu 7                            # brokered mode
+./build/bin/cpu_isolation_test --cpu 7 --no-cpuset                   # affinity-only control
 ```
 
 Exit 0 means the adversary executed zero times on the claimed CPU.  The
@@ -257,10 +308,19 @@ your process.  Ordered by impact:
 
 4. **CPU isolation — use Tether's cpuset backend.**  This is the
    recommended no-reboot path and it's already configured in Step 2:
-   `cpu_isolation.enabled` + `create_cpuset`, running as root.  IRQ steering
-   is attempted automatically by default.  Auto selection first creates a
-   per-process cgroup **v2 threaded
-   isolated partition** covering the claimed CPUs.  Tether creates a
+   `cpu_isolation.enabled` + `create_cpuset`, running with cgroupfs write
+   access (normally root or `CAP_DAC_OVERRIDE`).  IRQ steering
+   is attempted automatically by default.  On SMT systems, opt in to
+   `isolate_siblings`: Tether reads each logical CPU's
+   `topology/thread_siblings_list`, auto-selection prefers a physical core
+   whose complete sibling group is free, and the sibling CPUs are reserved
+   into the same cpuset/IRQ-exclusion set even though the RT thread remains
+   pinned only to its primary logical CPU.  The cost is deliberate: those
+   sibling logical CPUs are removed from general system capacity while the
+   cpuset claim is active.  This is best-effort — unavailable siblings
+   degrade with a warning rather than denying the claim.  Auto
+   selection first creates a per-process cgroup **v2 threaded isolated
+   partition** covering the claimed CPUs.  Tether creates a
    housekeeping sibling for the process's ordinary threads, moves RT
    threads into the isolated partition through `cgroup.threads`, shrinks
    or removes the partition as claims are released, and restores process
@@ -278,13 +338,15 @@ your process.  Ordered by impact:
    with strict systemd resource-control expectations without testing the
    unit.  Automatic `steer_irqs` keeps interrupts off the same cores when
    permitted and restores the original masks on release.  If the process is
-   `SIGKILL`ed, empty
-   cgroup directories can outlive it and keep CPUs isolated until the next
-   privileged Tether cpuset setup reaps them (or an administrator removes
-   them) — `atexit` cannot run for SIGKILL.  IRQ mask restoration also
-   cannot run after SIGKILL; because IRQ affinities are global and have no
-   per-process ownership, they may need administrator restoration after such
-   a crash.
+   `SIGKILL`ed in direct/unbrokered mode, empty cgroup directories can
+   outlive it and keep CPUs isolated until the next privileged Tether cpuset
+   setup reaps them (or an administrator removes them) — `atexit` cannot run
+   for SIGKILL.  IRQ mask restoration also cannot run after a direct-mode
+   SIGKILL; because IRQ affinities are global and have no per-process
+   ownership, they may need administrator restoration after such a crash.
+   Brokered `tether-cpuisolate-wrapper` mode avoids both crash-cleanup
+   problems because the broker parent performs final cleanup after the child
+   dies.
 
    Only if the residual floor still isn't low enough, go deeper with
    boot-time `isolcpus=` — it additionally removes the CPU from the

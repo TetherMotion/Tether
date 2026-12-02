@@ -14,6 +14,13 @@
  *
  *     runec ./build/bin/tests/tether_ethercat_rt_privileged_tests
  *
+ * Plain `runec` is sufficient for this suite.  cgroup cpuset creation and
+ * IRQ-affinity rewriting require stronger write access — use
+ * `runec-cpuisolate` (CAP_DAC_OVERRIDE) or root for those empirical paths.
+ * For privilege separation, `runec-cpuisolate
+ * ./build/bin/tether-cpuisolate-wrapper -- <binary>` performs those operations
+ * in the small broker while the test binary itself runs without DAC override.
+ *
  * What is covered here that cannot be covered unprivileged:
  *  - createCyclicChannel(): real socket + ring backends on a live interface
  *    (openCyclicSocket, attachFilter, initRxRing/initTxRing, mmap).

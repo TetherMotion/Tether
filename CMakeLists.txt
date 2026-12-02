@@ -1063,6 +1063,17 @@ if(TETHER_BUILD_IO_CLIENT AND TETHER_BUILD_IO_PROTOCOL)
     add_subdirectory(tools/tether_io_client)
 endif()
 
+# Linux-only privilege-separation helper for CPU isolation.  It brokers the
+# narrow cgroup/IRQ operations that need CAP_DAC_OVERRIDE while the real
+# application executes without that broad capability.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(tether-cpuisolate-wrapper tools/tether_cpuisolate_wrapper.cpp)
+    set_target_properties(tether-cpuisolate-wrapper PROPERTIES
+        CXX_STANDARD 23
+        CXX_STANDARD_REQUIRED ON
+    )
+endif()
+
 
 # =============================================================================
 # Python Bindings
@@ -1089,6 +1100,10 @@ endif()
 # =============================================================================
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    install(TARGETS tether-cpuisolate-wrapper RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()
 
 # Install all component libraries (real targets only, aliases cannot be installed)
 foreach(component ${TETHER_ALL_TARGETS})

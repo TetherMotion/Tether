@@ -1473,6 +1473,11 @@ endif()
 # is a clean no-op unprivileged.  Run it with the caps `runec` grants
 # (CAP_NET_RAW + CAP_NET_ADMIN + CAP_SYS_NICE):
 #     runec ./bin/tests/tether_ethercat_rt_privileged_tests
+# cgroup cpuset/IRQ-affinity writes instead need runec-cpuisolate
+# (CAP_DAC_OVERRIDE) or root.  For the privilege-separated mode use:
+#     runec-cpuisolate ./bin/tether-cpuisolate-wrapper -- \
+#         ./bin/tests/tether_ethercat_rt_privileged_tests
+# See docs/ReducingCyclicJitter.md.
 tether_add_test_executable(tether_ethercat_rt_privileged_tests
     ethercat/test_rt_privileged.cpp
 )

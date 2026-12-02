@@ -68,6 +68,7 @@
 
 #include "DS402ExampleSupport.hpp"
 #include "common/ExampleHelpers.hpp"
+#include "../../examples/CpuIsolationCli.hpp"
 #include "tether/drives/Synapticon.hpp"
 #include "tether/drives/Synapticon/SynapticonPDO.hpp"
 #include "tether/drives/Synapticon/SafetyDiagnostics.hpp"
@@ -881,6 +882,7 @@ struct Args {
     uint16_t watchdog_ms = EtherCAT::Drives::Synapticon::SafeMotion::Timing::kMinimumWatchdogTimeMs;
     uint32_t diag_interval_ms = 1000;
     std::string debug;
+    std::string cpu_isolation;
     EtherCAT::EncapsulationConfig encapsulation;
     /**< STO override: -1 = not set (use motionEnabled default), 0 = force STO off, 1 = force STO on */
     int sto_override = -1;
@@ -931,6 +933,7 @@ bool parseArgs(int argc, char** argv, Args& out) {
         .scan<'i', int>()
         .default_value(1000)
         .help("Diagnostics print interval in ms");
+    ESC211Examples::CpuIsolationCli::addArgument(program);
     program.add_argument("--debug")
         .default_value(std::string(""))
         .help("Comma-separated debug flags. Use '--debug help' for a list.");
@@ -995,6 +998,7 @@ bool parseArgs(int argc, char** argv, Args& out) {
     out.watchdog_ms = static_cast<uint16_t>(program.get<int>("--watchdog-ms"));
     out.diag_interval_ms = static_cast<uint32_t>(program.get<int>("--diag-interval-ms"));
     out.debug = program.get<std::string>("--debug");
+    out.cpu_isolation = program.get<std::string>("--cpu-isolation");
     out.sto_override = program.get<int>("--sto");
     out.sos_override = program.get<int>("--sos");
     out.sbc_override = program.get<int>("--sbc");
@@ -2283,8 +2287,13 @@ int main(int argc, char** argv) {
     // The cyclic-task scheduler (which runs FSoEPDOExchangeTask) is driven
     // by the realtime motion loop; the loop is what actually exchanges the
     // FSoE PDOs (and the motion PDOs when --torque-nm is given).
+    auto cpu_isolation = ESC211Examples::CpuIsolationCli::fromText(
+        args.cpu_isolation, TAG);
+    if (cpu_isolation.enabled()) cpu_isolation.configure(2);
     EtherCAT::Master::RealtimeMotionLoopConfig loop_config;
     loop_config.cycle_period_us = 1000;
+    loop_config.pdo_cpu_affinity = cpu_isolation.cpuForRole(0);
+    loop_config.dc_cpu_affinity  = cpu_isolation.cpuForRole(1);
     loop_config.sync_interval_cycles = 10;
     loop_config.enable_dc_synchronization = args.enable_dc_sync;
     if (!master.startRealtimeMotionControlLoop(loop_config)) {
