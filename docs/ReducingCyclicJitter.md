@@ -252,28 +252,68 @@ The knobs, what they cost, and when to use them:
 | `exec.stack_prefault_bytes` | pre-touches the cyclic thread's stack | default 128 KiB, on |
 | `rx_budget_ns` | collect deadline for the wire reply; 0 = 80 % of cycle | must exceed real RTT — measure `rtt_us_*`; a VLAN hop or switch can push RTT well past 500 µs |
 
-### Validate the isolation empirically
+### Validate the isolation empirically — the commissioning gate
 
-Build and run the Linux-only `cpu_isolation_test` tool.  It starts an
-external adversarial process pinned to the claimed CPU (and, with
-`--isolate-siblings`, every reserved hyperthread sibling), runs separate
-CPU-load and memory-bandwidth proofs at 0%/50%/100% generated load, counts
-where that process actually executes, measures RT-worker throughput loss,
-and checks cgroup teardown afterwards:
+Do not commission a realtime machine blind: cgroup availability, kernel
+version, systemd layout, IRQ topology and SMT configuration differ per
+machine, so what worked on one host proves nothing on the next.  The
+Linux-only `cpu_isolation_test` tool is the **gate** — run it on every new
+deployment before trusting any cyclic latency numbers, and treat anything
+but a pass as a deployment bug to fix first.  The full mechanism reference
+is in [CyclicRealtimeTransport §8.3 — CpuIsolation](CyclicRealtimeTransport.md).
+
+The test claims a CPU exactly the way the application would, then attacks
+it with an **independent external process** (forked before the cpuset
+exists, so it never joins the isolated cgroup) that explicitly requests the
+reserved CPUs.  Three independent proofs run under 0 %, 50 % and 100 %
+generated load:
+
+* **CPU-load proof** — continuous ALU noise; verifies the scheduler never
+  executes the adversary on the reserved CPUs and quantifies worker
+  throughput retention.
+* **Memory-bandwidth proof** — non-temporal-store ping-pong over large
+  buffers (`--mem-buffer-mb`) pressuring CPU-to-DRAM bandwidth with little
+  CPU use; catches cache/memory contention that pure CPU load misses.
+* **Cyclic latency/jitter proof** — independent of throughput: the worker
+  switches into the same production realtime primitives as the cyclic
+  executive — `IDeadlineTimer` absolute-deadline sleep (optionally the
+  hybrid spin tail via `--cyclic-spin-us`) plus `RealtimeJitterMonitor`
+  criteria (warning = 50 % of period, critical = 200 %) — and measures
+  wake latency, missed deadlines and jitter at **1 kHz, 4 kHz and 10 kHz**
+  during every load phase (`--cyclic-ms` per window, `--no-cyclic`
+  disables).
 
 ```bash
 cmake --build build --target cpu_isolation_test -j8
+runec-cpuisolate ./build/bin/tether-cpuisolate-wrapper -- \
+    ./build/bin/cpu_isolation_test --cpu 7                            # brokered mode (production-representative)
 runec-cpuisolate ./build/bin/cpu_isolation_test --cpu 7              # direct mode
 runec-cpuisolate ./build/bin/cpu_isolation_test --cpu 7 --isolate-siblings
-runec-cpuisolate ./build/bin/tether-cpuisolate-wrapper -- \
-    ./build/bin/cpu_isolation_test --cpu 7                            # brokered mode
-./build/bin/cpu_isolation_test --cpu 7 --no-cpuset                   # affinity-only control
+./build/bin/cpu_isolation_test --cpu 7 --no-cpuset --report-only     # affinity-only control
 ```
 
-Exit 0 means the adversary executed zero times on the claimed CPU.  The
-output also exposes cgroup-backend selection, per-CPU execution samples,
-and residual throughput loss (which can indicate SMT-sibling, IRQ, or
-cache/memory contention even when scheduler isolation is correct).
+The output is a series of colored UTF-8 verdict tables.  What matters:
+
+| Table | Pass when |
+|---|---|
+| **Claim** | `Hard isolated: yes` — otherwise everything below is affinity evidence, not isolation evidence |
+| **CPU-load / memory-bandwidth phases** | `Noise on reserved` is **0** in every phase; worker retention stays high |
+| **Cyclic latency & jitter** | no missed deadlines, no critical cycles; max wake latency within your cycle budget at the intended rate |
+| **Isolation assessment** | verdict `SCHEDULER-ISOLATED` |
+
+The verdicts are deliberately honest about missing isolation:
+`ISOLATION-UNAVAILABLE` means the cpuset could not be created — fix
+privileges/cgroup setup and do **not** read the timing numbers as
+isolation results; `INTERFERENCE` means the adversary executed on reserved
+CPUs despite a successful claim; `TEST-INCOMPLETE` means the measurement
+itself failed.  Exit status: 0 = zero adversarial execution on reserved
+CPUs, 2 = interference or unavailable isolation, `--report-only` always
+exits 0 for data collection.  The `--no-cpuset` control run is the
+informative baseline: it shows how badly latency, jitter and throughput
+degrade *without* hard isolation on the same machine — and therefore what
+the cpuset actually buys.  If the isolated run shows deadline misses even
+at 0 % load, the machine itself (firmware SMIs, hardware) is not
+realtime-suitable and no software configuration will fix that.
 
 ---
 
@@ -484,7 +524,10 @@ verify EEE off and coalescing off (the init warnings tell you) +
 `performance` governor.  Only when the log confirms an isolated CPU:
 add `HybridSpin`, `rx_spin_ns`, `slot_spin_ns`, and optionally
 `exec.disable_rt_throttle` — they're dedicated-CPU tools, not
-shared-CPU tools.
+shared-CPU tools.  **Gate the deployment on `cpu_isolation_test`** (see
+Step 2): it must print `SCHEDULER-ISOLATED` with zero noise-on-reserved
+samples and clean 1/4/10 kHz cyclic latency/jitter windows before any
+latency number of the real application is trusted.
 
 **Maximum (production 4 kHz):**
 PREEMPT_RT kernel + governor pinned + dedicated PCIe NIC on its own
