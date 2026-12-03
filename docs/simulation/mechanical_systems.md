@@ -18,3 +18,21 @@ These systems are usually well matched to ARX, OE, ETFE, and subspace identifica
 - Advantage: Resonant frequencies are easy to predict and validate against estimated spectra.
 - Disadvantage: Very stiff parameter choices can require smaller integration steps for repeatable results.
 - Disadvantage: Highly idealized models may overstate achievable fit compared with friction-heavy real mechanisms.
+
+## Serial-chain rigid-body plant
+
+`include/tether/simulation/systems/mechanical/SerialChainRigidBodyPlant.hpp`
+integrates the coupled joint-space dynamics of a `tether::kinematics::SerialChain`
+with optional rotor/shaft reflected inertia, joint friction, gravity, actuation
+limits, and rigid contact constraints.  It is intentionally vendor-neutral: it
+contains no drive-object or application-specific control policy.
+
+The plant uses semi-implicit Euler integration at a configurable physics rate.
+Per-joint generalized actuator torque is limited symmetrically.  Contact
+surfaces currently include half-space planes and spheres; the contact impulse
+is mapped into joint space through the point Jacobian of the end effector or
+intermediate link, so obstacles can act on the arm body rather than only on a
+scalar output coordinate.  The intended use is drive-in-the-loop control
+validation in downstream application repositories, not inverse dynamics
+control inside Tether itself.
+

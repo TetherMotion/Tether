@@ -13,6 +13,7 @@
 
 #include "mechanical/MassSpringDamper.hpp"
 #include "mechanical/CoupledMassSpringDamper.hpp"
+#include "mechanical/SerialChainRigidBodyPlant.hpp"
 #include "mechanical/InvertedPendulumCart.hpp"
 #include "mechanical/DoubleInvertedPendulumCart.hpp"
 #include "mechanical/TripleInvertedPendulumCart.hpp"
