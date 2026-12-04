@@ -64,6 +64,14 @@ set(TETHER_IO_PROTOCOL_SOURCES
     ${TETHER_ROOT}/src/io/TetherIOClient.cpp
 )
 
+# On AArch64 blake3 autodetects BLAKE3_USE_NEON=1 and blake3_dispatch.c then
+# references blake3_hash_many_neon, so the NEON translation unit must be part
+# of the build (on x86 the SIMD backends are runtime-dispatched differently).
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
+    list(APPEND TETHER_IO_PROTOCOL_SOURCES
+        ${TETHER_ROOT}/dependencies/blake3/c/blake3_neon.c)
+endif()
+
 # Transport: TCP is always available; serial only on non-ESP (or with own
 # driver on ESP)
 list(APPEND TETHER_IO_PROTOCOL_SOURCES
