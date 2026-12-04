@@ -155,8 +155,12 @@ void Session::run() {
         }
 #endif
 
-        // Calculate timeout
+        // Calculate timeout.  timeoutUs is microsecond-resolution so
+        // sub-millisecond streaming cadences are not quantized up to 1 ms;
+        // timeoutMs stays for message-oriented transports (WS), which do
+        // not expose finer waits anyway.
         uint32_t timeoutMs;
+        uint32_t timeoutUs;
 #if TETHER_IO_STREAMING_ENABLED
         if (streaming_) {
             uint64_t now = nowUs();
@@ -166,15 +170,18 @@ void Session::run() {
                 handleStreamingCycle();
                 lastSampleTimeUs_ = now;
                 timeoutMs = 0;
+                timeoutUs = 0;
             } else {
                 uint64_t waitUs = targetUs - elapsed;
-                timeoutMs = static_cast<uint32_t>(waitUs / 1000);
+                timeoutUs = static_cast<uint32_t>(std::min<uint64_t>(waitUs, 500000));
+                timeoutMs = timeoutUs / 1000;
                 if (timeoutMs == 0) timeoutMs = 1;
             }
         } else
 #endif
         {
             timeoutMs = 500;
+            timeoutUs = 500000;
         }
 
         if (framing_ == Framing::None) {
@@ -192,7 +199,7 @@ void Session::run() {
         } else {
             // Byte-stream transport: SLIP deframing.
             uint8_t rxBuf[1024];
-            size_t r = transport_->receive(rxBuf, sizeof(rxBuf), timeoutMs);
+            size_t r = transport_->receiveUs(rxBuf, sizeof(rxBuf), timeoutUs);
             if (r == 0 && !transport_->isConnected()) {
                 log("Client disconnected");
                 break;

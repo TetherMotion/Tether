@@ -843,11 +843,35 @@ TetherIOClient::configureStream(const std::vector<uint64_t>& entryIds,
                                 uint32_t skipCount,
                                 uint8_t triggerMode,
                                 uint64_t triggerEntryId) {
+    return configureStreamWire(entryIds, intervalMs, false, chunkSize, skipCount,
+                               triggerMode, triggerEntryId);
+}
+
+std::expected<TetherIOClient::ConfigureStreamResult, ClientError>
+TetherIOClient::configureStreamUs(const std::vector<uint64_t>& entryIds,
+                                  uint32_t intervalUs,
+                                  uint32_t chunkSize,
+                                  uint32_t skipCount,
+                                  uint8_t triggerMode,
+                                  uint64_t triggerEntryId) {
+    return configureStreamWire(entryIds, intervalUs, true, chunkSize, skipCount,
+                               triggerMode, triggerEntryId);
+}
+
+std::expected<TetherIOClient::ConfigureStreamResult, ClientError>
+TetherIOClient::configureStreamWire(const std::vector<uint64_t>& entryIds,
+                                uint32_t interval,
+                                bool intervalIsUs,
+                                uint32_t chunkSize,
+                                uint32_t skipCount,
+                                uint8_t triggerMode,
+                                uint64_t triggerEntryId) {
+    const uint32_t intervalMs = interval; (void)intervalMs;
     size_t cap = 1 + 1 + 4 + 4 + 4 + 8 + 4 + entryIds.size() * 8 + 4;
     ClientBufWriter w(cap);
     w.putU8(static_cast<uint8_t>(MessageType::ConfigureStream));
     w.putU8(triggerMode);
-    w.putU32(intervalMs);
+    w.putU32(intervalIsUs ? (interval | 0x80000000u) : interval);
     w.putU32(chunkSize);
     w.putU32(skipCount);
     w.putU64(triggerEntryId);

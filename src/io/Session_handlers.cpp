@@ -391,7 +391,11 @@ void Session::handleConfigureStreamReq(const uint8_t* body, size_t len) {
     }
 
     triggerMode_      = static_cast<TriggerMode>(trigMode);
-    const uint64_t intervalUs = static_cast<uint64_t>(intervalMs) * 1000ULL;
+    // High-bit tagged intervals are microsecond-resolution (sub-ms cadences
+    // for high-rate state streaming); plain values stay milliseconds.
+    const uint64_t intervalUs = (intervalMs & 0x80000000u)
+        ? static_cast<uint64_t>(intervalMs & 0x7fffffffu)
+        : static_cast<uint64_t>(intervalMs) * 1000ULL;
     intervalUs_       = static_cast<uint32_t>(std::min<uint64_t>(
         std::max<uint64_t>(1, intervalUs), std::numeric_limits<uint32_t>::max()));
     chunkSize_        = chunk;
