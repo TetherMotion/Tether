@@ -529,8 +529,21 @@ if(TETHER_BUILD_KLIPPER)
     add_tether_example(klipper_loopback_demo
         SOURCE klipper_loopback_demo.cpp
         LIBRARIES Tether::Klipper tether_common tether_motion_planner tether_gcode tether_export)
+    if(TETHER_DRIVE_AS715N)
+        # Klipper <-> EtherCAT bridge using the posdrive protocol (direct
+        # position + velocity feedforward) on AS715N drives in CSP mode.
+        # Needs util for openpty().
+        add_tether_example(klipper_posdrive_bridge
+            SOURCE klipper_posdrive_bridge.cpp
+            LIBRARIES Tether::Klipper tether_ethercat_master tether_cia_profiles
+                tether_device_drivers tether_ethercat_common tether_hal
+                tether_common tether_examples_common util)
+    endif()
     add_tether_example(klipper_motion_blocks
         SOURCE klipper_motion_blocks.cpp
+        LIBRARIES Tether::Klipper tether_common)
+    add_tether_example(klipper_posdrive_sim
+        SOURCE klipper_posdrive_sim.cpp
         LIBRARIES Tether::Klipper tether_common)
     add_tether_example(klipper_clock_sync
         SOURCE klipper_clock_sync.cpp
