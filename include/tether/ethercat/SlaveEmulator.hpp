@@ -19,6 +19,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -364,8 +365,14 @@ public:
     bool isCiA402Enabled() const { return cia402_enabled_; }
 
     // Error injection
-    void setErrorInjection(const ErrorInjection& errors) { errors_ = errors; }
-    ErrorInjection& getErrorInjection() { return errors_; }
+    void setErrorInjection(const ErrorInjection& errors) {
+        std::lock_guard<std::mutex> lk(errorsMutex_);
+        errors_ = errors;
+    }
+    ErrorInjection getErrorInjection() const {
+        std::lock_guard<std::mutex> lk(errorsMutex_);
+        return errors_;
+    }
 
     // Simulation
     void simulate(uint32_t delta_us);
@@ -499,6 +506,7 @@ private:
     bool     download_active_ = false;
 
     // Error injection
+    mutable std::mutex errorsMutex_;
     ErrorInjection errors_;
 
     // Register memory (0x0000 - 0x0FFF typical)

@@ -152,7 +152,8 @@ bool SlaveEmulator::processFPWR(uint16_t ado, const uint8_t* data, uint16_t len)
 }
 
 bool SlaveEmulator::readRegister(uint16_t addr, uint8_t* data, uint16_t len) {
-    if (errors_.inject_timeout && (errors_.timeout_register == 0 || errors_.timeout_register == addr)) {
+    const ErrorInjection inj = getErrorInjection();
+    if (inj.inject_timeout && (inj.timeout_register == 0 || inj.timeout_register == addr)) {
         return false;  // Simulate timeout
     }
     
@@ -471,8 +472,9 @@ void SlaveEmulator::advanceDCTime(uint64_t delta_ns) {
     dc_state_.advanceTime(delta_ns);
     
     // Simulate drift if enabled
-    if (errors_.inject_dc_drift) {
-        int64_t drift = (delta_ns * errors_.dc_drift_ppb) / 1000000000LL;
+    const ErrorInjection injDc = getErrorInjection();
+    if (injDc.inject_dc_drift) {
+        int64_t drift = (delta_ns * injDc.dc_drift_ppb) / 1000000000LL;
         dc_state_.system_time += drift;
     }
 }
