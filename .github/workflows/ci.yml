@@ -523,6 +523,12 @@ jobs:
     - name: Run privileged tests (rootless netns, or sudo fallback)
       run: |
         BIN=build/bin/tests/tether_ethercat_rt_privileged_tests
+        # CpuIsolation intentionally drops CAP_DAC_OVERRIDE on any thread
+        # that enters it (including the gtest main thread), so at exit the
+        # process can no longer create files in this runner-owned directory
+        # even as uid 0.  Pre-create the report world-writable: fopen("w")
+        # on an existing 0666 file needs no directory write permission.
+        touch junit.xml && chmod 0666 junit.xml
         if unshare -rn true 2>/dev/null; then
           echo "::notice::Running under rootless user+net namespace"
           # Fresh netns: full CAP_NET_RAW/CAP_NET_ADMIN over it —
