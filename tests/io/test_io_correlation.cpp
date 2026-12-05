@@ -340,3 +340,94 @@ TEST_F(CorrelationTest, StreamIntervalRejectsHighBitValues) {
     ASSERT_FALSE(us.has_value());
     EXPECT_EQ(us.error().code, ErrorCode::InvalidMessage);
 }
+
+TEST_F(CorrelationTest, ClientIdentifyReachesServerSession) {
+    auto client = std::make_unique<TetherIOClient>(connectServerEnd(), 5000, 0,
+                                                   "bench-client", "1.2.3");
+    ASSERT_TRUE(client->isConnected());
+    ASSERT_NE(client->negotiatedFeatures() & ENCODING_FEATURE_IDENTIFICATION, 0U);
+
+    // The identify frame is processed on the session worker thread right
+    // after the commit — poll the session state.
+    Session* session = sessions_.back().get();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (session->clientName().empty() &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    EXPECT_EQ(session->clientName(), "bench-client");
+    EXPECT_EQ(session->clientVersion(), "1.2.3");
+}
+
+TEST_F(CorrelationTest, ServerInfoReachesClient) {
+    // Configure the server identification before the session thread starts
+    // (mirrors what Server does from ServerConfig).
+    auto [clientEnd, serverEnd] = MessagePipeTransport::create();
+    sessions_.push_back(std::make_unique<Session>(
+        std::move(serverEnd), registry_, [] {
+            return static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count());
+        },
+        noopLog, nullptr, nullptr, nullptr, nullptr, nullptr,
+        Framing::None, nullptr, nullptr));
+    Session* session = sessions_.back().get();
+    session->setServerIdentification({"test-rig", "2.0.0", "simulation"});
+    sessionThreads_.emplace_back([session] { session->run(); });
+
+    auto client = std::make_unique<TetherIOClient>(std::move(clientEnd), 5000);
+    ASSERT_TRUE(client->isConnected());
+
+    // The ServerInfo push is ordered behind the bootstrap; the first
+    // request's pump picks it up.
+    ASSERT_TRUE(client->ping(1).has_value());
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (client->serverName().empty() &&
+           std::chrono::steady_clock::now() < deadline) {
+        client->receiveMessage(10);
+    }
+    EXPECT_EQ(client->serverName(), "test-rig");
+    EXPECT_EQ(client->serverVersion(), "2.0.0");
+    EXPECT_EQ(client->serverConnectionType(), "simulation");
+}
+
+TEST_F(CorrelationTest, IdentificationGatedByNegotiation) {
+    // Client advertising everything except the identification bit: no
+    // ClientIdentify may be sent and no ServerInfo may arrive — a
+    // pre-feature peer combination must behave exactly like before.
+    auto [clientEnd, serverEnd] = MessagePipeTransport::create();
+    sessions_.push_back(std::make_unique<Session>(
+        std::move(serverEnd), registry_, [] {
+            return static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count());
+        },
+        noopLog, nullptr, nullptr, nullptr, nullptr, nullptr,
+        Framing::None, nullptr, nullptr));
+    Session* session = sessions_.back().get();
+    session->setServerIdentification({"test-rig", "2.0.0", "simulation"});
+    sessionThreads_.emplace_back([session] { session->run(); });
+
+    const uint32_t noIdent = ENCODING_FEATURE_ALL & ~ENCODING_FEATURE_IDENTIFICATION;
+    auto client = std::make_unique<TetherIOClient>(std::move(clientEnd), 5000,
+                                                   noIdent, "bench-client", "1.0");
+    ASSERT_TRUE(client->isConnected());
+    ASSERT_EQ(client->negotiatedFeatures() & ENCODING_FEATURE_IDENTIFICATION, 0U);
+
+    // Exercise the connection; neither direction may carry identification.
+    ASSERT_TRUE(client->ping(1).has_value());
+    for (int i = 0; i < 20; ++i) client->receiveMessage(5);
+    EXPECT_TRUE(client->serverName().empty());
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_TRUE(session->clientName().empty());
+}
+
+TEST_F(CorrelationTest, AnonymousClientSendsNoIdentify) {
+    // No name/version configured: nothing to declare, nothing sent.
+    auto client = makeClient();
+    ASSERT_TRUE(client->isConnected());
+    Session* session = sessions_.back().get();
+    ASSERT_TRUE(client->ping(1).has_value());
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_TRUE(session->clientName().empty());
+}

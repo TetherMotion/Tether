@@ -140,7 +140,9 @@ private:
 
 TetherIOClient::TetherIOClient(std::unique_ptr<ITransport> transport,
                                uint32_t defaultTimeoutMs,
-                               uint32_t encodingFeatures)
+                               uint32_t encodingFeatures,
+                               std::string clientName,
+                               std::string clientVersion)
     : transport_(std::move(transport))
     , defaultTimeoutMs_(defaultTimeoutMs) {
     if (!transport_ || !transport_->isConnected()) return;
@@ -260,6 +262,23 @@ TetherIOClient::TetherIOClient(std::unique_ptr<ITransport> transport,
     encodeSchemaCommitV6(commitWriter, {serverHello.epoch});
     if (!commitWriter.ok() || !transport_->send(commitBuffer.data(), commitWriter.pos)) {
         transport_->close();
+    }
+
+    clientName_ = std::move(clientName);
+    clientVersion_ = std::move(clientVersion);
+    // Self-declared identification, ordered right behind the commit so the
+    // server processes it as the first post-bootstrap frame.  Only sent
+    // when negotiated — pre-feature servers never see it — and only when
+    // the application actually supplied a name or version.
+    if ((negotiatedFeatures_ & ENCODING_FEATURE_IDENTIFICATION) &&
+        (!clientName_.empty() || !clientVersion_.empty())) {
+        size_t cap = 1 + 2 + clientName_.size() + 2 + clientVersion_.size();
+        std::vector<uint8_t> identBuf(cap);
+        BufWriter identWriter(identBuf.data(), identBuf.size());
+        identWriter.putU8(static_cast<uint8_t>(MessageType::ClientIdentify));
+        identWriter.putStr16(clientName_.data(), clientName_.size());
+        identWriter.putStr16(clientVersion_.data(), clientVersion_.size());
+        if (identWriter.ok()) transport_->send(identBuf.data(), identWriter.pos);
     }
 }
 
@@ -447,6 +466,31 @@ bool TetherIOClient::dispatchFrame(std::vector<uint8_t>& msg) {
         return true;
     }
 #endif
+    if (type == static_cast<uint8_t>(MessageType::ServerInfo)) {
+        // Self-declared server identification push — parse and store,
+        // then keep waiting like any other unsolicited notification.
+        if (msg.size() >= 7) {
+            size_t pos = 1;
+            auto readStr16 = [&](std::string& out) {
+                if (pos + 2 > msg.size()) return false;
+                uint16_t len = static_cast<uint16_t>(msg[pos]) |
+                               static_cast<uint16_t>(msg[pos + 1]) << 8;
+                pos += 2;
+                if (pos + len > msg.size()) return false;
+                out.assign(reinterpret_cast<const char*>(msg.data() + pos), len);
+                pos += len;
+                return true;
+            };
+            std::string name, version, connType;
+            if (readStr16(name) && readStr16(version) && readStr16(connType)) {
+                std::lock_guard<std::mutex> lock(serverInfoMutex_);
+                serverName_ = std::move(name);
+                serverVersion_ = std::move(version);
+                serverConnType_ = std::move(connType);
+            }
+        }
+        return true;
+    }
     // Correlated responses: route to the pending request's slot instead of
     // returning them positionally.  InvokeExResp carries its id inline at
     // the same wire position, so routing is uniform; only the strip

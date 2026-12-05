@@ -47,10 +47,21 @@ inline constexpr uint32_t ENCODING_FEATURE_REQUEST_CORRELATION = 0x02;
  */
 inline constexpr uint32_t ENCODING_FEATURE_STREAM_INTERVAL_US = 0x04;
 
+/**
+ * Peer identification: when negotiated, the client sends a ClientIdentify
+ * message (self-declared name/version) right after SchemaCommit and the
+ * server sends a ServerInfo message (name/version/connection type) once
+ * the schema commit completes.  Both are fire-and-forget pushes carrying
+ * informational strings only — successors of the v5 FeatureExchange
+ * `server_name`/`connection_type` keys.  Gating on the negotiated bit
+ * means pre-extension peers never see these frames at all.
+ */
+inline constexpr uint32_t ENCODING_FEATURE_IDENTIFICATION = 0x08;
+
 /**All encoding feature bits this implementation supports. */
 inline constexpr uint32_t ENCODING_FEATURE_ALL =
     ENCODING_FEATURE_TYPED_DESCRIPTORS | ENCODING_FEATURE_REQUEST_CORRELATION |
-    ENCODING_FEATURE_STREAM_INTERVAL_US;
+    ENCODING_FEATURE_STREAM_INTERVAL_US | ENCODING_FEATURE_IDENTIFICATION;
 
 enum class SchemaRejectCode : uint8_t {
     UnsupportedVersion = 1,

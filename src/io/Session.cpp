@@ -124,6 +124,16 @@ machine::SessionIdentity Session::identity() const {
     return identity_;
 }
 
+std::string Session::clientName() const {
+    std::lock_guard lock(identityMutex_);
+    return clientName_;
+}
+
+std::string Session::clientVersion() const {
+    std::lock_guard lock(identityMutex_);
+    return clientVersion_;
+}
+
 // --------------------------------------------------------------------------
 // Main event loop
 // --------------------------------------------------------------------------
@@ -366,6 +376,7 @@ void Session::onMessage(const uint8_t* data, size_t len) {
         case MessageType::ClientHello:         handleClientHello(body, bodyLen); break;
         case MessageType::SchemaRequest:       handleSchemaRequest(body, bodyLen); break;
         case MessageType::SchemaCommit:        handleSchemaCommit(body, bodyLen); break;
+        case MessageType::ClientIdentify:      handleClientIdentify(body, bodyLen); break;
         case MessageType::ConfigureDatalogReq: handleConfigureDatalogReq(body, bodyLen); break;
         case MessageType::DatalogStatusReq:    handleDatalogStatusReq(); break;
         case MessageType::ConfigureThresholdReq: handleConfigureThresholdReq(body, bodyLen); break;
@@ -494,6 +505,49 @@ void Session::handleSchemaCommit(const uint8_t* body, size_t len) {
         return;
     }
     schemaCommitted_ = true;
+
+    // Peer identification: announce this server once the schema commit
+    // completes.  Ordered after any bootstrap frames, the client picks it
+    // up as an unsolicited push on its first pump — exactly like a
+    // SchemaUpdate.  Sent only when negotiated, so pre-feature clients
+    // never see the frame.
+    if (negotiatedFeatures_ & ENCODING_FEATURE_IDENTIFICATION) {
+        ServerIdentification ident;
+        {
+            std::lock_guard lock(identityMutex_);
+            ident = serverIdent_;
+        }
+        size_t cap = 1 + 2 + ident.serverName.size()
+                       + 2 + ident.serverVersion.size()
+                       + 2 + ident.connectionType.size();
+        std::vector<uint8_t> buf(cap);
+        BufWriter w(buf.data(), buf.size());
+        w.putU8(static_cast<uint8_t>(MessageType::ServerInfo));
+        w.putStr16(ident.serverName.data(), ident.serverName.size());
+        w.putStr16(ident.serverVersion.data(), ident.serverVersion.size());
+        w.putStr16(ident.connectionType.data(), ident.connectionType.size());
+        if (w.ok()) sendRaw(buf.data(), w.pos);
+    }
+}
+
+void Session::handleClientIdentify(const uint8_t* body, size_t len) {
+    BufReader reader(body, len);
+    uint16_t nameLen = reader.getU16();
+    const uint8_t* nameBytes = reader.getBytes(nameLen);
+    uint16_t versionLen = reader.getU16();
+    const uint8_t* versionBytes = reader.getBytes(versionLen);
+    if (!reader.ok()) return;
+    std::string name(reinterpret_cast<const char*>(nameBytes), nameLen);
+    std::string version(reinterpret_cast<const char*>(versionBytes), versionLen);
+    {
+        std::lock_guard lock(identityMutex_);
+        clientName_ = name;
+        clientVersion_ = version;
+    }
+    if (logFn_ && !name.empty()) {
+        logFn_("TetherIO", "Client identified as '%s' (%s)",
+               name.c_str(), version.c_str());
+    }
 }
 
 // --------------------------------------------------------------------------

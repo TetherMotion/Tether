@@ -217,6 +217,10 @@ void Server::acceptLoop() {
 #endif
             config_.schemaCatalog);
 
+        session->setServerIdentification({config_.serverName,
+                                          config_.serverVersion,
+                                          config_.connectionType});
+
         if (config_.sessionInitFn)
             config_.sessionInitFn(*session);
 

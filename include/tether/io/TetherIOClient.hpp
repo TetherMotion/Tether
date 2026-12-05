@@ -243,7 +243,9 @@ public:
      */
     explicit TetherIOClient(std::unique_ptr<ITransport> transport,
                             uint32_t defaultTimeoutMs = 5000,
-                            uint32_t encodingFeatures = 0);
+                            uint32_t encodingFeatures = 0,
+                            std::string clientName = {},
+                            std::string clientVersion = {});
     ~TetherIOClient();
 
     TetherIOClient(const TetherIOClient&) = delete;
@@ -286,6 +288,26 @@ public:
      * @return Feature bitmask supported by both sides.
      */
     uint32_t negotiatedFeatures() const { return negotiatedFeatures_; }
+
+    /**
+     * Self-declared identification of the connected server, announced in
+     * its ServerInfo push (ENCODING_FEATURE_IDENTIFICATION).  Empty until
+     * the frame has been received and pumped — typically after the first
+     * request or receiveMessage() call — and always empty against
+     * pre-feature servers.
+     */
+    std::string serverName() const {
+        std::lock_guard<std::mutex> lock(serverInfoMutex_);
+        return serverName_;
+    }
+    std::string serverVersion() const {
+        std::lock_guard<std::mutex> lock(serverInfoMutex_);
+        return serverVersion_;
+    }
+    std::string serverConnectionType() const {
+        std::lock_guard<std::mutex> lock(serverInfoMutex_);
+        return serverConnType_;
+    }
 
 #if TETHER_IO_SCHEMA_ENABLED
     /**
@@ -784,6 +806,12 @@ private:
 #endif
     SchemaNegotiationLimits serverLimits_{};
     uint32_t negotiatedFeatures_ = 0;
+    std::string clientName_;
+    std::string clientVersion_;
+    mutable std::mutex serverInfoMutex_;
+    std::string serverName_;
+    std::string serverVersion_;
+    std::string serverConnType_;
 
     // Internal helpers
     ClientError makeError(ErrorCode code, std::string msg);

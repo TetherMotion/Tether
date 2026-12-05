@@ -304,6 +304,34 @@ public:
      */
     machine::SessionIdentity identity() const;
 
+    // ---- Wire peer identification (ENCODING_FEATURE_IDENTIFICATION) ----
+
+    /**
+     * Self-declared identification strings this server sends in the
+     * ServerInfo push once a schema commit completes and the feature was
+     * negotiated.  Install before the session starts processing — Server
+     * applies it from ServerConfig right after construction.
+     * Informational only: self-declared by this server, not authenticated.
+     */
+    struct ServerIdentification {
+        std::string serverName;
+        std::string serverVersion;
+        std::string connectionType;  // e.g. "ethercat", "simulation"
+    };
+    void setServerIdentification(ServerIdentification id) {
+        std::lock_guard lock(identityMutex_);
+        serverIdent_ = std::move(id);
+    }
+
+    /**
+     * Self-declared identification the client sent in its ClientIdentify
+     * message (empty until received — and never sent by pre-feature or
+     * anonymous clients).  Informational display metadata for logging and
+     * dashboards; unlike identity() it is unauthenticated wire data.
+     */
+    std::string clientName() const;
+    std::string clientVersion() const;
+
 private:
     // ---- Message deframing ----
     void feedSlipData(const uint8_t* data, size_t len);
@@ -330,6 +358,7 @@ private:
     void handleClientHello(const uint8_t* body, size_t len);
     void handleSchemaRequest(const uint8_t* body, size_t len);
     void handleSchemaCommit(const uint8_t* body, size_t len);
+    void handleClientIdentify(const uint8_t* body, size_t len);
     void handleConfigureDatalogReq(const uint8_t* body, size_t len);
     void handleDatalogStatusReq();
     void handleConfigureThresholdReq(const uint8_t* body, size_t len);
@@ -583,6 +612,10 @@ private:
     // ==== Session identity ====
     std::string sessionId_;
     machine::SessionIdentity identity_;
+
+    ServerIdentification serverIdent_;
+    std::string clientName_;
+    std::string clientVersion_;
     mutable std::mutex identityMutex_;
 
     // ==== V6 schema negotiation state ====

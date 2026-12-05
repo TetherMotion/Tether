@@ -153,6 +153,21 @@ enum class MessageType : uint8_t {
     SchemaCommit            = 0x54,
     SchemaReject            = 0x55,
     SchemaUpdate            = 0x56,
+    /**
+     * Self-declared client identification (name/version), sent once right
+     * after SchemaCommit when ENCODING_FEATURE_IDENTIFICATION was
+     * negotiated.  Fire-and-forget: no response, no correlation id.
+     * Wire: type U8, client_name str16, client_version str16.
+     */
+    ClientIdentify          = 0x57,
+    /**
+     * Self-declared server identification, sent once after the schema
+     * commit completes when ENCODING_FEATURE_IDENTIFICATION was
+     * negotiated.  Unsolicited push like SchemaUpdate — no correlation id.
+     * Wire: type U8, server_name str16, server_version str16,
+     * connection_type str16.
+     */
+    ServerInfo              = 0x58,
 
     // Source-compatible Tether names for the canonical v4 operations.
     ConfigureStreamReq  = ConfigureStream,
