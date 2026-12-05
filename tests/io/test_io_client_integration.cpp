@@ -828,15 +828,31 @@ TEST_F(IOClientIntegrationTest, ConfigureStreamInvalidEntryId) {
 }
 
 TEST_F(IOClientIntegrationTest, StartStreamWithoutConfigure) {
-    // StartStream is fire-and-forget; the server sends an Error which
-    // will be received on the next request.
+    // StartStream is fire-and-forget.  With request correlation negotiated
+    // (the default), the server's Error carries no request id — it is an
+    // unsolicited error surfaced through the async message hook instead of
+    // being misattributed to the next unrelated request.  The positional
+    // surfacing of the pre-correlation protocol is covered by the legacy
+    // client tests in test_io_correlation.cpp.
+    std::atomic<int> asyncErrors{0};
+    std::atomic<uint8_t> asyncType{0};
+    client_->setAsyncMessageCallback([&](uint8_t type, const std::vector<uint8_t>&) {
+        if (type == static_cast<uint8_t>(MessageType::Error)) ++asyncErrors;
+        asyncType = type;
+    });
+
     auto startResult = client_->startStream();
     ASSERT_TRUE(startResult.has_value()) << startResult.error().message;
 
-    // The next request should receive the error
+    // The next request is unaffected: the error is not its error.
     auto pingResult = client_->ping(0);
-    ASSERT_FALSE(pingResult.has_value());
-    EXPECT_EQ(pingResult.error().code, ErrorCode::StreamNotConfigured);
+    ASSERT_TRUE(pingResult.has_value()) << pingResult.error().message;
+
+    // Pump until the error frame is dispatched to the async hook.
+    for (int i = 0; i < 50 && asyncErrors.load() == 0; ++i) {
+        client_->receiveMessage(10);
+    }
+    EXPECT_GE(asyncErrors.load(), 1);
 }
 
 TEST_F(IOClientIntegrationTest, StopStreamWithoutStart) {
@@ -844,15 +860,23 @@ TEST_F(IOClientIntegrationTest, StopStreamWithoutStart) {
     auto configResult = client_->configureStream({1}, 10, 1);
     ASSERT_TRUE(configResult.has_value()) << configResult.error().message;
 
-    // StopStream is fire-and-forget; the server sends an Error which
-    // will be received on the next request.
+    // Correlated semantics: the fire-and-forget error is unsolicited
+    // (id 0) and goes to the async hook — not to the next request.
+    std::atomic<int> asyncErrors{0};
+    client_->setAsyncMessageCallback([&](uint8_t type, const std::vector<uint8_t>&) {
+        if (type == static_cast<uint8_t>(MessageType::Error)) ++asyncErrors;
+    });
+
     auto stopResult = client_->stopStream();
     ASSERT_TRUE(stopResult.has_value()) << stopResult.error().message;
 
-    // The next request should receive the error
     auto pingResult = client_->ping(0);
-    ASSERT_FALSE(pingResult.has_value());
-    EXPECT_EQ(pingResult.error().code, ErrorCode::NotStreaming);
+    ASSERT_TRUE(pingResult.has_value()) << pingResult.error().message;
+
+    for (int i = 0; i < 50 && asyncErrors.load() == 0; ++i) {
+        client_->receiveMessage(10);
+    }
+    EXPECT_GE(asyncErrors.load(), 1);
 }
 
 TEST_F(IOClientIntegrationTest, StreamDataValues) {

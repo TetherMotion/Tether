@@ -130,6 +130,7 @@ machine::SessionIdentity Session::identity() const {
 
 void Session::run() {
     running_ = true;
+    workerThreadId_ = std::this_thread::get_id();
 
 #if TETHER_IO_CATALOG_NOTIFY_ENABLED
     // Register for catalog change notifications
@@ -270,6 +271,30 @@ void Session::onMessage(const uint8_t* data, size_t len) {
     const uint8_t* body = data + 1;
     size_t bodyLen = len - 1;
 
+    // Request correlation: when negotiated, correlated request types carry
+    // a u64 id right after the type byte.  Strip it here so handlers keep
+    // their legacy body layouts; sendRaw() re-attaches it to every
+    // response sent synchronously from this dispatch.  The scope guard
+    // resets the context on every exit path.
+    struct RequestIdGuard {
+        uint64_t& ref;
+        ~RequestIdGuard() { ref = 0; }
+    } requestIdGuard{currentRequestId_};
+    if ((negotiatedFeatures_ & ENCODING_FEATURE_REQUEST_CORRELATION) &&
+        isCorrelatedRequestType(data[0])) {
+        if (bodyLen < 8) {
+            sendError(ErrorCode::InvalidMessage, "Correlated request too short");
+            return;
+        }
+        uint64_t id = 0;
+        for (int i = 0; i < 8; ++i) {
+            id |= static_cast<uint64_t>(body[i]) << (i * 8);
+        }
+        currentRequestId_ = id;
+        body += 8;
+        bodyLen -= 8;
+    }
+
     if (!schemaCommitted_ && type != MessageType::ClientHello &&
         type != MessageType::SchemaRequest && type != MessageType::SchemaDefinition &&
         type != MessageType::SchemaCommit && type != MessageType::SchemaReject) {
@@ -371,8 +396,7 @@ void Session::handleClientHello(const uint8_t* body, size_t len) {
     ServerHelloV6 response;
     response.selectedVersion = SCHEMA_PROTOCOL_VERSION;
     // Negotiate encoding features: echo only the bits both sides support.
-    negotiatedFeatures_ = hello.encodingFeatures &
-                          ENCODING_FEATURE_TYPED_DESCRIPTORS;
+    negotiatedFeatures_ = hello.encodingFeatures & ENCODING_FEATURE_ALL;
     response.encodingFeatures = negotiatedFeatures_;
 #if TETHER_IO_SCHEMA_ENABLED
     response.epoch = schemaCatalog_ && schemaCatalog_->epoch() != 0

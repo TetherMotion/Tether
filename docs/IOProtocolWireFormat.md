@@ -79,11 +79,54 @@ intersection (bits supported by both sides). Defined bits:
 | Bit | Feature |
 |----:|---|
 | `0x01` | `ENCODING_FEATURE_TYPED_DESCRIPTORS` — catalog descriptors, stream layout entries, and snapshot values carry the entry-type union (`type_tag`/`schema_slot`/`value_type`/`element_type`/`value_size`/`max_value_size`) instead of a bare `schema_slot`. |
+| `0x02` | `ENCODING_FEATURE_REQUEST_CORRELATION` — every request type classified below carries a little-endian `request_id U64` directly after the type byte, and the matching response echoes it at the same position. Enables response demultiplexing: concurrent requests may be in flight and receivers can route responses without positional matching. |
 
 When the bit is not negotiated (e.g. a peer that pre-dates the feature
 sends `encoding_features = 0`), all descriptor forms fall back to the
 legacy V6 layout — the type-union fields are simply absent. This keeps
 old V6 peers fully functional against newer servers and vice versa.
+
+## Request correlation (bit `0x02`)
+
+When negotiated, the correlation id occupies the byte range directly after
+the type byte in both directions:
+
+```
+legacy     := type U8 body...
+correlated := type U8 request_id U64 body...
+```
+
+Rules:
+
+- **Correlated request types**: every `*Req` message plus `PingReq` —
+  concretely `ListParamsReq`, `ConfigureStream`, `GetMetadataReq`,
+  `SetParameterReq`, `PingReq`, `SubscribeLogReq`, `UnsubscribeLogReq`,
+  `ListSignalsReq`, `GetParamReq`, `GetSignalReq`, `SnapshotParamsReq`,
+  `SnapshotSignalsReq`, `ConfigureDatalogReq`, `DatalogStatusReq`,
+  `ConfigureThresholdReq`, `ListFunctionsReq`, `CallFunctionReq`,
+  `CreateInputStreamReq`, `CloseInputStreamReq`, `RegisterFunctionsReq`
+  (`isCorrelatedRequestType()` in `Protocol.hpp`).
+- **Correlated response types**: every `*Resp`/`*Ack` message plus
+  `Error` (`isCorrelatedResponseType()`). In `Error` frames the id field
+  is always present when the bit is negotiated; `request_id == 0` marks an
+  unsolicited error that does not answer a specific request (e.g. a
+  fire-and-forget failure).
+- **Excluded**: `InvokeExReq`/`InvokeExResp` already carry their request id
+  at exactly this position natively — they are correlated by design and
+  unchanged. Fire-and-forget messages (`StartStream`, `StopStream`,
+  `InputStreamData`) carry no id because there is no response to correlate.
+  The schema bootstrap family (`0x50`–`0x56`) is excluded: negotiation is
+  strictly sequential connection setup, and correlation only becomes
+  active after `SchemaCommit` — bootstrap frames are byte-identical in
+  both modes.
+- Request ids are unique per direction, allocated from a monotonically
+  increasing per-connection counter starting at 1. A response id that
+  matches no outstanding request is orphaned and discarded (it typically
+  belongs to a request that already timed out).
+- Because response frames are self-delimiting either way, mixed peers are
+  unaffected: without the bit the wire format is byte-identical to legacy
+  V6, so old clients work against new servers and vice versa. The protocol
+  version stays 6.
 
 `SchemaReject` codes are `UnsupportedVersion` (1), `LimitMismatch` (2),
 `InvalidManifest` (3), `InvalidDefinition` (4), `MissingDependency` (5), and

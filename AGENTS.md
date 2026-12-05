@@ -668,6 +668,44 @@ so tests link it without ncurses; `tui.cpp` only compiles into the exe when
 `tether_terminal_ui` is present. See `tools/tether_io_client/README.md` for
 the full command surface and `IO-PLAN.md` for the design notes.
 
+### IO client concurrency + request correlation (`TetherIOClient`, feature bit `0x02`)
+
+`TetherIOClient` synchronisation is split by role — never hold a lock
+across a blocking transport wait:
+
+- `sendMutex_` serializes `transport_->send()` only (short sections) —
+  fire-and-forget writes never queue behind the pump.
+- The **receive token** (`rxMutex_`/`rxCv_` + owner thread id/depth) picks
+  the single transport consumer. Requesters have priority over the pump,
+  so a `request()` becomes the receiver within one in-progress pump wait
+  regardless of OS mutex fairness (the old recursive-mutex design starved
+  requesters for seconds). Reentrant per thread for nested dispatch.
+- **`ENCODING_FEATURE_REQUEST_CORRELATION` (`0x02`)**: when negotiated,
+  correlated `*Req` types carry `request_id U64` right after the type
+  byte; responses echo it (`Error` id 0 = unsolicited). InvokeEx is
+  natively correlated at the same position — excluded from strip/insert.
+  Fire-and-forget and the schema bootstrap family carry no id. Type
+  classification lives in `Protocol.hpp` (`isCorrelatedRequestType`/
+  `isCorrelatedResponseType`); wire rules in `docs/IOProtocolWireFormat.md`.
+- Client demux: responses route by id into `pending_` slots
+  (registered *before* send); frames are stripped back to legacy layout for
+  the parsers, InvokeExResp stays raw. Whoever pumps dispatches for all
+  slots (cooperative pumping) — concurrent requests work with no pump
+  thread at all. Orphaned responses (timed-out slots) go to
+  `asyncMessageCb` instead of being misdelivered positionally.
+- Server side is surgically contained: `onMessage` strips the id into
+  `currentRequestId_` (worker-thread dispatch context, RAII reset),
+  `sendRaw` inserts it into response frames when running on the worker —
+  handlers keep legacy layouts untouched. Insertion is gated on
+  `schemaCommitted_` so bootstrap parsing is unaffected.
+- cv-wait pitfall learned the hard way: waiters must NOT predicate-wait
+  on `slot.done` — the pump-duty handoff notification re-sleeps forever
+  because a response can't be done before somebody reads it. Use bounded
+  non-predicate slices and re-evaluate acquisition at the loop top.
+- Tests: `tests/io/test_io_correlation.cpp` (negotiation, legacy compat,
+  concurrent-without-pump, starvation regression in both modes, streaming
+  + requests). Constructor feature mask forces legacy mode for tests.
+
 ### IO ring-buffered streaming (`RingStreamSource.hpp`, `SPSCByteRing.hpp`)
 
 Producer-driven streaming decouples sampling from the session thread —

@@ -98,6 +98,34 @@ pump.join();
 it returns a `std::expected<MessageView, ClientError>` — the usual
 pattern ignores the result and relies on the registered callbacks.
 
+### Concurrency and request routing
+
+The pump thread never blocks synchronous requests: the transport receive
+role is passed through a starvation-free arbitration, so a concurrent
+`request()` becomes the receiver within at most one in-progress pump
+wait. The pump timeout therefore bounds worst-case request latency —
+shorter timeouts mean lower latency at some idle CPU cost.
+
+When `ENCODING_FEATURE_REQUEST_CORRELATION` is negotiated (supported by
+both sides, on by default — see `IOProtocolWireFormat.md`), responses
+carry a request id and are routed to the exact request they answer:
+
+- **Concurrent requests may be in flight** — multiple threads may call
+  synchronous APIs on one client at the same time. Whoever holds the
+  receive role dispatches responses to all pending requests
+  (cooperative pumping); a dedicated pump thread is optional for pure
+  request/response traffic.
+- **Fire-and-forget errors are no longer misattributed**: an `Error`
+  caused by `StartStream`/`InputStreamData` etc. carries id 0 and goes to
+  the async message hook instead of surfacing as the result of the next
+  unrelated request (the positional behaviour of the pre-correlation
+  protocol).
+
+Without the bit (legacy peers) requests are strictly single-flight and
+positional, but still starvation-free. `TetherIOClient`'s constructor
+accepts an `encodingFeatures` mask to force the legacy behaviour against
+correlation-capable servers.
+
 ## Callbacks
 
 | Setter | Fires for | Context |
@@ -109,9 +137,10 @@ pattern ignores the result and relies on the registered callbacks.
 | `setAsyncMessageCallback(cb)` | catch-all for unhandled types | same |
 
 Callbacks run on the pumping thread — keep them short or hand work
-off. Re-issuing `request()` from inside a callback is legal
-(recursive mutex) but beware head-of-line blocking: a callback's
-round-trip blocks the pump for other async traffic.
+off. Re-issuing `request()` from inside a callback is legal (the
+receive role is re-entrant per thread) but beware head-of-line
+blocking: a callback's round-trip blocks the pump for other async
+traffic.
 
 ## Catalogs
 

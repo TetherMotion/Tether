@@ -24,6 +24,21 @@ inline constexpr uint8_t SCHEMA_PROTOCOL_VERSION = 6;
  */
 inline constexpr uint32_t ENCODING_FEATURE_TYPED_DESCRIPTORS = 0x01;
 
+/**
+ * Request/response correlation: when negotiated, every request type
+ * classified by isCorrelatedRequestType() carries a little-endian u64
+ * request id directly after the type byte and the matching response
+ * (including Error; id 0 = unsolicited) echoes it at the same position.
+ * InvokeEx already carries its id there natively.  This is a wire-visible
+ * encoding change gated on the negotiated intersection, so mixed peers
+ * keep the legacy V6 layout byte-identically.  Protocol version stays 6.
+ */
+inline constexpr uint32_t ENCODING_FEATURE_REQUEST_CORRELATION = 0x02;
+
+/**All encoding feature bits this implementation supports. */
+inline constexpr uint32_t ENCODING_FEATURE_ALL =
+    ENCODING_FEATURE_TYPED_DESCRIPTORS | ENCODING_FEATURE_REQUEST_CORRELATION;
+
 enum class SchemaRejectCode : uint8_t {
     UnsupportedVersion = 1,
     LimitMismatch = 2,

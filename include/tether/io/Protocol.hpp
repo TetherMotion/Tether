@@ -162,6 +162,81 @@ enum class MessageType : uint8_t {
 };
 
 // ---------------------------------------------------------------------------
+// Request correlation (ENCODING_FEATURE_REQUEST_CORRELATION)
+// ---------------------------------------------------------------------------
+/**
+ * When the correlation feature bit is negotiated, every request type
+ * classified here carries a little-endian u64 request id directly after
+ * the type byte, and the matching response echoes it at the same position.
+ * The schema bootstrap family (0x50+) is excluded — it is strictly
+ * sequential connection setup completed before the bit can matter.
+ * InvokeEx is excluded because it natively carries its request id at
+ * exactly this position, and fire-and-forget messages (StartStream,
+ * StopStream, InputStreamData) are excluded because no response exists
+ * to correlate.  Error frames always carry the id field when the bit is
+ * negotiated; id 0 marks an unsolicited (non-request) error.
+ */
+inline constexpr bool isCorrelatedRequestType(uint8_t type) {
+    switch (static_cast<MessageType>(type)) {
+        case MessageType::ListParamsReq:
+        case MessageType::ConfigureStream:
+        case MessageType::GetMetadataReq:
+        case MessageType::SetParameterReq:
+        case MessageType::PingReq:
+        case MessageType::SubscribeLogReq:
+        case MessageType::UnsubscribeLogReq:
+        case MessageType::ListSignalsReq:
+        case MessageType::GetParamReq:
+        case MessageType::GetSignalReq:
+        case MessageType::SnapshotParamsReq:
+        case MessageType::SnapshotSignalsReq:
+        case MessageType::ConfigureDatalogReq:
+        case MessageType::DatalogStatusReq:
+        case MessageType::ConfigureThresholdReq:
+        case MessageType::ListFunctionsReq:
+        case MessageType::CallFunctionReq:
+        case MessageType::CreateInputStreamReq:
+        case MessageType::CloseInputStreamReq:
+        case MessageType::RegisterFunctionsReq:
+            return true;
+        default:
+            return false;
+    }
+}
+
+/**Response types carrying the echoed request id when correlation is
+ * negotiated.  InvokeExResp is excluded (native inline id at the same
+ * wire position). */
+inline constexpr bool isCorrelatedResponseType(uint8_t type) {
+    switch (static_cast<MessageType>(type)) {
+        case MessageType::ListParamsResp:
+        case MessageType::ConfigureAck:
+        case MessageType::Error:
+        case MessageType::GetMetadataResp:
+        case MessageType::SetParameterResp:
+        case MessageType::PongResp:
+        case MessageType::SubscribeLogResp:
+        case MessageType::UnsubscribeLogResp:
+        case MessageType::ListSignalsResp:
+        case MessageType::GetParamResp:
+        case MessageType::GetSignalResp:
+        case MessageType::SnapshotParamsResp:
+        case MessageType::SnapshotSignalsResp:
+        case MessageType::ConfigureDatalogResp:
+        case MessageType::DatalogStatusResp:
+        case MessageType::ConfigureThresholdResp:
+        case MessageType::ListFunctionsResp:
+        case MessageType::CallFunctionResp:
+        case MessageType::CreateInputStreamResp:
+        case MessageType::CloseInputStreamResp:
+        case MessageType::RegisterFunctionsResp:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Value type identifiers
 // ---------------------------------------------------------------------------
 /**

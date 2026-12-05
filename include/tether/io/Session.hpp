@@ -48,8 +48,8 @@
 #include <string_view>
 #if TETHER_IO_FUNCTIONS_ENABLED
 #include <condition_variable>
-#include <thread>
 #endif
+#include <thread>
 
 namespace tether { namespace io {
 
@@ -589,8 +589,24 @@ private:
     bool schemaHelloReceived_ = false;
     bool schemaCommitted_ = false;
     SchemaEpoch schemaEpoch_ = 0;
-    /**Negotiated encoding_features intersection from the V6 hello. */
-    uint32_t negotiatedFeatures_ = 0;
+    /**Negotiated encoding_features intersection from the V6 hello.
+     * Atomic: written once by the worker during the hello, read by
+     * sendRaw() which may run on application threads (callPeer). */
+    std::atomic<uint32_t> negotiatedFeatures_{0};
+
+    // ==== Request correlation (ENCODING_FEATURE_REQUEST_CORRELATION) ====
+    /**
+     * Request id of the in-flight dispatch on the worker thread, 0
+     * outside request handling.  Written only by the worker in
+     * onMessage(); sendRaw() reads it only when running on the worker
+     * (workerThreadId_), so response frames sent synchronously from a
+     * handler echo the id while any other send gets id 0.
+     */
+    uint64_t currentRequestId_ = 0;
+    /**Thread running run(); captured at loop entry. */
+    std::thread::id workerThreadId_{};
+    /**Scratch for correlation-id insertion in sendRaw() (sendMutex_). */
+    std::vector<uint8_t> txCorBuf_;
 
 #if TETHER_IO_LOG_SUBSCRIPTIONS_ENABLED
     // ==== Log subscriptions ====

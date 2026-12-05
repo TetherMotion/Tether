@@ -280,6 +280,27 @@ void Session::handleCloseInputStreamReq(const uint8_t*, size_t) {
 bool Session::sendRaw(const uint8_t* data, size_t len) {
     std::lock_guard<std::mutex> lock(sendMutex_);
 
+    // Request correlation: response frames echo the id of the request they
+    // answer.  Handlers build legacy-layout frames (no id); insert it here
+    // so the encode sites stay untouched.  Only the worker thread has a
+    // dispatch context — responses are synchronous there; anything else
+    // (async errors, non-worker sends) gets id 0.  InvokeExResp is not in
+    // the correlated set: it carries its id inline natively.
+    if (len >= 1 && schemaCommitted_ &&
+        (negotiatedFeatures_ & ENCODING_FEATURE_REQUEST_CORRELATION) &&
+        isCorrelatedResponseType(data[0])) {
+        const uint64_t id = (std::this_thread::get_id() == workerThreadId_)
+                            ? currentRequestId_ : 0;
+        if (txCorBuf_.size() < len + 8) txCorBuf_.resize(len + 8);
+        txCorBuf_[0] = data[0];
+        for (int i = 0; i < 8; ++i) {
+            txCorBuf_[1 + i] = static_cast<uint8_t>((id >> (i * 8)) & 0xFF);
+        }
+        std::memcpy(txCorBuf_.data() + 9, data + 1, len - 1);
+        data = txCorBuf_.data();
+        len += 8;
+    }
+
     if (framing_ == Framing::None) {
         // Message-oriented transport: send raw protocol message directly.
         return transport_->send(data, len);

@@ -288,6 +288,7 @@ set(IO_TRANSPORT_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/io/test_io_ws_transport.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/io/test_io_pipe_transport.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/io/test_io_ring_stream.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/io/test_io_correlation.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/io/test_io_spi.cpp"
 )
 set(IO_SERVICES_SOURCES

@@ -82,6 +82,13 @@ public:
         return decoded;
     }
 
+    /// Number of complete SLIP frames (0xC0-terminated) in txData.
+    size_t txFrameCount() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return static_cast<size_t>(
+            std::count(txData_.begin(), txData_.end(), uint8_t{0xC0}));
+    }
+
     std::atomic<bool> connected_{true};
 
 private:
@@ -154,10 +161,18 @@ protected:
             nullptr, nullptr, encodedFactory, nullptr, Framing::Slip, nullptr,
                 schemaCatalog);
 
-        // Run in a thread, let it process the message, then stop
+        // Run in a thread and wait until the expected frames have actually
+        // been emitted — a fixed sleep races the session thread startup
+        // under load and drops responses (flaky tests).
         std::thread t([&session]() { session.run(); });
 
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        const size_t expectedFrames = bootstrap ? 2 : 1;
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::seconds(2);
+        while (tp->txFrameCount() < expectedFrames &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
         session.requestStop();
         t.join();
 

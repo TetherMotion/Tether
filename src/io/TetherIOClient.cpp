@@ -139,7 +139,8 @@ private:
 // ===========================================================================
 
 TetherIOClient::TetherIOClient(std::unique_ptr<ITransport> transport,
-                               uint32_t defaultTimeoutMs)
+                               uint32_t defaultTimeoutMs,
+                               uint32_t encodingFeatures)
     : transport_(std::move(transport))
     , defaultTimeoutMs_(defaultTimeoutMs) {
     if (!transport_ || !transport_->isConnected()) return;
@@ -148,7 +149,8 @@ TetherIOClient::TetherIOClient(std::unique_ptr<ITransport> transport,
     BufWriter helloWriter(helloBuffer.data(), helloBuffer.size());
     helloWriter.putU8(static_cast<uint8_t>(MessageType::ClientHello));
     ClientHelloV6 hello;
-    hello.encodingFeatures = ENCODING_FEATURE_TYPED_DESCRIPTORS;
+    hello.encodingFeatures = encodingFeatures != 0 ? encodingFeatures
+                                                   : ENCODING_FEATURE_ALL;
     encodeClientHelloV6(helloWriter, hello);
     if (!helloWriter.ok() || !transport_->send(helloBuffer.data(), helloWriter.pos)) {
         transport_->close();
@@ -319,27 +321,199 @@ ClientError TetherIOClient::parseError(const std::vector<uint8_t>& frame) {
 // ---- Low-level ----
 
 bool TetherIOClient::sendRaw(const uint8_t* data, size_t len) {
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    std::lock_guard<std::mutex> lock(sendMutex_);
     if (!transport_ || !transport_->isConnected()) return false;
     return transport_->send(data, len);
 }
 
+// ---- Receive-role arbitration ----
+
+void TetherIOClient::acquireRx(bool requester) {
+    std::unique_lock<std::mutex> lock(rxMutex_);
+    const auto self = std::this_thread::get_id();
+    if (rxDepth_ > 0 && rxOwner_ == self) { ++rxDepth_; return; }
+    if (requester) {
+        // Counted while waiting: pumps must yield — starvation freedom does
+        // not depend on OS mutex fairness, only on this priority rule.
+        ++rxWaitingRequesters_;
+        rxCv_.wait(lock, [this] { return rxDepth_ == 0; });
+        --rxWaitingRequesters_;
+    } else {
+        rxCv_.wait(lock, [this] { return rxDepth_ == 0 && rxWaitingRequesters_ == 0; });
+    }
+    rxOwner_ = self;
+    rxDepth_ = 1;
+}
+
+bool TetherIOClient::tryAcquireRx(bool requester) {
+    std::lock_guard<std::mutex> lock(rxMutex_);
+    const auto self = std::this_thread::get_id();
+    if (rxDepth_ > 0 && rxOwner_ == self) { ++rxDepth_; return true; }
+    if (rxDepth_ != 0) return false;
+    if (!requester && rxWaitingRequesters_ != 0) return false;
+    rxOwner_ = self;
+    rxDepth_ = 1;
+    return true;
+}
+
+void TetherIOClient::releaseRx() {
+    {
+        std::lock_guard<std::mutex> lock(rxMutex_);
+        if (--rxDepth_ != 0) return;
+        rxOwner_ = std::thread::id{};
+    }
+    rxCv_.notify_all();
+    // If correlated requests are still waiting for their responses, wake
+    // one so it can take over the pump duty — otherwise a response
+    // arriving right now would sit in the transport with no reader.
+    {
+        std::lock_guard<std::mutex> lock(pendingMutex_);
+        if (!pending_.empty()) pendingCv_.notify_all();
+    }
+}
+
 std::expected<std::vector<uint8_t>, ClientError>
 TetherIOClient::receiveMessage(uint32_t timeoutMs) {
-    // Serialize demux: the transport is single-consumer — concurrent
-    // request()/receiveMessage() callers queue behind the current wait
-    // rather than racing on transport_->receiveMessage().
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (!transport_ || !transport_->isConnected()) {
         return std::unexpected(makeError(ErrorCode::InternalError, "Not connected"));
     }
+    RxGuard guard(this, /*requester=*/false);
     const uint32_t to = (timeoutMs == 0) ? defaultTimeoutMs_ : timeoutMs;
-    // One deadline for the whole call: async-dispatched frames keep waiting
-    // but may not extend it — a sustained StreamData flood must not starve
-    // the caller (or a request() wrapping this) forever.
     const auto deadline = std::chrono::steady_clock::now() +
                           std::chrono::milliseconds(to);
+    return pumpUntil(deadline);
+}
+
+bool TetherIOClient::dispatchFrame(std::vector<uint8_t>& msg) {
+    if (msg.empty()) return false;
+    uint8_t type = msg[0];
+#if TETHER_IO_STREAMING_ENABLED
+    if (type == static_cast<uint8_t>(MessageType::StreamData)) {
+        if (streamCallback_) {
+            // Parse StreamData: type(1) + specId(u32) + count(u32) + rows
+            ClientBufReader r(msg.data(), msg.size());
+            r.getU8(); // type
+            uint32_t specId = r.getU32();
+            uint32_t count = r.getU32();
+            for (uint32_t i = 0; i < count && r.ok(); ++i) {
+                ClientStreamRow row;
+                row.specId = specId;
+                row.timestampUs = r.getU64();
+                for (const auto& entry : streamLayout_) {
+                    size_t sz = entry.valueSize > 0 ? entry.valueSize
+                                                  : r.getVarint();
+                    row.values.push_back(r.getBytes(sz));
+                }
+                streamCallback_(row);
+            }
+        }
+        return true;
+    }
+#endif
+#if TETHER_IO_LOG_SUBSCRIPTIONS_ENABLED
+    if (type == static_cast<uint8_t>(MessageType::LogData)) {
+        if (logCallback_) {
+            ClientBufReader r(msg.data(), msg.size());
+            r.getU8(); // type
+            r.getU64(); // timestampUs
+            ClientLogRecord rec;
+            rec.severity = r.getU8();
+            rec.component = r.getString16();
+            rec.message = r.getString16();
+            rec.location = r.getString16();
+            logCallback_(rec);
+        }
+        return true;
+    }
+#endif
+#if TETHER_IO_FUNCTIONS_ENABLED
+    // A server-originated call: dispatch to the local catalog and answer,
+    // then keep waiting for the pending response.
+    if (type == static_cast<uint8_t>(MessageType::InvokeExReq)) {
+        handleInvokeExReq(msg);
+        return true;
+    }
+#endif
+    // Server push notifications — fire callbacks and keep waiting.
+#if TETHER_IO_CATALOG_NOTIFY_ENABLED
+    if (type == static_cast<uint8_t>(MessageType::CatalogChanged)) {
+        if (catalogChangedCb_) catalogChangedCb_();
+        return true;
+    }
+#endif
+#if TETHER_IO_SCHEMA_ENABLED
+    if (type == static_cast<uint8_t>(MessageType::SchemaUpdate)) {
+        if (schemaUpdateCb_) schemaUpdateCb_();
+        return true;
+    }
+#endif
+    // Correlated responses: route to the pending request's slot instead of
+    // returning them positionally.  InvokeExResp carries its id inline at
+    // the same wire position, so routing is uniform; only the strip
+    // decision differs (the inline id stays part of the body).
+    if (correlationActive() && msg.size() >= 9 &&
+        (isCorrelatedResponseType(type) ||
+         type == static_cast<uint8_t>(MessageType::InvokeExResp))) {
+        uint64_t id = 0;
+        for (int i = 0; i < 8; ++i) {
+            id |= static_cast<uint64_t>(msg[1 + i]) << (i * 8);
+        }
+        bool orphaned = false;
+        {
+            std::lock_guard<std::mutex> lock(pendingMutex_);
+            auto it = pending_.find(id);
+            if (it != pending_.end()) {
+                PendingSlot& slot = *it->second;
+                if (type == static_cast<uint8_t>(MessageType::InvokeExResp)) {
+                    slot.frame = msg;  // raw — inline id belongs to the body
+                } else {
+                    // Strip the correlation id: type + body, legacy layout —
+                    // response parsers never learn about the extra field.
+                    std::vector<uint8_t> stripped;
+                    stripped.reserve(msg.size() - 8);
+                    stripped.push_back(type);
+                    stripped.insert(stripped.end(), msg.begin() + 9, msg.end());
+                    slot.frame = std::move(stripped);
+                }
+                slot.done.store(true, std::memory_order_release);
+                pendingCv_.notify_all();
+                return true;
+            }
+            orphaned = true;
+        }
+        if (orphaned && asyncMessageCb_) {
+            // Orphaned response: timed out, never requested, or duplicate.
+            // Surface it instead of silently dropping (legacy behaviour
+            // would have misdelivered it positionally).  Invoked outside
+            // pendingMutex_ — user callbacks may re-enter the client.
+            asyncMessageCb_(type, msg);
+        }
+        return true;
+    }
+    // Any other unsolicited message: hand to the generic async hook if
+    // registered, then keep waiting (only when a callback consumed it —
+    // otherwise return so callers can still see unexpected frames).
+    if (asyncMessageCb_ &&
+        type != static_cast<uint8_t>(MessageType::StreamData) &&
+        type != static_cast<uint8_t>(MessageType::LogData)) {
+        asyncMessageCb_(type, msg);
+        return true;
+    }
+    return false;
+}
+
+std::expected<std::vector<uint8_t>, ClientError>
+TetherIOClient::pumpUntil(std::chrono::steady_clock::time_point deadline,
+                          const std::atomic<bool>* stopFlag) {
+    // Caller holds the receive token: it is the only transport consumer,
+    // so a stop flag can only be set by this thread's own dispatching —
+    // checking once per received frame is sufficient, no artificial
+    // receive slices are needed.
     for (;;) {
+        if (stopFlag && stopFlag->load(std::memory_order_acquire)) {
+            return std::unexpected(makeError(ErrorCode::InternalError,
+                                             "Pump stop"));
+        }
         const auto remainMs = std::chrono::duration_cast<std::chrono::milliseconds>(
             deadline - std::chrono::steady_clock::now()).count();
         if (remainMs <= 0) {
@@ -359,81 +533,131 @@ TetherIOClient::receiveMessage(uint32_t timeoutMs) {
             return std::unexpected(makeError(ErrorCode::InvalidMessage,
                                              "Empty message"));
         }
-
-        // Dispatch StreamData and LogData to callbacks, return everything else
-        uint8_t type = msg[0];
-#if TETHER_IO_STREAMING_ENABLED
-        if (type == static_cast<uint8_t>(MessageType::StreamData)) {
-            if (streamCallback_) {
-                // Parse StreamData: type(1) + specId(u32) + count(u32) + rows
-                ClientBufReader r(msg.data(), msg.size());
-                r.getU8(); // type
-                uint32_t specId = r.getU32();
-                uint32_t count = r.getU32();
-                for (uint32_t i = 0; i < count && r.ok(); ++i) {
-                    ClientStreamRow row;
-                    row.specId = specId;
-                    row.timestampUs = r.getU64();
-                    for (const auto& entry : streamLayout_) {
-                        size_t sz = entry.valueSize > 0 ? entry.valueSize
-                                                      : r.getVarint();
-                        row.values.push_back(r.getBytes(sz));
-                    }
-                    streamCallback_(row);
-                }
-            }
-            continue;
-        }
-#endif
-#if TETHER_IO_LOG_SUBSCRIPTIONS_ENABLED
-        if (type == static_cast<uint8_t>(MessageType::LogData)) {
-            if (logCallback_) {
-                ClientBufReader r(msg.data(), msg.size());
-                r.getU8(); // type
-                r.getU64(); // timestampUs
-                ClientLogRecord rec;
-                rec.severity = r.getU8();
-                rec.component = r.getString16();
-                rec.message = r.getString16();
-                rec.location = r.getString16();
-                logCallback_(rec);
-            }
-            continue;
-        }
-#endif
-#if TETHER_IO_FUNCTIONS_ENABLED
-        // A server-originated call: dispatch to the local catalog and answer,
-        // then keep waiting for the pending response.
-        if (type == static_cast<uint8_t>(MessageType::InvokeExReq)) {
-            handleInvokeExReq(msg);
-            continue;
-        }
-#endif
-        // Server push notifications — fire callbacks and keep waiting.
-#if TETHER_IO_CATALOG_NOTIFY_ENABLED
-        if (type == static_cast<uint8_t>(MessageType::CatalogChanged)) {
-            if (catalogChangedCb_) catalogChangedCb_();
-            continue;
-        }
-#endif
-#if TETHER_IO_SCHEMA_ENABLED
-        if (type == static_cast<uint8_t>(MessageType::SchemaUpdate)) {
-            if (schemaUpdateCb_) schemaUpdateCb_();
-            continue;
-        }
-#endif
-        // Any other unsolicited message: hand to the generic async hook if
-        // registered, then keep waiting (only when a callback consumed it —
-        // otherwise return so callers can still see unexpected frames).
-        if (asyncMessageCb_ &&
-            type != static_cast<uint8_t>(MessageType::StreamData) &&
-            type != static_cast<uint8_t>(MessageType::LogData)) {
-            // Only consume messages that aren't expected request responses —
-            // the caller's request() path filters those by type already.
-            asyncMessageCb_(type, msg);
-            continue;
-        }
+        if (dispatchFrame(msg)) continue;
         return msg;
+    }
+}
+
+std::expected<std::vector<uint8_t>, ClientError>
+TetherIOClient::requestCorrelated(const std::vector<uint8_t>& payload,
+                                  uint64_t requestId,
+                                  MessageType expectedResponseType,
+                                  uint32_t timeoutMs,
+                                  bool insertId) {
+    // Register the slot before sending: a response can be dispatched
+    // microseconds after send() — the pending entry must exist or the
+    // reply would be orphaned.
+    {
+        std::lock_guard<std::mutex> lock(pendingMutex_);
+        pending_[requestId] = std::make_unique<PendingSlot>();
+    }
+
+    std::vector<uint8_t> wire;
+    if (insertId) {
+        wire.reserve(payload.size() + 8);
+        wire.push_back(payload[0]);
+        for (int i = 0; i < 8; ++i) {
+            wire.push_back(static_cast<uint8_t>((requestId >> (i * 8)) & 0xFF));
+        }
+        wire.insert(wire.end(), payload.begin() + 1, payload.end());
+    } else {
+        wire = payload;  // InvokeEx: carries its id inline already
+    }
+
+    bool sent;
+    {
+        std::lock_guard<std::mutex> lock(sendMutex_);
+        sent = transport_->send(wire.data(), wire.size());
+    }
+    if (!sent) {
+        std::lock_guard<std::mutex> lock(pendingMutex_);
+        pending_.erase(requestId);
+        return std::unexpected(makeError(ErrorCode::InternalError, "Send failed"));
+    }
+
+    uint32_t to = (timeoutMs == 0) ? defaultTimeoutMs_ : timeoutMs;
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(to);
+    return waitForSlot(requestId, expectedResponseType, deadline);
+}
+
+std::expected<std::vector<uint8_t>, ClientError>
+TetherIOClient::waitForSlot(uint64_t requestId,
+                            MessageType expectedResponseType,
+                            std::chrono::steady_clock::time_point deadline) {
+    for (;;) {
+        bool pump = false;
+        const std::atomic<bool>* doneFlag = nullptr;
+        {
+            std::unique_lock<std::mutex> lock(pendingMutex_);
+            auto it = pending_.find(requestId);
+            if (it == pending_.end()) {
+                return std::unexpected(makeError(ErrorCode::InternalError,
+                                                 "Request slot vanished"));
+            }
+            PendingSlot& slot = *it->second;
+            if (slot.done.load(std::memory_order_acquire)) {
+                std::vector<uint8_t> frame = std::move(slot.frame);
+                pending_.erase(it);
+                lock.unlock();
+                if (frame.empty()) {
+                    return std::unexpected(makeError(ErrorCode::InvalidMessage,
+                                                     "Empty frame"));
+                }
+                const uint8_t type = frame[0];
+                if (type == static_cast<uint8_t>(MessageType::Error)) {
+                    return std::unexpected(parseError(frame));
+                }
+                if (type != static_cast<uint8_t>(expectedResponseType)) {
+                    // Routed by id, so the server answered this very request
+                    // with the wrong type — a protocol violation, not a
+                    // reason to keep waiting.
+                    return std::unexpected(makeError(ErrorCode::InvalidMessage,
+                                                     "Unexpected response type"));
+                }
+                return frame;
+            }
+            if (std::chrono::steady_clock::now() >= deadline) {
+                pending_.erase(it);
+                return std::unexpected(makeError(ErrorCode::Timeout,
+                                                 "Request timed out"));
+            }
+            if (!transport_->isConnected()) {
+                pending_.erase(it);
+                return std::unexpected(makeError(ErrorCode::InternalError,
+                                                 "Disconnected"));
+            }
+            doneFlag = &slot.done;
+
+            // Decide under pendingMutex_ whether to pump or wait: the
+            // token-release handoff notification in releaseRx() takes the
+            // same mutex, so it cannot get lost between the tryAcquire
+            // check and entering the wait (the classic lost-wakeup race).
+            // Lock order here is pendingMutex_ → rxMutex_ (briefly, inside
+            // tryAcquireRx); releaseRx never nests them in reverse.
+            if (tryAcquireRx(true)) {
+                pump = true;  // pumping happens after unlocking — dispatch
+                              // re-enters pendingMutex_
+            } else {
+                // Another thread currently holds the pump — it dispatches
+                // our response when it arrives.  Non-predicate wait in
+                // bounded slices: ANY wakeup (slot filled, token-release
+                // handoff, slice expiry) re-evaluates the loop top, where
+                // tryAcquireRx may now succeed.  A predicate wait on
+                // slot.done would be wrong here — it re-sleeps through
+                // the pump-duty handoff notification because the response
+                // cannot be done before somebody reads it, which is
+                // exactly what the handoff is about.
+                pendingCv_.wait_for(lock, std::chrono::milliseconds(10));
+            }
+        }
+        if (pump) {
+            // Pump duty: receive and dispatch — every slot in the system
+            // profits, not just ours.  pumpUntil exits early once our own
+            // response is in (stop flag), so the token passes on quickly.
+            pumpUntil(deadline, doneFlag);
+            releaseRx();
+        }
     }
 }
 
@@ -441,16 +665,36 @@ std::expected<std::vector<uint8_t>, ClientError>
 TetherIOClient::request(const std::vector<uint8_t>& payload,
                         MessageType expectedResponseType,
                         uint32_t timeoutMs) {
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (!transport_ || !transport_->isConnected()) {
         return std::unexpected(makeError(ErrorCode::InternalError, "Not connected"));
     }
-    if (!transport_->send(payload.data(), payload.size())) {
-        return std::unexpected(makeError(ErrorCode::InternalError, "Send failed"));
+    if (payload.empty()) {
+        return std::unexpected(makeError(ErrorCode::InvalidMessage, "Empty request"));
+    }
+
+    // Correlated path: responses are routed by request id, so concurrent
+    // requests may be in flight and no positional receiver is needed.
+    if (correlationActive() && isCorrelatedRequestType(payload[0])) {
+        const uint64_t id = nextRequestId_++;
+        return requestCorrelated(payload, id, expectedResponseType,
+                                 timeoutMs, /*insertId=*/true);
+    }
+
+    // Legacy positional path: the requester must BE the receiver for the
+    // whole exchange — responses cannot be told apart without ids.  The
+    // receive token serializes concurrent requesters fully and gives them
+    // priority over the pump, so this never starves.
+    RxGuard guard(this, /*requester=*/true);
+    {
+        std::lock_guard<std::mutex> sendLock(sendMutex_);
+        if (!transport_->send(payload.data(), payload.size())) {
+            return std::unexpected(makeError(ErrorCode::InternalError, "Send failed"));
+        }
     }
 
     uint32_t to = (timeoutMs == 0) ? defaultTimeoutMs_ : timeoutMs;
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(to);
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(to);
 
     while (true) {
         const auto remainMs = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -460,7 +704,7 @@ TetherIOClient::request(const std::vector<uint8_t>& payload,
                                              "Request timed out"));
         }
 
-        auto result = receiveMessage(static_cast<uint32_t>(remainMs));
+        auto result = pumpUntil(deadline);
         if (!result) return std::unexpected(result.error());
 
         const auto& frame = *result;
@@ -1215,7 +1459,7 @@ TetherIOClient::registerFunctions(const std::vector<FunctionEntry>& functions) {
                                          "Function registration rejected"));
     }
     {
-        std::lock_guard<std::recursive_mutex> lock(mutex_);
+        std::lock_guard<std::mutex> lock(stateMutex_);
         localFunctions_ = functions;
     }
     return count;
@@ -1244,7 +1488,15 @@ TetherIOClient::invokeEx(uint64_t functionId, const std::vector<FunctionArg>& ar
     }
     buf.resize(w.pos);
 
-    auto result = request(buf, MessageType::InvokeExResp, timeoutMs);
+    // InvokeEx carries its correlation id inline — in correlated mode it
+    // routes through the pending-slot demux like every other request
+    // (without an inserted id field); legacy mode falls back to the
+    // positional request path.
+    std::expected<std::vector<uint8_t>, ClientError> result =
+        correlationActive()
+            ? requestCorrelated(buf, requestId, MessageType::InvokeExResp,
+                                timeoutMs, /*insertId=*/false)
+            : request(buf, MessageType::InvokeExResp, timeoutMs);
     if (!result) return std::unexpected(result.error());
 
     BufReader r(result->data(), result->size());
@@ -1296,10 +1548,15 @@ void TetherIOClient::handleInvokeExReq(const std::vector<uint8_t>& msg) {
     }
 
     const FunctionEntry* entry = nullptr;
+    std::vector<FunctionEntry> entryCopy;
     {
-        std::lock_guard<std::recursive_mutex> lock(mutex_);
+        std::lock_guard<std::mutex> lock(stateMutex_);
         for (const auto& function : localFunctions_) {
-            if (function.id == functionId) { entry = &function; break; }
+            if (function.id == functionId) {
+                entryCopy.push_back(function);
+                entry = &entryCopy.back();
+                break;
+            }
         }
     }
     if (entry) {
