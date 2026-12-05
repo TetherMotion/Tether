@@ -67,14 +67,58 @@ polling read functions:
 | Data origin | `readFn`/`varReadFn` at interval | producer `produce()` rows |
 | Row timestamp | sample time | producer timestamp |
 | Every row? | No — samples alias | Yes — up to ring capacity; drops counted |
-| Entry types | any | fixed-size scalars only |
+| Entry types | any | fixed + variable (see below) |
 | Field order | ConfigureAck order | source `setSchema` order → ack slots |
 
-Binding silently falls back to polling when the source doesn't cover
-the configured set or any entry is variable-length — verify binding
-behavior by row rate/gap analysis, not by assuming the source was
-picked up. `SpscRingStreamSource` is SPSC: exactly one producer
-thread.
+Binding silently falls back to polling when no source covers the
+configured set — verify binding behavior by row rate/gap analysis, not
+by assuming the source was picked up. Both ring source types are SPSC:
+exactly one producer thread.
+
+#### Row layout and variable-length fields
+
+Ring rows are byte images in the **same layout as wire stream rows**:
+`u64` producer timestamp, then per schema field either raw fixed-size
+bytes (`schemaFieldSizes()[j] != 0`) or a varint-length-prefixed blob
+(size entry 0). The session walks each row field-by-field — there is no
+constant-offset requirement, so fixed and variable fields may be
+interleaved freely. Because ring rows and wire rows share the format,
+streamed bytes are identical no matter which path produced them.
+
+How each entry is projected onto the wire:
+
+| Registry entry | Ring field | Emission |
+|---|---|---|
+| fixed-size scalar | fixed, exact same size | raw copy |
+| variable-length | variable (varint-framed) | verbatim copy of the varint frame |
+| variable-length, invariant size | fixed size == fixed wire size | constant varint prefix + raw copy |
+
+The third row is the Simulink/fixed-struct case: entries typed
+`Struct`/`Array`/`Binary` are variable-*classed* but often have an
+invariant encoded size. The session derives that size from
+`fixedWireSizeOf()` when the entry is schema-typed and its schema is
+fixed-layout (packed struct / fixed array — via the session's
+`SchemaCatalog`), falling back to a nonzero `maxValueSize`. A fixed
+ring field of exactly that size then binds, and the emitted row carries
+the constant varint prefix — the wire format stays identical to the
+polled path, so no protocol or client change is involved.
+
+#### Source types and storage flavours
+
+| Source | Row type | Backing store | Use for |
+|---|---|---|---|
+| `SpscRingStreamSource<Row, N>` | compile-time fixed struct | static `std::array` | hard-realtime fixed rows (PDO images, Simulink structs); zero-copy in-place produce |
+| `VarRingStreamSource<N>` | variable byte image | static byte array (N bytes) | variable rows on embedded/no-heap targets |
+| `VarRingStreamSource<0>` | variable byte image | runtime-sized heap buffer | variable rows on server/desktop |
+
+`VarRingStreamSource` producers write rows through `RingRowWriter`:
+`timestamp()` first, then the schema fields in order — `putFixed()` for
+fixed fields, `putVar()` for variable ones. `produce(maxRowBytes, fill)`
+reserves contiguous space in the byte ring, so keep `maxRowBytes` close
+to the real worst case; a writer overflow aborts the row (counted as
+dropped, never committed partial). Draining is zero-copy for both
+source types: rows are handed to the session straight out of the ring
+memory.
 
 ## Input streams
 

@@ -551,10 +551,24 @@ private:
     uint64_t lastRingRowUs_ = 0;
     /**Bound source (owned elsewhere) while a ring-backed stream is active. */
     IRingStreamSource* ringSource_ = nullptr;
-    /**Per collectPlan_ slot: byte offset of the field inside a schema row. */
-    std::vector<uint32_t> ringFieldOffsets_;
-    /**Scratch for drained schema rows (sized to chunkSize_ * src rowSize). */
-    std::vector<uint8_t> ringScratch_;
+    /**
+     * Per collectPlan_ slot: how the matching ring-row field is projected
+     * onto the wire row.  Rows are walked field-by-field at drain time
+     * (wire row layout: fixed fields raw, variable fields varint-prefixed),
+     * so no constant-offset requirement exists for mixed rows.
+     */
+    struct RingProjection {
+        uint32_t fieldIndex = 0; /**< index into the source's schema fields */
+        enum Kind : uint8_t {
+            FixedCopy = 0, /**< fixed entry, fixed ring field: raw copy */
+            VarCopy   = 1, /**< variable entry, variable ring field:
+                                copy varint frame verbatim */
+            FixedToVar = 2, /**< variable entry, fixed-size ring field
+                                 (fixed-layout schema / maxValueSize
+                                 invariant): prepend constant varint prefix */
+        } kind = FixedCopy;
+    };
+    std::vector<RingProjection> ringProjection_;
 
     // ==== OnChange trigger state ====
     std::vector<uint8_t> lastTriggerValue_;

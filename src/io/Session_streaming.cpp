@@ -271,43 +271,91 @@ void Session::sendStreamData() {
 // Ring-buffered streaming
 // --------------------------------------------------------------------------
 
+#if TETHER_IO_SCHEMA_ENABLED
+/**
+ * Fixed wire size of a variable-classed entry whose schema is fixed-layout
+ * (packed structs, fixed arrays), or 0 when unknown/not fixed.  This is
+ * what makes Simulink-style invariant-size struct/array entries ringable
+ * with constant-size ring fields even though the flat type system classes
+ * them as variable-length.
+ */
+static size_t schemaFixedWireSize(const SchemaCatalog* catalog,
+                                  const EntryView& entry) {
+    if (!catalog || !catalog->graph()) return 0;
+    if (entry.schemaRef().key == SchemaKey{}) return 0;
+    const SchemaNode* node = catalog->graph()->find(entry.schemaRef().key);
+    if (!node) return 0;
+    const auto size = detail::fixedWireSizeOf(*catalog->graph(), *node);
+    if (!size || *size == 0 || *size > UINT16_MAX) return 0;
+    return *size;
+}
+#endif
+
 bool Session::bindRingSource() {
     ringSource_ = nullptr;
-    ringFieldOffsets_.clear();
-    if (!ringSources_ || collectPlan_.empty() || hasVariableEntries_)
-        return true;  // no sources registered / nothing streamable / var-len
-                      // entries can't come from a fixed-size ring
+    ringProjection_.clear();
+    if (!ringSources_ || collectPlan_.empty())
+        return true;  // no sources registered / nothing streamable
 
     for (IRingStreamSource* src : *ringSources_) {
         if (!src) continue;
         auto ids   = src->schemaEntryIds();
         auto sizes = src->schemaFieldSizes();
 
-        // The source must cover every configured entry.
-        ringFieldOffsets_.assign(collectPlan_.size(), 0);
+        // The source must cover every configured entry.  Rows are walked
+        // field-by-field at drain time, so no constant-offset requirement
+        // exists here — but the per-field kind must be compatible:
+        //
+        //  - fixed entry: the ring field must be fixed with the exact
+        //    registry value size (copy-through).
+        //  - variable entry, variable ring field: copy the varint-framed
+        //    field verbatim (wire format identical to the polled path).
+        //  - variable entry, fixed ring field: accepted when the field
+        //    size matches the entry's fixed wire size — either derived
+        //    from a fixed-layout schema (packed struct / fixed array, the
+        //    Simulink-style invariant-size case) or, as a fallback, from
+        //    a nonzero maxValueSize.  The session prepends the constant
+        //    varint length prefix when emitting, so the wire format stays
+        //    identical to the polled path.
+        std::vector<RingProjection> projection(collectPlan_.size());
         bool all = true;
         for (size_t i = 0; i < collectPlan_.size() && all; ++i) {
             const auto& slot = collectPlan_[i];
-            uint32_t offset = 8;  // leading u64 producer timestamp
-            bool found = false;
-            for (size_t j = 0; j < ids.size(); ++j) {
-                if (ids[j] == slot.paramId) {
-                    // Schema field size must match the registry value size.
-                    if (sizes[j] != slot.valueSize) { all = false; break; }
-                    ringFieldOffsets_[i] = offset;
-                    found = true;
+            size_t j = 0;
+            for (; j < ids.size(); ++j)
+                if (ids[j] == slot.paramId) break;
+            if (j >= ids.size()) { all = false; break; }
+
+            RingProjection proj;
+            proj.fieldIndex = static_cast<uint32_t>(j);
+            if (!slot.isVariable) {
+                if (sizes[j] == 0 || sizes[j] != slot.valueSize) {
+                    all = false;
                     break;
                 }
-                offset += sizes[j];
+                proj.kind = RingProjection::FixedCopy;
+            } else if (sizes[j] == 0) {
+                proj.kind = RingProjection::VarCopy;
+            } else {
+                size_t fixedSize = 0;
+#if TETHER_IO_SCHEMA_ENABLED
+                fixedSize = schemaFixedWireSize(schemaCatalog_, slot.entry);
+#endif
+                if (fixedSize == 0)
+                    fixedSize = slot.entry.maxValueSize();
+                if (fixedSize == 0 || sizes[j] != fixedSize) {
+                    all = false;
+                    break;
+                }
+                proj.kind = RingProjection::FixedToVar;
             }
-            if (!found) all = false;
+            projection[i] = proj;
         }
-        if (!all) { ringFieldOffsets_.clear(); continue; }
+        if (!all) continue;
 
         if (!src->tryAcquire()) return false;  // schema matches but in use
         ringSource_ = src;
-        ringScratch_.assign(
-            static_cast<size_t>(chunkSize_) * src->rowSize(), 0);
+        ringProjection_ = std::move(projection);
         if (logFn_)
             logFn_("TetherIO",
                    "Stream bound to ring source: %zu fields, rowSize=%zu, dropped=%llu",
@@ -318,38 +366,81 @@ bool Session::bindRingSource() {
     return true;  // no source covers this configuration: fall back to polling
 }
 
+/**
+ * Walk one ring row image, locating every schema field.
+ * Rows are wire-format images: u64 timestamp, then per field either raw
+ * fixed-size bytes or a varint-length-prefixed blob.  For each schema
+ * field j, rawOff[j] is the field start (for variable fields: the varint
+ * prefix), contentOff[j]/contentLen[j] locate the content bytes.
+ * @return false when the row is truncated/malformed.
+ */
+static bool walkRingRow(const uint8_t* row, size_t rowBytes,
+                        std::span<const uint16_t> sizes,
+                        std::vector<uint32_t>& rawOff,
+                        std::vector<uint32_t>& contentOff,
+                        std::vector<uint32_t>& contentLen) {
+    if (rowBytes < 8) return false;
+    size_t pos = 8;  // leading u64 producer timestamp
+    for (size_t j = 0; j < sizes.size(); ++j) {
+        if (sizes[j] != 0) {
+            if (pos + sizes[j] > rowBytes) return false;
+            rawOff[j]     = static_cast<uint32_t>(pos);
+            contentOff[j] = static_cast<uint32_t>(pos);
+            contentLen[j] = sizes[j];
+            pos += sizes[j];
+        } else {
+            uint32_t vlen = 0;
+            const size_t vbytes =
+                decodeVarint(row + pos, rowBytes - pos, vlen);
+            if (vbytes == 0 || pos + vbytes + vlen > rowBytes) return false;
+            rawOff[j]     = static_cast<uint32_t>(pos);
+            contentOff[j] = static_cast<uint32_t>(pos + vbytes);
+            contentLen[j] = vlen;
+            pos += vbytes + vlen;
+        }
+    }
+    return true;
+}
+
 void Session::collectRingRows() {
-    const size_t srcRowSize = ringSource_->rowSize();
     const size_t space = chunkSize_ - rowsInChunk_;
     if (space == 0) return;
-    if (ringScratch_.size() < space * srcRowSize)
-        ringScratch_.resize(space * srcRowSize);
+
+    auto ids   = ringSource_->schemaEntryIds();
+    auto sizes = ringSource_->schemaFieldSizes();
+
+    // Per-row field locations, resized once outside the drain callback.
+    std::vector<uint32_t> rawOff(ids.size());
+    std::vector<uint32_t> contentOff(ids.size());
+    std::vector<uint32_t> contentLen(ids.size());
 
     std::vector<std::vector<uint8_t>> currentValues;
 #if TETHER_IO_STREAM_FILTERS_ENABLED
     if (!streamFilters_.empty()) currentValues.resize(collectPlan_.size());
 #endif
 
-    const size_t got = ringSource_->drainRows(ringScratch_.data(), space);
-    if (got > 0) lastRingRowUs_ = nowUs();
-    for (size_t n = 0; n < got; ++n) {
-        const uint8_t* srow = ringScratch_.data() + n * srcRowSize;
+    const size_t got = ringSource_->drainRows(
+        [&](const uint8_t* srow, size_t rowBytes) {
+        if (!walkRingRow(srow, rowBytes, sizes, rawOff, contentOff, contentLen))
+            return;  // malformed row: drop silently (defensive; local rows
+                     // are producer-generated and normally well-formed)
 
         // OnChange trigger: emit a row only if a field differs from the
-        // last emitted values.
+        // last emitted values.  Compares content bytes (without the varint
+        // framing of variable fields).
         if (triggerMode_ == TriggerMode::OnChange) {
             bool changed = false;
             for (size_t i = 0; i < collectPlan_.size() && !changed; ++i) {
-                const auto& slot = collectPlan_[i];
-                const uint8_t* f = srow + ringFieldOffsets_[i];
-                if (lastValues_[i].size() != slot.valueSize ||
-                    std::memcmp(f, lastValues_[i].data(), slot.valueSize) != 0)
+                const uint32_t j = ringProjection_[i].fieldIndex;
+                const uint8_t* f = srow + contentOff[j];
+                if (lastValues_[i].size() != contentLen[j] ||
+                    std::memcmp(f, lastValues_[i].data(), contentLen[j]) != 0)
                     changed = true;
             }
-            if (!changed) continue;
+            if (!changed) return;
         }
 
-        if (skipCounter_ > 0) { skipCounter_--; continue; }
+        if (skipCounter_ > 0) { skipCounter_--; return; }
         skipCounter_ = skipCount_;
 
 #if TETHER_IO_STREAM_FILTERS_ENABLED
@@ -357,41 +448,84 @@ void Session::collectRingRows() {
         // inputs as the polled path's currentValues).
         if (!currentValues.empty()) {
             for (size_t i = 0; i < collectPlan_.size(); ++i) {
-                const auto& slot = collectPlan_[i];
-                const uint8_t* f = srow + ringFieldOffsets_[i];
-                currentValues[i].assign(f, f + slot.valueSize);
+                const uint32_t j = ringProjection_[i].fieldIndex;
+                const uint8_t* f = srow + contentOff[j];
+                currentValues[i].assign(f, f + contentLen[j]);
             }
-            if (!passesStreamFilters(currentValues)) continue;
+            if (!passesStreamFilters(currentValues)) return;
         }
 #endif
 
-        uint8_t* row = chunkBuf_.data() +
-                       static_cast<size_t>(rowsInChunk_) * fullRowSize_;
+        // Append-style emission.  The emitted image never exceeds the
+        // drained row plus one varint prefix per projected field (VarCopy
+        // is verbatim, FixedCopy shrinks or keeps, FixedToVar adds at
+        // most MAX_VARINT_SIZE).  Grow the chunk buffer on demand — for
+        // well-behaved producers it is already sized by buildCollectPlan
+        // and this is a no-op.
+        const size_t emitBound =
+            8 + rowBytes + collectPlan_.size() * MAX_VARINT_SIZE;
+        if (chunkWritePos_ + emitBound > chunkBuf_.size())
+            chunkBuf_.resize(chunkWritePos_ + emitBound);
+        uint8_t* row = chunkBuf_.data() + chunkWritePos_;
         std::memcpy(row, srow, 8);  // producer timestamp
         row += 8;
 
         for (size_t i = 0; i < collectPlan_.size(); ++i) {
             const auto& slot = collectPlan_[i];
-            const uint8_t* f = srow + ringFieldOffsets_[i];
-            // Threshold compression mirrors collectOneRow(): fields that
-            // didn't pass the filter are sent as their last value.
-#if TETHER_IO_THRESHOLDS_ENABLED
-            if (!lastValues_[i].empty() &&
-                !thresholdFilter_.passes(slot.paramId, lastValues_[i].data(),
-                                         f, slot.valueSize)) {
-                std::memcpy(row, lastValues_[i].data(), slot.valueSize);
-            } else
-#endif
-            {
-                std::memcpy(row, f, slot.valueSize);
+            const auto& proj = ringProjection_[i];
+            const uint32_t j = proj.fieldIndex;
+            const uint8_t* content = srow + contentOff[j];
+
+            if (proj.kind == RingProjection::VarCopy) {
+                // Copy the varint-framed field verbatim: identical bytes
+                // to the polled variable-length path.
+                const uint8_t* raw = srow + rawOff[j];
+                const size_t rawLen = (contentOff[j] - rawOff[j]) + contentLen[j];
+                std::memcpy(row, raw, rawLen);
+                row += rawLen;
+                if (contentLen[j] > 0) {
+                    if (lastValues_[i].size() != contentLen[j])
+                        lastValues_[i].resize(contentLen[j]);
+                    std::memcpy(lastValues_[i].data(), content, contentLen[j]);
+                } else {
+                    lastValues_[i].clear();
+                }
+                continue;
             }
-            if (lastValues_[i].size() != slot.valueSize)
-                lastValues_[i].resize(slot.valueSize);
-            std::memcpy(lastValues_[i].data(), row, slot.valueSize);
-            row += slot.valueSize;
+
+            size_t emitLen = contentLen[j];
+            if (proj.kind == RingProjection::FixedToVar) {
+                // Constant-size ring field for a variable-classed entry
+                // (fixed-layout schema or maxValueSize-invariant): prepend
+                // the varint length prefix so the wire format matches the
+                // polled path.
+                row += encodeVarint(row, MAX_VARINT_SIZE,
+                                    static_cast<uint32_t>(emitLen));
+            } else {
+                // FixedCopy: threshold compression mirrors collectOneRow()
+                // — fields that didn't pass the filter are sent as their
+                // last value.
+                emitLen = slot.valueSize;
+#if TETHER_IO_THRESHOLDS_ENABLED
+                if (!lastValues_[i].empty() &&
+                    !thresholdFilter_.passes(slot.paramId, lastValues_[i].data(),
+                                             content, emitLen)) {
+                    std::memcpy(row, lastValues_[i].data(), emitLen);
+                    row += emitLen;
+                    continue;
+                }
+#endif
+            }
+            std::memcpy(row, content, emitLen);
+            if (lastValues_[i].size() != emitLen)
+                lastValues_[i].resize(emitLen);
+            std::memcpy(lastValues_[i].data(), row, emitLen);
+            row += emitLen;
         }
+        chunkWritePos_ = static_cast<size_t>(row - chunkBuf_.data());
         rowsInChunk_++;
-    }
+    }, space);
+    if (got > 0) lastRingRowUs_ = nowUs();
 }
 
 void Session::releaseRingSource() {
@@ -402,7 +536,7 @@ void Session::releaseRingSource() {
         logFn_("TetherIO", "Ring source released (dropped=%llu)",
                static_cast<unsigned long long>(ringSource_->dropped()));
     ringSource_ = nullptr;
-    ringFieldOffsets_.clear();
+    ringProjection_.clear();
 }
 }} // namespace tether::io
 #endif // TETHER_IO_STREAMING_ENABLED

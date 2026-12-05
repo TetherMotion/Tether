@@ -668,6 +668,52 @@ so tests link it without ncurses; `tui.cpp` only compiles into the exe when
 `tether_terminal_ui` is present. See `tools/tether_io_client/README.md` for
 the full command surface and `IO-PLAN.md` for the design notes.
 
+### IO ring-buffered streaming (`RingStreamSource.hpp`, `SPSCByteRing.hpp`)
+
+Producer-driven streaming decouples sampling from the session thread —
+a cyclic task pushes rows, the session drains them in bulk. Key facts:
+
+- **The ring is server-internal only.** Wire stream rows are
+  self-delimiting (fixed entries raw, variable entries varint-prefixed)
+  and identical in ring/polled paths — ring support for variable rows
+  needed **no protocol change** (still v6) and no client change.
+- **Row layout = wire row layout**: u64 producer timestamp, then per
+  schema field raw bytes (`schemaFieldSizes()[j] != 0`) or a
+  varint-prefixed blob (size 0). The session walks rows field-by-field,
+  so fixed/variable fields may interleave — no constant-offset
+  requirement.
+- **Two source types** (`IRingStreamSource`):
+  `SpscRingStreamSource<Row,N>` — compile-time fixed struct rows,
+  static storage, zero-copy, the hard-realtime/Simulink path;
+  `VarRingStreamSource<N|0>` — variable rows on a byte ring, static
+  (`N` compile-time bytes, embedded, no heap) or dynamic (`0` =
+  runtime-sized heap). Producers write through `RingRowWriter`
+  (`timestamp()` first, `putFixed`/`putVar` in schema order);
+  `produce(maxRowBytes, fill)` aborts+counts rows that overflow the
+  reservation.
+- `SPSCByteRing` (in `tether/utils`) is the shared primitive: byte ring
+  with length-prefixed 4-aligned records, wrap sentinel, same
+  static/dynamic flavour split. `fill` returning 0 aborts the produce
+  (zero-length records unsupported).
+- **Binding projection kinds** (server `Session::bindRingSource`):
+  fixed entry + fixed field of exact size → raw copy; variable entry +
+  variable field → verbatim varint frame copy; variable entry + fixed
+  field whose size matches the entry's *fixed wire size* → constant
+  varint prefix prepended (`FixedToVar`). The fixed wire size comes
+  from `detail::fixedWireSizeOf()` when the entry is schema-typed and
+  fixed-layout (packed struct/fixed array — needs the session's
+  `SchemaCatalog`), else nonzero `maxValueSize`. This is what makes
+  Simulink invariant-size struct/array entries ringable without
+  touching the wire format.
+- The drain API is callback-based zero-copy
+  (`drainRows(RowSink, maxRows)`) — row memory is ring-owned and valid
+  only during the callback.
+
+Tests: `tests/io/test_io_ring_stream.cpp` (session end-to-end incl.
+variable rows + schema-fixed binding), `tests/utils/test_spsc_byte_ring.cpp`.
+Docs: `docs/IOProtocolStreaming.md` section "Ring-bound vs polled
+sampling".
+
 ## Code Conventions
 
 - C++23 (`-std=c++23`)
