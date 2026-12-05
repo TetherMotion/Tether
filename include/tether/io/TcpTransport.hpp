@@ -33,6 +33,7 @@ public:
 
     bool send(const uint8_t* data, size_t len) override;
     size_t receive(uint8_t* buf, size_t maxLen, uint32_t timeoutMs) override;
+    size_t receiveUs(uint8_t* buf, size_t maxLen, uint32_t timeoutUs) override;
     void close() override;
     bool isConnected() const override;
 

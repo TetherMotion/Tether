@@ -503,6 +503,22 @@ public:
                     uint64_t triggerEntryId = 0);
 
     /**
+     * Microsecond-resolution variant of configureStream() for streaming
+     * cadences below 1 ms (e.g. 100 us for 10 kHz state streaming).
+     * Encoded on the wire with the interval high bit set; pre-extension
+     * servers interpret the value as a huge millisecond interval (visible
+     * slowdown, no corruption), so only use it against servers that carry
+     * the matching decode.
+     */
+    std::expected<ConfigureStreamResult, ClientError>
+    configureStreamUs(const std::vector<uint64_t>& entryIds,
+                      uint32_t intervalUs,
+                      uint32_t chunkSize = 1,
+                      uint32_t skipCount = 0,
+                      uint8_t triggerMode = 0,
+                      uint64_t triggerEntryId = 0);
+
+    /**
      * Start streaming (no response expected).
      * @return Empty on success, or an error.
      */
@@ -630,6 +646,15 @@ public:
             uint32_t timeoutMs = 0);
 
 private:
+    std::expected<ConfigureStreamResult, ClientError>
+    configureStreamWire(const std::vector<uint64_t>& entryIds,
+                        uint32_t interval,
+                        bool intervalIsUs,
+                        uint32_t chunkSize,
+                        uint32_t skipCount,
+                        uint8_t triggerMode,
+                        uint64_t triggerEntryId);
+
     std::unique_ptr<ITransport> transport_;
     uint32_t defaultTimeoutMs_;
 #if TETHER_IO_STREAMING_ENABLED
