@@ -96,6 +96,16 @@ struct ServoDriveCascadeConfig {
 
     // Outer position loop.  SI gains: position Kp is (rad/s)/rad = 1/s.
     double positionKp{25.0};
+    /// Optional continuous quasi-static gain reduction.  At zero target
+    /// velocity the proportional position gain is scaled toward
+    /// positionRestGainScale as the following error enters
+    /// positionRestError.  Unlike a hard deadzone the loop never gives up
+    /// stiffness entirely; it merely stops amplifying encoder/stiction-scale
+    /// error into a stick-slip limit cycle while preserving full gain for
+    /// larger tracking or contact errors.  1 disables the scheduling.
+    double positionRestGainScale{1.0};
+    double positionRestError{0.005}; ///< rad
+    double positionRestVelocity{0.02}; ///< rad/s target-velocity threshold
     double positionKi{0.0};
     double positionKd{0.0};
     double positionIntegratorLimit{5.0}; ///< velocity units, rad/s
@@ -106,6 +116,15 @@ struct ServoDriveCascadeConfig {
     double velocityKi{80.0};
     double velocityKd{0.0};
     double velocityIntegratorLimit{8.0}; ///< torque units, N·m
+    /// Quasi-static velocity-integrator deadzone.  When both commanded and
+    /// measured velocity are inside this window the velocity integral is
+    /// frozen (its state is retained, not zeroed).  The proportional position
+    /// and velocity paths remain active, so small disturbances still see
+    /// stiffness/damping, but stiction or encoder quantization cannot keep
+    /// winding the integral into a stick-slip limit cycle.  Larger following
+    /// errors create a velocity demand outside the window and integrate
+    /// normally.  Zero preserves the legacy unconditional integrator.
+    double velocityIntegratorRestDeadband{0.0}; ///< rad/s
 
     /// Encoder velocity-estimation low-pass in the drive.
     double velocityFilterHz{140.0};
@@ -486,9 +505,10 @@ private:
 
         const double positionError = target - m_positionMeasured;
         m_followingError = positionError;
+        const double positionErrorControlled = positionError;
 
         const double positionDerivative = derivativeStep(
-            positionError, &m_previousPositionError,
+            positionErrorControlled, &m_previousPositionError,
             &m_havePositionDerivative, &m_positionDerivative,
             4.0 * m_cfg.cascade.velocityFilterHz, dt);
 
@@ -506,11 +526,22 @@ private:
         const double velocityKiEffective =
             innerIntegralEnabled ? m_cfg.cascade.velocityKi : 0.0;
 
+        double positionKpEffective = m_cfg.cascade.positionKp;
+        const double restError = std::abs(m_cfg.cascade.positionRestError);
+        const double restScale = std::clamp(
+            m_cfg.cascade.positionRestGainScale, 0.0, 1.0);
+        if (restError > 0.0 && restScale < 1.0 &&
+            std::abs(m_rx.velocityOffset) < m_cfg.cascade.positionRestVelocity &&
+            std::abs(rawTargetVelocity) < m_cfg.cascade.positionRestVelocity) {
+            const double x = std::clamp(
+                std::abs(positionErrorControlled) / restError, 0.0, 1.0);
+            positionKpEffective *= restScale + (1.0 - restScale) * x;
+        }
         const double positionWithoutIntegral =
-            m_cfg.cascade.positionKp * positionError +
+            positionKpEffective * positionErrorControlled +
             m_cfg.cascade.positionKd * positionDerivative;
         m_positionIntegral = detail::clampingIntegratorStep(
-            m_positionIntegral, positionError, positionKiEffective, dt,
+            m_positionIntegral, positionErrorControlled, positionKiEffective, dt,
             m_cfg.cascade.positionIntegratorLimit,
             positionWithoutIntegral,
             -velocityDemandLimit, velocityDemandLimit,
@@ -525,6 +556,14 @@ private:
                 m_internalVelocityFeedforward;
 
         const double velocityError = velocityDemand - m_velocityMeasured;
+        const double restIntegratorDeadband =
+            std::abs(m_cfg.cascade.velocityIntegratorRestDeadband);
+        const double velocityErrorForIntegral =
+            (restIntegratorDeadband > 0.0 &&
+             std::abs(velocityDemand) < restIntegratorDeadband &&
+             std::abs(m_velocityMeasured) < restIntegratorDeadband)
+                ? 0.0
+                : velocityError;
         const double velocityDerivative = derivativeStep(
             velocityError, &m_previousVelocityError,
             &m_haveVelocityDerivative, &m_velocityDerivative,
@@ -542,7 +581,7 @@ private:
             m_cfg.cascade.velocityKp * velocityError +
             m_cfg.cascade.velocityKd * velocityDerivative;
         m_velocityIntegral = detail::clampingIntegratorStep(
-            m_velocityIntegral, velocityError, velocityKiEffective, dt,
+            m_velocityIntegral, velocityErrorForIntegral, velocityKiEffective, dt,
             m_cfg.cascade.velocityIntegratorLimit,
             velocityWithoutIntegral,
             feedbackLow, feedbackHigh,
