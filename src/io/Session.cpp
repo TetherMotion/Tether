@@ -140,7 +140,13 @@ std::string Session::clientVersion() const {
 
 void Session::run() {
     running_ = true;
-    workerThreadId_ = std::this_thread::get_id();
+    // Mark this thread as a session worker for the loop's lifetime only —
+    // the flag must not leak into unrelated work when the thread is
+    // reused after run() returns (thread pools, test fixtures).
+    struct WorkerMark {
+        ~WorkerMark() { detail::sessionWorkerActive = false; }
+    } workerMark;
+    detail::sessionWorkerActive = true;
 
 #if TETHER_IO_CATALOG_NOTIFY_ENABLED
     // Register for catalog change notifications

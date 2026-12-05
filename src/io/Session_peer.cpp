@@ -289,7 +289,7 @@ bool Session::sendRaw(const uint8_t* data, size_t len) {
     if (len >= 1 && schemaCommitted_ &&
         (negotiatedFeatures_ & ENCODING_FEATURE_REQUEST_CORRELATION) &&
         isCorrelatedResponseType(data[0])) {
-        const uint64_t id = (std::this_thread::get_id() == workerThreadId_)
+        const uint64_t id = detail::sessionWorkerActive
                             ? currentRequestId_ : 0;
         if (txCorBuf_.size() < len + 8) txCorBuf_.resize(len + 8);
         txCorBuf_[0] = data[0];

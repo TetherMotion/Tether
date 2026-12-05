@@ -53,6 +53,17 @@
 
 namespace tether { namespace io {
 
+namespace detail {
+/**Set while a thread executes Session::run().  Replaces a racy
+ * std::thread::id member comparison: publishing the worker's thread id at
+ * loop entry races application threads that callPeer() before/concurrent
+ * with run() starting (formally UB).  thread_local has no cross-thread
+ * publication problem at all, and one thread can only block inside one
+ * session's run() at a time. */
+inline thread_local bool sessionWorkerActive = false;
+} // namespace detail
+
+
 #if !TETHER_IO_DATALOG_ENABLED
 class DatalogRecorder; /**< Forward decl for the gated ctor param. */
 #endif
@@ -620,7 +631,9 @@ private:
 
     // ==== V6 schema negotiation state ====
     bool schemaHelloReceived_ = false;
-    bool schemaCommitted_ = false;
+    /**Atomic: written by the worker thread in handleSchemaCommit, read by
+     * sendRaw() which may run on application threads (callPeer). */
+    std::atomic<bool> schemaCommitted_{false};
     SchemaEpoch schemaEpoch_ = 0;
     /**Negotiated encoding_features intersection from the V6 hello.
      * Atomic: written once by the worker during the hello, read by
@@ -632,12 +645,10 @@ private:
      * Request id of the in-flight dispatch on the worker thread, 0
      * outside request handling.  Written only by the worker in
      * onMessage(); sendRaw() reads it only when running on the worker
-     * (workerThreadId_), so response frames sent synchronously from a
-     * handler echo the id while any other send gets id 0.
+     * (detail::sessionWorkerActive), so response frames sent synchronously
+     * from a handler echo the id while any other send gets id 0.
      */
     uint64_t currentRequestId_ = 0;
-    /**Thread running run(); captured at loop entry. */
-    std::thread::id workerThreadId_{};
     /**Scratch for correlation-id insertion in sendRaw() (sendMutex_). */
     std::vector<uint8_t> txCorBuf_;
 
