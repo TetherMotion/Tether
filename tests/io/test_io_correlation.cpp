@@ -297,3 +297,46 @@ TEST_F(CorrelationTest, CorrelatedOrphanErrorGoesToAsyncHook) {
     }
     EXPECT_GE(asyncErrors.load(), 1);
 }
+
+TEST_F(CorrelationTest, StreamIntervalUsNegotiatedByDefault) {
+    auto client = makeClient();
+    ASSERT_TRUE(client->isConnected());
+    EXPECT_NE(client->negotiatedFeatures() & ENCODING_FEATURE_STREAM_INTERVAL_US, 0U);
+
+    // 200 us cadence — sub-millisecond, only expressible via the tag bit.
+    auto result = client->configureStreamUs({2}, 200);
+    ASSERT_TRUE(result.has_value()) << "us intervals must work when negotiated";
+}
+
+TEST_F(CorrelationTest, StreamIntervalUsFailsWhenNotNegotiated) {
+    // Simulate a pre-extension server: force a feature set without the
+    // microsecond bit.  configureStreamUs must fail explicitly rather than
+    // letting the server misread the tagged value as a ~24-day interval.
+    auto client = makeClient(ENCODING_FEATURE_TYPED_DESCRIPTORS |
+                             ENCODING_FEATURE_REQUEST_CORRELATION);
+    ASSERT_TRUE(client->isConnected());
+    ASSERT_EQ(client->negotiatedFeatures() & ENCODING_FEATURE_STREAM_INTERVAL_US, 0U);
+
+    auto result = client->configureStreamUs({2}, 200);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error().code, ErrorCode::FeatureNotSupported);
+
+    // The millisecond path is unaffected.
+    auto msResult = client->configureStream({2}, 1);
+    EXPECT_TRUE(msResult.has_value());
+}
+
+TEST_F(CorrelationTest, StreamIntervalRejectsHighBitValues) {
+    auto client = makeClient();
+    ASSERT_TRUE(client->isConnected());
+
+    // Values occupying bit 31 collide with the microsecond tag on the wire
+    // and must be rejected client-side in both variants.
+    auto ms = client->configureStream({2}, 0x80000000u);
+    ASSERT_FALSE(ms.has_value());
+    EXPECT_EQ(ms.error().code, ErrorCode::InvalidMessage);
+
+    auto us = client->configureStreamUs({2}, 0x80000000u);
+    ASSERT_FALSE(us.has_value());
+    EXPECT_EQ(us.error().code, ErrorCode::InvalidMessage);
+}

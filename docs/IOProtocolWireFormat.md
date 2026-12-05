@@ -80,6 +80,7 @@ intersection (bits supported by both sides). Defined bits:
 |----:|---|
 | `0x01` | `ENCODING_FEATURE_TYPED_DESCRIPTORS` — catalog descriptors, stream layout entries, and snapshot values carry the entry-type union (`type_tag`/`schema_slot`/`value_type`/`element_type`/`value_size`/`max_value_size`) instead of a bare `schema_slot`. |
 | `0x02` | `ENCODING_FEATURE_REQUEST_CORRELATION` — every request type classified below carries a little-endian `request_id U64` directly after the type byte, and the matching response echoes it at the same position. Enables response demultiplexing: concurrent requests may be in flight and receivers can route responses without positional matching. |
+| `0x04` | `ENCODING_FEATURE_STREAM_INTERVAL_US` — `ConfigureStreamReq` interval values with bit 31 set are interpreted as microseconds (`interval & 0x7fffffff`); plain values remain milliseconds. A client must only emit the tagged form when this bit was negotiated — a pre-extension server would misread it as a huge millisecond interval (~24 days for 100 us) and the stream would silently never fire. Consequently neither plain millisecond values nor tagged microsecond values may occupy bit 31 themselves. |
 
 When the bit is not negotiated (e.g. a peer that pre-dates the feature
 sends `encoding_features = 0`), all descriptor forms fall back to the

@@ -1098,6 +1098,15 @@ TetherIOClient::configureStreamUs(const std::vector<uint64_t>& entryIds,
                                   uint32_t skipCount,
                                   uint8_t triggerMode,
                                   uint64_t triggerEntryId) {
+    if (!(negotiatedFeatures_ & ENCODING_FEATURE_STREAM_INTERVAL_US)) {
+        // Fail explicitly rather than letting a pre-extension server
+        // misread the high-bit tagged value as a ~24-day millisecond
+        // interval (a stream that silently never fires).
+        return std::unexpected(makeError(ErrorCode::FeatureNotSupported,
+            "microsecond stream intervals not negotiated "
+            "(ENCODING_FEATURE_STREAM_INTERVAL_US) — use configureStream() "
+            "against pre-extension servers"));
+    }
     return configureStreamWire(entryIds, intervalUs, true, chunkSize, skipCount,
                                triggerMode, triggerEntryId);
 }
@@ -1110,7 +1119,12 @@ TetherIOClient::configureStreamWire(const std::vector<uint64_t>& entryIds,
                                 uint32_t skipCount,
                                 uint8_t triggerMode,
                                 uint64_t triggerEntryId) {
-    const uint32_t intervalMs = interval; (void)intervalMs;
+    // The high bit is the microsecond tag on the wire, so neither plain
+    // millisecond values nor tagged microseconds may occupy it.
+    if (interval & 0x80000000u) {
+        return std::unexpected(makeError(ErrorCode::InvalidMessage,
+            "stream interval out of range (must be < 2^31)"));
+    }
     size_t cap = 1 + 1 + 4 + 4 + 4 + 8 + 4 + entryIds.size() * 8 + 4;
     ClientBufWriter w(cap);
     w.putU8(static_cast<uint8_t>(MessageType::ConfigureStream));

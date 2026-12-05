@@ -35,9 +35,22 @@ inline constexpr uint32_t ENCODING_FEATURE_TYPED_DESCRIPTORS = 0x01;
  */
 inline constexpr uint32_t ENCODING_FEATURE_REQUEST_CORRELATION = 0x02;
 
+/**
+ * Microsecond-resolution stream intervals: when negotiated,
+ * ConfigureStreamReq interval values with the high bit set are
+ * interpreted as microseconds (`interval & 0x7fffffff`); plain values
+ * remain milliseconds.  The high-bit encoding itself is backwards
+ * compatible on the wire (pre-extension peers never produce it), but a
+ * client must only emit it when the server advertised this bit —
+ * otherwise the server misreads the value as a huge millisecond
+ * interval and the stream effectively stalls without any error.
+ */
+inline constexpr uint32_t ENCODING_FEATURE_STREAM_INTERVAL_US = 0x04;
+
 /**All encoding feature bits this implementation supports. */
 inline constexpr uint32_t ENCODING_FEATURE_ALL =
-    ENCODING_FEATURE_TYPED_DESCRIPTORS | ENCODING_FEATURE_REQUEST_CORRELATION;
+    ENCODING_FEATURE_TYPED_DESCRIPTORS | ENCODING_FEATURE_REQUEST_CORRELATION |
+    ENCODING_FEATURE_STREAM_INTERVAL_US;
 
 enum class SchemaRejectCode : uint8_t {
     UnsupportedVersion = 1,

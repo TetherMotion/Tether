@@ -505,10 +505,11 @@ public:
     /**
      * Microsecond-resolution variant of configureStream() for streaming
      * cadences below 1 ms (e.g. 100 us for 10 kHz state streaming).
-     * Encoded on the wire with the interval high bit set; pre-extension
-     * servers interpret the value as a huge millisecond interval (visible
-     * slowdown, no corruption), so only use it against servers that carry
-     * the matching decode.
+     * Encoded on the wire with the interval high bit set.  Fails with
+     * FeatureNotSupported unless the server negotiated
+     * ENCODING_FEATURE_STREAM_INTERVAL_US — a pre-extension server would
+     * otherwise misread the tagged value as a huge millisecond interval
+     * and the stream would silently never fire.
      */
     std::expected<ConfigureStreamResult, ClientError>
     configureStreamUs(const std::vector<uint64_t>& entryIds,
