@@ -232,8 +232,16 @@ void Session::run() {
     streaming_ = false;
 #endif
 #if TETHER_IO_FUNCTIONS_ENABLED
-    sweepStop_.store(true, std::memory_order_relaxed);
-    invokeSweepCv_.notify_all();
+    // sweepStop_ + notify must be published under invokeMutex_: the sweep
+    // thread's indefinite cv wait re-checks its predicate while holding
+    // that mutex, so an unlocked notify can land in the window between the
+    // predicate check and the wait enqueue and be lost — leaving
+    // invokeSweepThread_.join() below blocked forever.
+    {
+        std::lock_guard<std::mutex> lock(invokeMutex_);
+        sweepStop_.store(true, std::memory_order_relaxed);
+        invokeSweepCv_.notify_all();
+    }
     if (invokeSweepThread_.joinable()) invokeSweepThread_.join();
     finishPendingInvokes();
 #endif

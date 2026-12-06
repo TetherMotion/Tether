@@ -29,13 +29,29 @@ public:
         return true;
     }
 
-    size_t receive(uint8_t* buf, size_t maxLen, uint32_t /*timeoutMs*/) override {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (rxData_.empty()) return 0;
-        size_t n = std::min(maxLen, rxData_.size());
-        std::memcpy(buf, rxData_.data(), n);
-        rxData_.erase(rxData_.begin(), rxData_.begin() + n);
-        return n;
+    size_t receive(uint8_t* buf, size_t maxLen, uint32_t timeoutMs) override {
+        // Honor timeoutMs like a real transport: returning instantly on
+        // empty rxData_ makes Session::run() busy-spin at 100% CPU for the
+        // whole test — under parallel sanitizer ctest runs that starvation
+        // is what flakes session tests into timeouts.
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::milliseconds(timeoutMs);
+        for (;;) {
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (!rxData_.empty()) {
+                    size_t n = std::min(maxLen, rxData_.size());
+                    std::memcpy(buf, rxData_.data(), n);
+                    rxData_.erase(rxData_.begin(), rxData_.begin() + n);
+                    return n;
+                }
+            }
+            if (timeoutMs == 0 || !connected_.load(std::memory_order_relaxed) ||
+                std::chrono::steady_clock::now() >= deadline) {
+                return 0;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
     }
 
     void close() override { connected_.store(false, std::memory_order_relaxed); }
