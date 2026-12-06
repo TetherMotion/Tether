@@ -750,12 +750,15 @@ jobs:
         export ASAN_OPTIONS=detect_leaks=1:halt_on_error=0
         # Exclude known-slow tests that exceed the per-test timeout under
         # sanitizers (see AGENTS.md): the ThermalIntegrationTest suite
-        # (~6 min each, documented slow) and the CertifiedCurvatureSampler
-        # brute-force fuzz (20x100k samples). The rest of the curvature
-        # sampler suite still runs.
+        # (~6 min each, documented slow), the CertifiedCurvatureSampler
+        # brute-force fuzz (20x100k samples), and the heaviest mesh
+        # stress/validation-pipeline tests (DelaunayMeshStress*Validate-
+        # AfterEveryInsertion* ~100 s and Validation*Pipeline* ~40 s even
+        # in an unsanitized Release build — minutes under ASAN/TSAN).
+        # The rest of the curvature sampler and mesh suites still run.
         .github/scripts/run_ctest.sh build-asan asan_all.log \
           --parallel $(nproc) \
-          -E "ThermalIntegrationTest|CertifiedBoundDominatesBruteForce"
+          -E "ThermalIntegrationTest|CertifiedBoundDominatesBruteForce|ValidateAfterEveryInsertionManySeeds|Validation2D.Pipeline|Validation2D.OverestimateIsBoundedCost|Validation3D.PipelineConvergesIn3D"
 
     # Coverage is collected from this ASAN run: one build+test pass
     # produces both sanitizer results and gcov data instead of a second
@@ -987,12 +990,15 @@ jobs:
         export TSAN_OPTIONS=halt_on_error=0
         # Exclude known-slow tests that exceed the per-test timeout under
         # sanitizers (see AGENTS.md): the ThermalIntegrationTest suite
-        # (~6 min each, documented slow) and the CertifiedCurvatureSampler
-        # brute-force fuzz (20x100k samples). The rest of the curvature
-        # sampler suite still runs.
+        # (~6 min each, documented slow), the CertifiedCurvatureSampler
+        # brute-force fuzz (20x100k samples), and the heaviest mesh
+        # stress/validation-pipeline tests (DelaunayMeshStress*Validate-
+        # AfterEveryInsertion* ~100 s and Validation*Pipeline* ~40 s even
+        # in an unsanitized Release build — minutes under ASAN/TSAN).
+        # The rest of the curvature sampler and mesh suites still run.
         .github/scripts/run_ctest.sh build-tsan tsan_all.log \
           --parallel $(nproc) \
-          -E "ThermalIntegrationTest|CertifiedBoundDominatesBruteForce"
+          -E "ThermalIntegrationTest|CertifiedBoundDominatesBruteForce|ValidateAfterEveryInsertionManySeeds|Validation2D.Pipeline|Validation2D.OverestimateIsBoundedCost|Validation3D.PipelineConvergesIn3D"
 
     - name: Upload test results to Codecov
       if: ${{ !cancelled() }}
