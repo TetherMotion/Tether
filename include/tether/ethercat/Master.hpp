@@ -359,7 +359,9 @@ public:
 
     /** Start master task using hardware-independent NetworkInterface.
      *  @param iface Wire interface (send/receive hooks) to use.
-     *  @param src_mac 6-byte source MAC address for outgoing frames. */
+     *  @param src_mac 6-byte source MAC address for outgoing frames.
+     *  @note Calling start() while the master is already running is a
+     *        no-op (a warning is logged); call stop() first to restart. */
     void start(const NetworkInterface& iface, const uint8_t src_mac[6]);
 
     /** Stop the master task and shut down all sub-systems. */
