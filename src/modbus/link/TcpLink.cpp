@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
+#include <mutex>
 
 #include <arpa/inet.h>
 #include <netdb.h>
@@ -32,6 +33,9 @@ TcpLink::TcpLink(int fd, std::string peer)
 TcpLink::~TcpLink() { close(); }
 
 Expected<void> TcpLink::open() {
+    // Unique lock: a concurrent close() must not observe (and leak) the
+    // half-opened socket, and I/O must not start on a closing link.
+    std::unique_lock lk(ioM_);
     if (fd_.load() >= 0) return {};
     const int sock = ::socket(AF_INET, SOCK_STREAM, 0);
     if (sock < 0) return err(sysErr("socket", errno));
@@ -76,8 +80,12 @@ Expected<void> TcpLink::open() {
 }
 
 void TcpLink::close() {
-    // Exchange first so concurrent readers/writers see "closed" immediately;
-    // shutdown() wakes any thread blocked in poll/recv on the old fd.
+    // Serialize against open() and in-flight read()/write(): the unique
+    // lock waits out any op inside poll()/recv()/send() on the fd, so
+    // ::close() can never recycle the descriptor under another thread
+    // (TSAN flags close-vs-recv; a recycled fd could silently redirect
+    // the I/O). Bounded by the ops' own poll timeouts.
+    std::unique_lock lk(ioM_);
     const int f = fd_.exchange(-1);
     if (f >= 0) { ::shutdown(f, SHUT_RDWR); ::close(f); }
 }
@@ -85,6 +93,7 @@ bool TcpLink::isOpen() const { return fd_.load() >= 0; }
 
 Expected<void> TcpLink::write(std::span<const uint8_t> bytes,
                               int timeoutMs) {
+    std::shared_lock lk(ioM_);
     const int fd = fd_.load();
     if (fd < 0) return err(ModbusError::transport("not open"));
     size_t off = 0;
@@ -112,6 +121,7 @@ Expected<void> TcpLink::write(std::span<const uint8_t> bytes,
 }
 
 Expected<size_t> TcpLink::read(std::span<uint8_t> buf, int timeoutMs) {
+    std::shared_lock lk(ioM_);
     const int fd = fd_.load();
     if (fd < 0) return err<size_t>(ModbusError::transport("not open"));
     pollfd pfd{fd, POLLIN, 0};
@@ -149,6 +159,7 @@ TcpListener::TcpListener(std::string bindHost, uint16_t port, int backlog,
 TcpListener::~TcpListener() { close(); }
 
 Expected<void> TcpListener::listen() {
+    std::unique_lock lk(ioM_);
     if (fd_.load() >= 0) return {};
     const int sock = ::socket(AF_INET, SOCK_STREAM, 0);
     if (sock < 0) return err(sysErr("socket", errno));
@@ -182,6 +193,7 @@ Expected<void> TcpListener::listen() {
 }
 
 Expected<std::unique_ptr<ILink>> TcpListener::accept(int timeoutMs) {
+    std::shared_lock lk(ioM_);
     const int fd = fd_.load();
     if (fd < 0)
         return err<std::unique_ptr<ILink>>(
@@ -209,6 +221,9 @@ Expected<std::unique_ptr<ILink>> TcpListener::accept(int timeoutMs) {
 }
 
 void TcpListener::close() {
+    // Same serialization as TcpLink::close() — ::close() must not run
+    // while accept() is inside poll()/accept() on the listen fd.
+    std::unique_lock lk(ioM_);
     const int f = fd_.exchange(-1);
     if (f >= 0) { ::shutdown(f, SHUT_RDWR); ::close(f); }
 }

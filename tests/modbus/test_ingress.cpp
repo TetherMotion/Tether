@@ -30,6 +30,11 @@ std::vector<uint8_t> rtuFrame(uint8_t unit, uint8_t fc,
     return f;
 }
 const RtuTiming kFast = RtuTiming::forParams(1000000, 10);
+// Slow-link timing for the dribble test: t3.5 ≈ 7.3 ms so the 500 µs
+// inter-byte ISR gaps survive sleep_for overshoot under ASAN/TSAN +
+// parallel-ctest load (kFast's 1.75 ms floor leaves only ~3.5x margin
+// and flaked CI).
+const RtuTiming kDribble = RtuTiming::forParams(4800, 10);
 } // namespace
 
 // ---------- ring mechanics ----------
@@ -103,7 +108,7 @@ TEST(IngressLink, DribbledRtuTransact) {
             txLog.insert(txLog.end(), b.begin(), b.end());
             return Expected<void>{};
         });
-    RtuChannel ch(std::move(link), kFast);
+    RtuChannel ch(std::move(link), kDribble);
     ASSERT_TRUE(ch.open().has_value());
 
     // "ISR": feed the response byte-by-byte with real wire gaps
