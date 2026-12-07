@@ -297,6 +297,7 @@ bool Session::bindRingSource() {
     if (!ringSources_ || collectPlan_.empty())
         return true;  // no sources registered / nothing streamable
 
+    bool covered_but_busy = false;
     for (IRingStreamSource* src : *ringSources_) {
         if (!src) continue;
         auto ids   = src->schemaEntryIds();
@@ -353,7 +354,13 @@ bool Session::bindRingSource() {
         }
         if (!all) continue;
 
-        if (!src->tryAcquire()) return false;  // schema matches but in use
+        // A server may offer a pool of equivalent sources so concurrent
+        // sessions can ring-stream the same schema. Skip busy ones and only
+        // report ResourceBusy when every covering source is owned.
+        if (!src->tryAcquire()) {
+            covered_but_busy = true;
+            continue;
+        }
         ringSource_ = src;
         ringProjection_ = std::move(projection);
         if (logFn_)
@@ -363,7 +370,10 @@ bool Session::bindRingSource() {
                    static_cast<unsigned long long>(src->dropped()));
         return true;
     }
-    return true;  // no source covers this configuration: fall back to polling
+    // No available source covers this configuration. When matching sources
+    // exist but are all owned by other sessions, report ResourceBusy;
+    // otherwise fall back to normal polling.
+    return !covered_but_busy;
 }
 
 /**
