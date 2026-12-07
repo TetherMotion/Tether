@@ -118,15 +118,16 @@ bool LogicalAddressManager::buildAddressMap(const PDO::SlaveConfig* configs,
     total_rxpdo_bytes_ = 0;
     total_txpdo_bytes_ = 0;
 
-    // Pass 1: compute total RxPDO size
+    // Pass 1: compute total RxPDO size.  Presence is keyed off the
+    // size totals finalizeMapping() rolled up — NOT the SM2/SM3 type
+    // fields: SII-driven terminals (Beckhoff digital terminals carry
+    // process data on SM0/SM1, multi-region devices on further
+    // channels) never set the legacy SM2/SM3 types, and gating on them
+    // silently drops such slaves from the logical map.
     for (uint16_t i = 0; i < slave_count; i++) {
         const auto& cfg = configs[i];
-        if (cfg.sm[2].type == PDO::SyncManagerType::ProcessOutput && cfg.rxpdo_size > 0) {
-            total_rxpdo_bytes_ += cfg.rxpdo_size;
-        }
-        if (cfg.sm[3].type == PDO::SyncManagerType::ProcessInput && cfg.txpdo_size > 0) {
-            total_txpdo_bytes_ += cfg.txpdo_size;
-        }
+        if (cfg.rxpdo_size > 0) total_rxpdo_bytes_ += cfg.rxpdo_size;
+        if (cfg.txpdo_size > 0) total_txpdo_bytes_ += cfg.txpdo_size;
     }
 
     // Pass 2: assign logical addresses — each slave's [RxPDO][TxPDO]
@@ -137,8 +138,8 @@ bool LogicalAddressManager::buildAddressMap(const PDO::SlaveConfig* configs,
     // already-programmed FMMU points at the wrong logical region.
     for (uint16_t i = 0; i < slave_count; i++) {
         const auto& cfg = configs[i];
-        bool has_rxpdo = (cfg.sm[2].type == PDO::SyncManagerType::ProcessOutput && cfg.rxpdo_size > 0);
-        bool has_txpdo = (cfg.sm[3].type == PDO::SyncManagerType::ProcessInput && cfg.txpdo_size > 0);
+        bool has_rxpdo = (cfg.rxpdo_size > 0);
+        bool has_txpdo = (cfg.txpdo_size > 0);
 
         if (!has_rxpdo && !has_txpdo) continue;
 
