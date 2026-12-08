@@ -57,6 +57,9 @@ jobs:
           gcc \
           libc6-dev \
           libboost-dev \
+          libboost-filesystem-dev \
+          libfmt-dev \
+          rapidjson-dev \
           make \
           ccache \
           lld \
@@ -189,6 +192,9 @@ jobs:
           gcc \
           libc6-dev \
           libboost-dev \
+          libboost-filesystem-dev \
+          libfmt-dev \
+          rapidjson-dev \
           make \
           ccache \
           lld \
@@ -321,6 +327,9 @@ jobs:
           gcc \
           libc6-dev \
           libboost-dev \
+          libboost-filesystem-dev \
+          libfmt-dev \
+          rapidjson-dev \
           make \
           ccache \
           lld \
@@ -1231,6 +1240,9 @@ jobs:
           mold \
           ninja-build \
           libboost-dev \
+          libboost-filesystem-dev \
+          libfmt-dev \
+          rapidjson-dev \
           python3
 
     # compile_commands.json drives clang-tidy; tests/examples off — the
