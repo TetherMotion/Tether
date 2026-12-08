@@ -48,10 +48,21 @@
 #include <string_view>
 #if TETHER_IO_FUNCTIONS_ENABLED
 #include <condition_variable>
-#include <thread>
 #endif
+#include <thread>
 
 namespace tether { namespace io {
+
+namespace detail {
+/**Set while a thread executes Session::run().  Replaces a racy
+ * std::thread::id member comparison: publishing the worker's thread id at
+ * loop entry races application threads that callPeer() before/concurrent
+ * with run() starting (formally UB).  thread_local has no cross-thread
+ * publication problem at all, and one thread can only block inside one
+ * session's run() at a time. */
+inline thread_local bool sessionWorkerActive = false;
+} // namespace detail
+
 
 #if !TETHER_IO_DATALOG_ENABLED
 class DatalogRecorder; /**< Forward decl for the gated ctor param. */
@@ -304,6 +315,34 @@ public:
      */
     machine::SessionIdentity identity() const;
 
+    // ---- Wire peer identification (ENCODING_FEATURE_IDENTIFICATION) ----
+
+    /**
+     * Self-declared identification strings this server sends in the
+     * ServerInfo push once a schema commit completes and the feature was
+     * negotiated.  Install before the session starts processing — Server
+     * applies it from ServerConfig right after construction.
+     * Informational only: self-declared by this server, not authenticated.
+     */
+    struct ServerIdentification {
+        std::string serverName;
+        std::string serverVersion;
+        std::string connectionType;  // e.g. "ethercat", "simulation"
+    };
+    void setServerIdentification(ServerIdentification id) {
+        std::lock_guard lock(identityMutex_);
+        serverIdent_ = std::move(id);
+    }
+
+    /**
+     * Self-declared identification the client sent in its ClientIdentify
+     * message (empty until received — and never sent by pre-feature or
+     * anonymous clients).  Informational display metadata for logging and
+     * dashboards; unlike identity() it is unauthenticated wire data.
+     */
+    std::string clientName() const;
+    std::string clientVersion() const;
+
 private:
     // ---- Message deframing ----
     void feedSlipData(const uint8_t* data, size_t len);
@@ -330,6 +369,7 @@ private:
     void handleClientHello(const uint8_t* body, size_t len);
     void handleSchemaRequest(const uint8_t* body, size_t len);
     void handleSchemaCommit(const uint8_t* body, size_t len);
+    void handleClientIdentify(const uint8_t* body, size_t len);
     void handleConfigureDatalogReq(const uint8_t* body, size_t len);
     void handleDatalogStatusReq();
     void handleConfigureThresholdReq(const uint8_t* body, size_t len);
@@ -551,10 +591,24 @@ private:
     uint64_t lastRingRowUs_ = 0;
     /**Bound source (owned elsewhere) while a ring-backed stream is active. */
     IRingStreamSource* ringSource_ = nullptr;
-    /**Per collectPlan_ slot: byte offset of the field inside a schema row. */
-    std::vector<uint32_t> ringFieldOffsets_;
-    /**Scratch for drained schema rows (sized to chunkSize_ * src rowSize). */
-    std::vector<uint8_t> ringScratch_;
+    /**
+     * Per collectPlan_ slot: how the matching ring-row field is projected
+     * onto the wire row.  Rows are walked field-by-field at drain time
+     * (wire row layout: fixed fields raw, variable fields varint-prefixed),
+     * so no constant-offset requirement exists for mixed rows.
+     */
+    struct RingProjection {
+        uint32_t fieldIndex = 0; /**< index into the source's schema fields */
+        enum Kind : uint8_t {
+            FixedCopy = 0, /**< fixed entry, fixed ring field: raw copy */
+            VarCopy   = 1, /**< variable entry, variable ring field:
+                                copy varint frame verbatim */
+            FixedToVar = 2, /**< variable entry, fixed-size ring field
+                                 (fixed-layout schema / maxValueSize
+                                 invariant): prepend constant varint prefix */
+        } kind = FixedCopy;
+    };
+    std::vector<RingProjection> ringProjection_;
 
     // ==== OnChange trigger state ====
     std::vector<uint8_t> lastTriggerValue_;
@@ -569,14 +623,34 @@ private:
     // ==== Session identity ====
     std::string sessionId_;
     machine::SessionIdentity identity_;
+
+    ServerIdentification serverIdent_;
+    std::string clientName_;
+    std::string clientVersion_;
     mutable std::mutex identityMutex_;
 
     // ==== V6 schema negotiation state ====
     bool schemaHelloReceived_ = false;
-    bool schemaCommitted_ = false;
+    /**Atomic: written by the worker thread in handleSchemaCommit, read by
+     * sendRaw() which may run on application threads (callPeer). */
+    std::atomic<bool> schemaCommitted_{false};
     SchemaEpoch schemaEpoch_ = 0;
-    /**Negotiated encoding_features intersection from the V6 hello. */
-    uint32_t negotiatedFeatures_ = 0;
+    /**Negotiated encoding_features intersection from the V6 hello.
+     * Atomic: written once by the worker during the hello, read by
+     * sendRaw() which may run on application threads (callPeer). */
+    std::atomic<uint32_t> negotiatedFeatures_{0};
+
+    // ==== Request correlation (ENCODING_FEATURE_REQUEST_CORRELATION) ====
+    /**
+     * Request id of the in-flight dispatch on the worker thread, 0
+     * outside request handling.  Written only by the worker in
+     * onMessage(); sendRaw() reads it only when running on the worker
+     * (detail::sessionWorkerActive), so response frames sent synchronously
+     * from a handler echo the id while any other send gets id 0.
+     */
+    uint64_t currentRequestId_ = 0;
+    /**Scratch for correlation-id insertion in sendRaw() (sendMutex_). */
+    std::vector<uint8_t> txCorBuf_;
 
 #if TETHER_IO_LOG_SUBSCRIPTIONS_ENABLED
     // ==== Log subscriptions ====

@@ -124,12 +124,29 @@ machine::SessionIdentity Session::identity() const {
     return identity_;
 }
 
+std::string Session::clientName() const {
+    std::lock_guard lock(identityMutex_);
+    return clientName_;
+}
+
+std::string Session::clientVersion() const {
+    std::lock_guard lock(identityMutex_);
+    return clientVersion_;
+}
+
 // --------------------------------------------------------------------------
 // Main event loop
 // --------------------------------------------------------------------------
 
 void Session::run() {
     running_ = true;
+    // Mark this thread as a session worker for the loop's lifetime only —
+    // the flag must not leak into unrelated work when the thread is
+    // reused after run() returns (thread pools, test fixtures).
+    struct WorkerMark {
+        ~WorkerMark() { detail::sessionWorkerActive = false; }
+    } workerMark;
+    detail::sessionWorkerActive = true;
 
 #if TETHER_IO_CATALOG_NOTIFY_ENABLED
     // Register for catalog change notifications
@@ -155,8 +172,12 @@ void Session::run() {
         }
 #endif
 
-        // Calculate timeout
+        // Calculate timeout.  timeoutUs is microsecond-resolution so
+        // sub-millisecond streaming cadences are not quantized up to 1 ms;
+        // timeoutMs stays for message-oriented transports (WS), which do
+        // not expose finer waits anyway.
         uint32_t timeoutMs;
+        uint32_t timeoutUs;
 #if TETHER_IO_STREAMING_ENABLED
         if (streaming_) {
             uint64_t now = nowUs();
@@ -166,15 +187,18 @@ void Session::run() {
                 handleStreamingCycle();
                 lastSampleTimeUs_ = now;
                 timeoutMs = 0;
+                timeoutUs = 0;
             } else {
                 uint64_t waitUs = targetUs - elapsed;
-                timeoutMs = static_cast<uint32_t>(waitUs / 1000);
+                timeoutUs = static_cast<uint32_t>(std::min<uint64_t>(waitUs, 500000));
+                timeoutMs = timeoutUs / 1000;
                 if (timeoutMs == 0) timeoutMs = 1;
             }
         } else
 #endif
         {
             timeoutMs = 500;
+            timeoutUs = 500000;
         }
 
         if (framing_ == Framing::None) {
@@ -192,7 +216,7 @@ void Session::run() {
         } else {
             // Byte-stream transport: SLIP deframing.
             uint8_t rxBuf[1024];
-            size_t r = transport_->receive(rxBuf, sizeof(rxBuf), timeoutMs);
+            size_t r = transport_->receiveUs(rxBuf, sizeof(rxBuf), timeoutUs);
             if (r == 0 && !transport_->isConnected()) {
                 log("Client disconnected");
                 break;
@@ -208,8 +232,16 @@ void Session::run() {
     streaming_ = false;
 #endif
 #if TETHER_IO_FUNCTIONS_ENABLED
-    sweepStop_.store(true, std::memory_order_relaxed);
-    invokeSweepCv_.notify_all();
+    // sweepStop_ + notify must be published under invokeMutex_: the sweep
+    // thread's indefinite cv wait re-checks its predicate while holding
+    // that mutex, so an unlocked notify can land in the window between the
+    // predicate check and the wait enqueue and be lost — leaving
+    // invokeSweepThread_.join() below blocked forever.
+    {
+        std::lock_guard<std::mutex> lock(invokeMutex_);
+        sweepStop_.store(true, std::memory_order_relaxed);
+        invokeSweepCv_.notify_all();
+    }
     if (invokeSweepThread_.joinable()) invokeSweepThread_.join();
     finishPendingInvokes();
 #endif
@@ -269,6 +301,30 @@ void Session::onMessage(const uint8_t* data, size_t len) {
     auto type = static_cast<MessageType>(data[0]);
     const uint8_t* body = data + 1;
     size_t bodyLen = len - 1;
+
+    // Request correlation: when negotiated, correlated request types carry
+    // a u64 id right after the type byte.  Strip it here so handlers keep
+    // their legacy body layouts; sendRaw() re-attaches it to every
+    // response sent synchronously from this dispatch.  The scope guard
+    // resets the context on every exit path.
+    struct RequestIdGuard {
+        uint64_t& ref;
+        ~RequestIdGuard() { ref = 0; }
+    } requestIdGuard{currentRequestId_};
+    if ((negotiatedFeatures_ & ENCODING_FEATURE_REQUEST_CORRELATION) &&
+        isCorrelatedRequestType(data[0])) {
+        if (bodyLen < 8) {
+            sendError(ErrorCode::InvalidMessage, "Correlated request too short");
+            return;
+        }
+        uint64_t id = 0;
+        for (int i = 0; i < 8; ++i) {
+            id |= static_cast<uint64_t>(body[i]) << (i * 8);
+        }
+        currentRequestId_ = id;
+        body += 8;
+        bodyLen -= 8;
+    }
 
     if (!schemaCommitted_ && type != MessageType::ClientHello &&
         type != MessageType::SchemaRequest && type != MessageType::SchemaDefinition &&
@@ -334,6 +390,7 @@ void Session::onMessage(const uint8_t* data, size_t len) {
         case MessageType::ClientHello:         handleClientHello(body, bodyLen); break;
         case MessageType::SchemaRequest:       handleSchemaRequest(body, bodyLen); break;
         case MessageType::SchemaCommit:        handleSchemaCommit(body, bodyLen); break;
+        case MessageType::ClientIdentify:      handleClientIdentify(body, bodyLen); break;
         case MessageType::ConfigureDatalogReq: handleConfigureDatalogReq(body, bodyLen); break;
         case MessageType::DatalogStatusReq:    handleDatalogStatusReq(); break;
         case MessageType::ConfigureThresholdReq: handleConfigureThresholdReq(body, bodyLen); break;
@@ -371,8 +428,7 @@ void Session::handleClientHello(const uint8_t* body, size_t len) {
     ServerHelloV6 response;
     response.selectedVersion = SCHEMA_PROTOCOL_VERSION;
     // Negotiate encoding features: echo only the bits both sides support.
-    negotiatedFeatures_ = hello.encodingFeatures &
-                          ENCODING_FEATURE_TYPED_DESCRIPTORS;
+    negotiatedFeatures_ = hello.encodingFeatures & ENCODING_FEATURE_ALL;
     response.encodingFeatures = negotiatedFeatures_;
 #if TETHER_IO_SCHEMA_ENABLED
     response.epoch = schemaCatalog_ && schemaCatalog_->epoch() != 0
@@ -463,6 +519,49 @@ void Session::handleSchemaCommit(const uint8_t* body, size_t len) {
         return;
     }
     schemaCommitted_ = true;
+
+    // Peer identification: announce this server once the schema commit
+    // completes.  Ordered after any bootstrap frames, the client picks it
+    // up as an unsolicited push on its first pump — exactly like a
+    // SchemaUpdate.  Sent only when negotiated, so pre-feature clients
+    // never see the frame.
+    if (negotiatedFeatures_ & ENCODING_FEATURE_IDENTIFICATION) {
+        ServerIdentification ident;
+        {
+            std::lock_guard lock(identityMutex_);
+            ident = serverIdent_;
+        }
+        size_t cap = 1 + 2 + ident.serverName.size()
+                       + 2 + ident.serverVersion.size()
+                       + 2 + ident.connectionType.size();
+        std::vector<uint8_t> buf(cap);
+        BufWriter w(buf.data(), buf.size());
+        w.putU8(static_cast<uint8_t>(MessageType::ServerInfo));
+        w.putStr16(ident.serverName.data(), ident.serverName.size());
+        w.putStr16(ident.serverVersion.data(), ident.serverVersion.size());
+        w.putStr16(ident.connectionType.data(), ident.connectionType.size());
+        if (w.ok()) sendRaw(buf.data(), w.pos);
+    }
+}
+
+void Session::handleClientIdentify(const uint8_t* body, size_t len) {
+    BufReader reader(body, len);
+    uint16_t nameLen = reader.getU16();
+    const uint8_t* nameBytes = reader.getBytes(nameLen);
+    uint16_t versionLen = reader.getU16();
+    const uint8_t* versionBytes = reader.getBytes(versionLen);
+    if (!reader.ok()) return;
+    std::string name(reinterpret_cast<const char*>(nameBytes), nameLen);
+    std::string version(reinterpret_cast<const char*>(versionBytes), versionLen);
+    {
+        std::lock_guard lock(identityMutex_);
+        clientName_ = name;
+        clientVersion_ = version;
+    }
+    if (logFn_ && !name.empty()) {
+        logFn_("TetherIO", "Client identified as '%s' (%s)",
+               name.c_str(), version.c_str());
+    }
 }
 
 // --------------------------------------------------------------------------

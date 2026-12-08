@@ -226,8 +226,7 @@ TEST(LatestSignal, ProduceUpdatesLatestWhenRingInactive) {
     const uint8_t row[4] = {1, 2, 3, 4};
     EXPECT_TRUE(sig.produce(100, row, 4));
     // Ring inactive (no start()) — nothing drains…
-    uint8_t dst[128];
-    EXPECT_EQ(sig.source().drainRows(dst, 8), 0u);
+    EXPECT_EQ(sig.source().drainRows([](const uint8_t*, size_t) {}, 8), 0u);
     // …but latest is updated for polled reads.
     uint8_t snap[8];
     EXPECT_EQ(sig.readLatest(snap, sizeof(snap)), 4u);
@@ -243,12 +242,15 @@ TEST(LatestSignal, StreamedRowsCarryTimestamp) {
     sig.produce(111, a, 4);
     sig.produce(222, b, 4);
 
-    std::vector<uint8_t> buf(2 * sizeof(LatestSignal<64>::Row));
-    const size_t rows = sig.source().drainRows(buf.data(), 2);
+    std::vector<std::vector<uint8_t>> drained;
+    const size_t rows = sig.source().drainRows(
+        [&](const uint8_t* row, size_t len) {
+            drained.emplace_back(row, row + len);
+        }, 2);
     ASSERT_EQ(rows, 2u);
-    const auto* r0 = reinterpret_cast<const LatestSignal<64>::Row*>(buf.data());
-    const auto* r1 = reinterpret_cast<const LatestSignal<64>::Row*>(
-        buf.data() + sizeof(LatestSignal<64>::Row));
+    ASSERT_EQ(drained.size(), 2u);
+    const auto* r0 = reinterpret_cast<const LatestSignal<64>::Row*>(drained[0].data());
+    const auto* r1 = reinterpret_cast<const LatestSignal<64>::Row*>(drained[1].data());
     EXPECT_EQ(r0->tsUs, 111u);
     EXPECT_EQ(r1->tsUs, 222u);
     EXPECT_EQ(std::memcmp(r0->payload.data(), a, 4), 0);
@@ -304,10 +306,19 @@ TEST(LatestSignal, ConcurrentProducerAndReader) {
     LatestSignal<128> sig;
     std::atomic<bool> stop{false};
     std::atomic<size_t> reads{0};
+    std::atomic<bool> readerStarted{false};
     std::thread reader([&] {
         uint8_t buf[128];
+        // One guaranteed read before signaling startup: the produce loop
+        // is microseconds-fast while the ring is inactive, so a thread
+        // that is only scheduled after stop was set would otherwise make
+        // the test race itself.
+        sig.readLatest(buf, sizeof(buf));
+        ++reads;
+        readerStarted.store(true);
         while (!stop.load()) { sig.readLatest(buf, sizeof(buf)); ++reads; }
     });
+    while (!readerStarted.load()) std::this_thread::yield();
     uint8_t row[32] = {};
     for (int i = 0; i < 5000; ++i) {
         row[0] = static_cast<uint8_t>(i);

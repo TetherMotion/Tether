@@ -24,6 +24,45 @@ inline constexpr uint8_t SCHEMA_PROTOCOL_VERSION = 6;
  */
 inline constexpr uint32_t ENCODING_FEATURE_TYPED_DESCRIPTORS = 0x01;
 
+/**
+ * Request/response correlation: when negotiated, every request type
+ * classified by isCorrelatedRequestType() carries a little-endian u64
+ * request id directly after the type byte and the matching response
+ * (including Error; id 0 = unsolicited) echoes it at the same position.
+ * InvokeEx already carries its id there natively.  This is a wire-visible
+ * encoding change gated on the negotiated intersection, so mixed peers
+ * keep the legacy V6 layout byte-identically.  Protocol version stays 6.
+ */
+inline constexpr uint32_t ENCODING_FEATURE_REQUEST_CORRELATION = 0x02;
+
+/**
+ * Microsecond-resolution stream intervals: when negotiated,
+ * ConfigureStreamReq interval values with the high bit set are
+ * interpreted as microseconds (`interval & 0x7fffffff`); plain values
+ * remain milliseconds.  The high-bit encoding itself is backwards
+ * compatible on the wire (pre-extension peers never produce it), but a
+ * client must only emit it when the server advertised this bit —
+ * otherwise the server misreads the value as a huge millisecond
+ * interval and the stream effectively stalls without any error.
+ */
+inline constexpr uint32_t ENCODING_FEATURE_STREAM_INTERVAL_US = 0x04;
+
+/**
+ * Peer identification: when negotiated, the client sends a ClientIdentify
+ * message (self-declared name/version) right after SchemaCommit and the
+ * server sends a ServerInfo message (name/version/connection type) once
+ * the schema commit completes.  Both are fire-and-forget pushes carrying
+ * informational strings only — successors of the v5 FeatureExchange
+ * `server_name`/`connection_type` keys.  Gating on the negotiated bit
+ * means pre-extension peers never see these frames at all.
+ */
+inline constexpr uint32_t ENCODING_FEATURE_IDENTIFICATION = 0x08;
+
+/**All encoding feature bits this implementation supports. */
+inline constexpr uint32_t ENCODING_FEATURE_ALL =
+    ENCODING_FEATURE_TYPED_DESCRIPTORS | ENCODING_FEATURE_REQUEST_CORRELATION |
+    ENCODING_FEATURE_STREAM_INTERVAL_US | ENCODING_FEATURE_IDENTIFICATION;
+
 enum class SchemaRejectCode : uint8_t {
     UnsupportedVersion = 1,
     LimitMismatch = 2,

@@ -1093,17 +1093,31 @@ dies with `SIGKILL`.  This mode is cgroup-v2-only; strict cgroup-v1 backend
 selection is a direct-privilege path.  It is narrower than root or direct DAC
 override, but still not a complete same-user sandbox.
 
-`examples/cpu_isolation_test.cpp` builds the Linux-only
+`tools/cpu_isolation_test.cpp` builds the Linux-only
 `cpu_isolation_test` executable.  It performs the adversarial scheduler
 experiment directly: claim a CPU, pin a worker, start an independent
 external process that explicitly requests the same CPU, count the CPUs on
 which both tasks actually execute, and measure worker throughput before,
-during, and after contention.  With `--isolate-siblings` the adversary
-rotates through the primary CPU and every reserved hyperthread sibling.
-It reports backend selection, cgroup membership, readback state, automatic
-IRQ steering state, and post-release cleanup.  Exit status 0 means the
-external noise process executed zero times on the claimed CPU/reservation
-group; status 2 means interference or no hard isolation.  Typical use:
+during, and after contention.  The external process runs separate
+CPU-load and memory-bandwidth proofs, each at 0%, 50% and 100% generated
+load; the memory-bandwidth mode ping-pongs large buffers with non-temporal
+stores to pressure CPU-to-DRAM bandwidth while using little CPU.  Independent
+of throughput, each load phase additionally switches the worker into the same
+cyclic realtime loop primitives as the production execution path
+(`Platform::createDeadlineTimer()` absolute-deadline sleeps, optionally
+`createHybridDeadlineTimer()` with `--cyclic-spin-us`) and measures wake
+latency plus period jitter at 1 kHz, 4 kHz and 10 kHz under the
+`RealtimeJitterMonitor` criteria (warning = 50% of period, critical = 200%);
+`--cyclic-ms` sizes each window (500 ms default, `--no-cyclic` disables).
+With
+`--isolate-siblings` the adversary rotates through the primary CPU and
+every reserved hyperthread sibling.  It reports backend selection, cgroup
+membership, readback state, automatic IRQ steering state, per-phase CPU
+placement/throughput metrics, cyclic latency/jitter statistics, and
+post-release cleanup.  Exit status 0
+means the external noise process executed zero times on the claimed
+CPU/reservation group; status 2 means interference or no hard isolation.
+Typical use:
 
 ```bash
 # automatic backend (v2 preferred, v1 fallback), exact CPU, direct mode
@@ -1118,6 +1132,9 @@ runec-cpuisolate ./build/bin/cpu_isolation_test --cpu 7 --isolate-siblings
 
 # compare affinity-only degradation without needing privileges
 ./build/bin/cpu_isolation_test --cpu 7 --no-cpuset --report-only
+
+# run only the memory-bandwidth proof (CPU-to-DRAM pressure)
+./build/bin/cpu_isolation_test --cpu 7 --mode memory --no-cpuset --report-only
 
 # force/validate one backend
 runec-cpuisolate ./build/bin/cpu_isolation_test --cpu 7 --backend v2

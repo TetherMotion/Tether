@@ -668,6 +668,90 @@ so tests link it without ncurses; `tui.cpp` only compiles into the exe when
 `tether_terminal_ui` is present. See `tools/tether_io_client/README.md` for
 the full command surface and `IO-PLAN.md` for the design notes.
 
+### IO client concurrency + request correlation (`TetherIOClient`, feature bit `0x02`)
+
+`TetherIOClient` synchronisation is split by role — never hold a lock
+across a blocking transport wait:
+
+- `sendMutex_` serializes `transport_->send()` only (short sections) —
+  fire-and-forget writes never queue behind the pump.
+- The **receive token** (`rxMutex_`/`rxCv_` + owner thread id/depth) picks
+  the single transport consumer. Requesters have priority over the pump,
+  so a `request()` becomes the receiver within one in-progress pump wait
+  regardless of OS mutex fairness (the old recursive-mutex design starved
+  requesters for seconds). Reentrant per thread for nested dispatch.
+- **`ENCODING_FEATURE_REQUEST_CORRELATION` (`0x02`)**: when negotiated,
+  correlated `*Req` types carry `request_id U64` right after the type
+  byte; responses echo it (`Error` id 0 = unsolicited). InvokeEx is
+  natively correlated at the same position — excluded from strip/insert.
+  Fire-and-forget and the schema bootstrap family carry no id. Type
+  classification lives in `Protocol.hpp` (`isCorrelatedRequestType`/
+  `isCorrelatedResponseType`); wire rules in `docs/IOProtocolWireFormat.md`.
+- Client demux: responses route by id into `pending_` slots
+  (registered *before* send); frames are stripped back to legacy layout for
+  the parsers, InvokeExResp stays raw. Whoever pumps dispatches for all
+  slots (cooperative pumping) — concurrent requests work with no pump
+  thread at all. Orphaned responses (timed-out slots) go to
+  `asyncMessageCb` instead of being misdelivered positionally.
+- Server side is surgically contained: `onMessage` strips the id into
+  `currentRequestId_` (worker-thread dispatch context, RAII reset),
+  `sendRaw` inserts it into response frames when running on the worker —
+  handlers keep legacy layouts untouched. Insertion is gated on
+  `schemaCommitted_` so bootstrap parsing is unaffected.
+- cv-wait pitfall learned the hard way: waiters must NOT predicate-wait
+  on `slot.done` — the pump-duty handoff notification re-sleeps forever
+  because a response can't be done before somebody reads it. Use bounded
+  non-predicate slices and re-evaluate acquisition at the loop top.
+- Tests: `tests/io/test_io_correlation.cpp` (negotiation, legacy compat,
+  concurrent-without-pump, starvation regression in both modes, streaming
+  + requests). Constructor feature mask forces legacy mode for tests.
+
+### IO ring-buffered streaming (`RingStreamSource.hpp`, `SPSCByteRing.hpp`)
+
+Producer-driven streaming decouples sampling from the session thread —
+a cyclic task pushes rows, the session drains them in bulk. Key facts:
+
+- **The ring is server-internal only.** Wire stream rows are
+  self-delimiting (fixed entries raw, variable entries varint-prefixed)
+  and identical in ring/polled paths — ring support for variable rows
+  needed **no protocol change** (still v6) and no client change.
+- **Row layout = wire row layout**: u64 producer timestamp, then per
+  schema field raw bytes (`schemaFieldSizes()[j] != 0`) or a
+  varint-prefixed blob (size 0). The session walks rows field-by-field,
+  so fixed/variable fields may interleave — no constant-offset
+  requirement.
+- **Two source types** (`IRingStreamSource`):
+  `SpscRingStreamSource<Row,N>` — compile-time fixed struct rows,
+  static storage, zero-copy, the hard-realtime/Simulink path;
+  `VarRingStreamSource<N|0>` — variable rows on a byte ring, static
+  (`N` compile-time bytes, embedded, no heap) or dynamic (`0` =
+  runtime-sized heap). Producers write through `RingRowWriter`
+  (`timestamp()` first, `putFixed`/`putVar` in schema order);
+  `produce(maxRowBytes, fill)` aborts+counts rows that overflow the
+  reservation.
+- `SPSCByteRing` (in `tether/utils`) is the shared primitive: byte ring
+  with length-prefixed 4-aligned records, wrap sentinel, same
+  static/dynamic flavour split. `fill` returning 0 aborts the produce
+  (zero-length records unsupported).
+- **Binding projection kinds** (server `Session::bindRingSource`):
+  fixed entry + fixed field of exact size → raw copy; variable entry +
+  variable field → verbatim varint frame copy; variable entry + fixed
+  field whose size matches the entry's *fixed wire size* → constant
+  varint prefix prepended (`FixedToVar`). The fixed wire size comes
+  from `detail::fixedWireSizeOf()` when the entry is schema-typed and
+  fixed-layout (packed struct/fixed array — needs the session's
+  `SchemaCatalog`), else nonzero `maxValueSize`. This is what makes
+  Simulink invariant-size struct/array entries ringable without
+  touching the wire format.
+- The drain API is callback-based zero-copy
+  (`drainRows(RowSink, maxRows)`) — row memory is ring-owned and valid
+  only during the callback.
+
+Tests: `tests/io/test_io_ring_stream.cpp` (session end-to-end incl.
+variable rows + schema-fixed binding), `tests/utils/test_spsc_byte_ring.cpp`.
+Docs: `docs/IOProtocolStreaming.md` section "Ring-bound vs polled
+sampling".
+
 ## Code Conventions
 
 - C++23 (`-std=c++23`)

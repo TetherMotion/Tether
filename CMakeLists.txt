@@ -1072,6 +1072,21 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         CXX_STANDARD 23
         CXX_STANDARD_REQUIRED ON
     )
+
+    # Empirical scheduler-isolation proof test.  It uses Linux scheduler and
+    # cgroup interfaces directly and needs no EtherCAT master, but shares the
+    # production cyclic primitives (IDeadlineTimer + RealtimeJitterMonitor).
+    if(TARGET tether_common)
+        add_executable(cpu_isolation_test
+            tools/cpu_isolation_test.cpp
+            src/ethercat/RealtimeJitterMonitor.cpp
+        )
+        target_link_libraries(cpu_isolation_test PRIVATE tether_common)
+        set_target_properties(cpu_isolation_test PROPERTIES
+            CXX_STANDARD 20
+            CXX_STANDARD_REQUIRED ON
+        )
+    endif()
 endif()
 
 

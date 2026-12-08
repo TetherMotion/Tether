@@ -141,7 +141,7 @@ TEST(KlipperStandardCommandsExt, RegistersCommands) {
 
     // Check for core commands (exact format strings from StandardCommands.hpp)
     EXPECT_TRUE(dict.lookupCommand("get_clock").has_value());
-    EXPECT_TRUE(dict.lookupCommand("allocate_oids oid=%c").has_value());
+    EXPECT_TRUE(dict.lookupCommand("allocate_oids count=%c").has_value());
     EXPECT_TRUE(dict.lookupCommand("get_config").has_value());
     EXPECT_TRUE(dict.lookupCommand("get_status").has_value());
     EXPECT_TRUE(dict.lookupCommand("shutdown").has_value());
@@ -154,8 +154,8 @@ TEST(KlipperStandardCommandsExt, RegistersDigitalOut) {
     auto dict = cfg.build();
 
     EXPECT_TRUE(dict.lookupCommand("update_digital_out oid=%c value=%c").has_value());
-    EXPECT_TRUE(dict.lookupCommand("queue_digital_out oid=%c clock=%u value=%c").has_value());
-    EXPECT_TRUE(dict.lookupCommand("config_digital_out oid=%c pin=%u value=%c").has_value());
+    EXPECT_TRUE(dict.lookupCommand("queue_digital_out oid=%c clock=%u on_ticks=%u").has_value());
+    EXPECT_TRUE(dict.lookupCommand("config_digital_out oid=%c pin=%u value=%c default_value=%c max_duration=%u").has_value());
 }
 
 TEST(KlipperStandardCommandsExt, RegistersPWMOut) {
@@ -165,7 +165,8 @@ TEST(KlipperStandardCommandsExt, RegistersPWMOut) {
 
     EXPECT_TRUE(dict.lookupCommand("update_pwm_out oid=%c value=%hu").has_value());
     EXPECT_TRUE(dict.lookupCommand("queue_pwm_out oid=%c clock=%u value=%hu").has_value());
-    EXPECT_TRUE(dict.lookupCommand("config_pwm_out oid=%c pin=%u cycle_ticks=%u value=%hu").has_value());
+    EXPECT_TRUE(dict.lookupCommand("config_pwm_out oid=%c pin=%u cycle_ticks=%u value=%hu default_value=%hu max_duration=%u").has_value());
+    EXPECT_TRUE(dict.lookupCommand("set_digital_out_pwm_cycle oid=%c cycle_ticks=%u").has_value());
 }
 
 TEST(KlipperStandardCommandsExt, RegistersStepper) {
@@ -173,9 +174,10 @@ TEST(KlipperStandardCommandsExt, RegistersStepper) {
     withStandardCommands(cfg, 180000000);
     auto dict = cfg.build();
 
+    EXPECT_TRUE(dict.lookupCommand("stepper_get_position oid=%c").has_value());
     EXPECT_TRUE(dict.lookupCommand("queue_step oid=%c interval=%u count=%hu add=%hi").has_value());
     EXPECT_TRUE(dict.lookupCommand("set_next_step_dir oid=%c dir=%c").has_value());
-    EXPECT_TRUE(dict.lookupCommand("config_stepper oid=%c step_pin=%u dir_pin=%u invert_step=%c").has_value());
+    EXPECT_TRUE(dict.lookupCommand("config_stepper oid=%c step_pin=%c dir_pin=%c invert_step=%c step_pulse_ticks=%u").has_value());
     EXPECT_TRUE(dict.lookupCommand("reset_step_clock oid=%c clock=%u").has_value());
 }
 
@@ -184,10 +186,10 @@ TEST(KlipperStandardCommandsExt, RegistersEndstop) {
     withStandardCommands(cfg, 180000000);
     auto dict = cfg.build();
 
-    EXPECT_TRUE(dict.lookupCommand("endstop_query oid=%c").has_value());
-    EXPECT_TRUE(dict.lookupCommand("endstop_home oid=%c clock=%u sample_ticks=%u").has_value());
-    EXPECT_TRUE(dict.lookupCommand("config_endstop oid=%c pin=%u flags=%c").has_value());
-    EXPECT_TRUE(dict.lookupResponse("endstop_state oid=%c homed=%c").has_value());
+    EXPECT_TRUE(dict.lookupCommand("endstop_query_state oid=%c").has_value());
+    EXPECT_TRUE(dict.lookupCommand("endstop_home oid=%c clock=%u sample_ticks=%u sample_count=%c rest_ticks=%u pin_value=%c trsync_oid=%c trigger_reason=%c").has_value());
+    EXPECT_TRUE(dict.lookupCommand("config_endstop oid=%c pin=%c pull_up=%c").has_value());
+    EXPECT_TRUE(dict.lookupResponse("endstop_state oid=%c homing=%c next_clock=%u pin_value=%c").has_value());
 }
 
 TEST(KlipperStandardCommandsExt, RegistersTrsync) {
@@ -195,10 +197,10 @@ TEST(KlipperStandardCommandsExt, RegistersTrsync) {
     withStandardCommands(cfg, 180000000);
     auto dict = cfg.build();
 
-    EXPECT_TRUE(dict.lookupCommand("trsync_start oid=%c clock=%u duration=%u").has_value());
+    EXPECT_TRUE(dict.lookupCommand("trsync_start oid=%c report_clock=%u report_ticks=%u expire_reason=%c").has_value());
     EXPECT_TRUE(dict.lookupCommand("trsync_set_timeout oid=%c clock=%u").has_value());
     EXPECT_TRUE(dict.lookupCommand("config_trsync oid=%c").has_value());
-    EXPECT_TRUE(dict.lookupResponse("trsync_state oid=%c can_trigger=%c trigger_clock=%u").has_value());
+    EXPECT_TRUE(dict.lookupResponse("trsync_state oid=%c can_trigger=%c trigger_reason=%c clock=%u").has_value());
 }
 
 TEST(KlipperStandardCommandsExt, RegistersSpi) {
@@ -206,9 +208,11 @@ TEST(KlipperStandardCommandsExt, RegistersSpi) {
     withStandardCommands(cfg, 180000000);
     auto dict = cfg.build();
 
+    EXPECT_TRUE(dict.lookupCommand("config_spi oid=%c pin=%u cs_active_high=%c").has_value());
+    EXPECT_TRUE(dict.lookupCommand("config_spi_without_cs oid=%c").has_value());
+    EXPECT_TRUE(dict.lookupCommand("spi_set_bus oid=%c spi_bus=%u mode=%u rate=%u").has_value());
     EXPECT_TRUE(dict.lookupCommand("spi_transfer oid=%c data=%*s").has_value());
-    EXPECT_TRUE(dict.lookupCommand("config_spi oid=%c pin=%u spi_bus=%u mode=%c rate=%u").has_value());
-    EXPECT_TRUE(dict.lookupResponse("spi_response oid=%c response=%*s").has_value());
+    EXPECT_TRUE(dict.lookupResponse("spi_transfer_response oid=%c response=%*s").has_value());
 }
 
 TEST(KlipperStandardCommandsExt, RegistersI2c) {
@@ -216,10 +220,10 @@ TEST(KlipperStandardCommandsExt, RegistersI2c) {
     withStandardCommands(cfg, 180000000);
     auto dict = cfg.build();
 
-    EXPECT_TRUE(dict.lookupCommand("i2c_write oid=%c addr=%c write=%*s").has_value());
-    EXPECT_TRUE(dict.lookupCommand("i2c_read oid=%c addr=%c read_len=%u").has_value());
-    EXPECT_TRUE(dict.lookupCommand("config_i2c oid=%c sda_pin=%u scl_pin=%u rate=%u").has_value());
-    EXPECT_TRUE(dict.lookupResponse("i2c_response oid=%c response=%*s").has_value());
+    EXPECT_TRUE(dict.lookupCommand("config_i2c oid=%c").has_value());
+    EXPECT_TRUE(dict.lookupCommand("i2c_set_bus oid=%c i2c_bus=%u rate=%u address=%u").has_value());
+    EXPECT_TRUE(dict.lookupCommand("i2c_transfer oid=%c write=%*s read_len=%u").has_value());
+    EXPECT_TRUE(dict.lookupResponse("i2c_response oid=%c i2c_bus_status=%c response=%*s").has_value());
 }
 
 TEST(KlipperStandardCommandsExt, RegistersAnalogIn) {
@@ -228,8 +232,8 @@ TEST(KlipperStandardCommandsExt, RegistersAnalogIn) {
     auto dict = cfg.build();
 
     EXPECT_TRUE(dict.lookupCommand("config_analog_in oid=%c pin=%u").has_value());
-    EXPECT_TRUE(dict.lookupCommand("query_analog_in oid=%c").has_value());
-    EXPECT_TRUE(dict.lookupResponse("analog_in_result oid=%c value=%hu").has_value());
+    EXPECT_TRUE(dict.lookupCommand("query_analog_in oid=%c clock=%u sample_ticks=%u sample_count=%c rest_ticks=%u bytes_per_report=%c min_value=%hu max_value=%hu range_check_count=%c").has_value());
+    EXPECT_TRUE(dict.lookupResponse("analog_in_state oid=%c next_clock=%u values=%*s").has_value());
 }
 
 TEST(KlipperStandardCommandsExt, ClockFreqConstant) {
@@ -325,7 +329,7 @@ TEST(KlipperStandardCommandsExt, ResponseFormats) {
     // Check for response formats (exact strings from StandardCommands.hpp)
     EXPECT_TRUE(dict.lookupResponse("clock clock=%u").has_value());
     EXPECT_TRUE(dict.lookupResponse("identify_response offset=%u data=%.*s").has_value());
-    EXPECT_TRUE(dict.lookupResponse("config_result oid_count=%c config_crc=%u").has_value());
+    EXPECT_TRUE(dict.lookupResponse("config is_config=%c crc=%u is_shutdown=%c move_count=%hu").has_value());
     EXPECT_TRUE(dict.lookupResponse("status clock=%u status=%c").has_value());
 }
 

@@ -5,6 +5,7 @@
  *        best-effort semantics, and NoStream entry exclusion.
  */
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <atomic>
 #include <array>
 #include <chrono>
@@ -15,6 +16,8 @@
 
 #include "tether/io/Session.hpp"
 #include "tether/io/RingStreamSource.hpp"
+#include "tether/io/SchemaCatalog.hpp"
+#include "tether/io/SchemaDigest.hpp"
 #include "SLIPStream/Buffer.hpp"
 
 using namespace tether::io;
@@ -30,13 +33,29 @@ public:
         return true;
     }
 
-    size_t receive(uint8_t* buf, size_t maxLen, uint32_t /*timeoutMs*/) override {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (rxData_.empty()) return 0;
-        size_t n = std::min(maxLen, rxData_.size());
-        std::memcpy(buf, rxData_.data(), n);
-        rxData_.erase(rxData_.begin(), rxData_.begin() + n);
-        return n;
+    size_t receive(uint8_t* buf, size_t maxLen, uint32_t timeoutMs) override {
+        // Honor timeoutMs like a real transport: returning instantly on
+        // empty rxData_ makes Session::run() busy-spin at 100% CPU for the
+        // whole test — under parallel sanitizer ctest runs that starvation
+        // is what flakes session tests into timeouts.
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::milliseconds(timeoutMs);
+        for (;;) {
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (!rxData_.empty()) {
+                    size_t n = std::min(maxLen, rxData_.size());
+                    std::memcpy(buf, rxData_.data(), n);
+                    rxData_.erase(rxData_.begin(), rxData_.begin() + n);
+                    return n;
+                }
+            }
+            if (timeoutMs == 0 || !connected_.load(std::memory_order_relaxed) ||
+                std::chrono::steady_clock::now() >= deadline) {
+                return 0;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
     }
 
     void close() override { connected_.store(false, std::memory_order_relaxed); }
@@ -234,13 +253,17 @@ TEST_F(RingStreamTest, SourceProduceGateAndDrain) {
             r.field_c = static_cast<int8_t>(-i);
         }));
     }
-    std::vector<uint8_t> buf(4 * sizeof(TestRow));
-    EXPECT_EQ(src_->drainRows(buf.data(), 4), 4u);
-    const auto* rows = reinterpret_cast<const TestRow*>(buf.data());
+    std::vector<TestRow> rows;
+    EXPECT_EQ(src_->drainRows([&](const uint8_t* row, size_t) {
+        TestRow copy;
+        std::memcpy(&copy, row, sizeof(copy));
+        rows.push_back(copy);
+    }, 4), 4u);
+    ASSERT_EQ(rows.size(), 4u);
     EXPECT_EQ(rows[0].ts_us, 100u);
     EXPECT_EQ(rows[3].field_b, 30u);
     // Bounded drain leaves nothing behind.
-    EXPECT_EQ(src_->drainRows(buf.data(), 4), 0u);
+    EXPECT_EQ(src_->drainRows([](const uint8_t*, size_t) {}, 4), 0u);
     src_->stop();
     EXPECT_FALSE(src_->active());
 }
@@ -252,13 +275,19 @@ TEST_F(RingStreamTest, SourceCapacityOneIsBestEffort) {
     // Ring full: second row dropped, counted.
     EXPECT_FALSE(src.produce([](TestRow& r) { r.ts_us = 2; r.field_a = 2; }));
     EXPECT_EQ(src.dropped(), 1u);
-    uint8_t buf[sizeof(TestRow)];
-    EXPECT_EQ(src.drainRows(buf, 1), 1u);
-    EXPECT_EQ(reinterpret_cast<TestRow*>(buf)->ts_us, 1u);
+    auto drainOne = [&]() -> uint64_t {
+        uint64_t got = 0;
+        size_t n = src.drainRows([&](const uint8_t* row, size_t) {
+            TestRow copy;
+            std::memcpy(&copy, row, sizeof(copy));
+            got = copy.ts_us;
+        }, 1);
+        return n ? got : 0;
+    };
+    EXPECT_EQ(drainOne(), 1u);
     // After drain the producer can write again.
     EXPECT_TRUE(src.produce([](TestRow& r) { r.ts_us = 3; r.field_a = 3; }));
-    EXPECT_EQ(src.drainRows(buf, 1), 1u);
-    EXPECT_EQ(reinterpret_cast<TestRow*>(buf)->ts_us, 3u);
+    EXPECT_EQ(drainOne(), 3u);
     src.stop();
 }
 
@@ -418,4 +447,458 @@ TEST_F(RingStreamTest, NoStreamEntriesAreExcludedFromCollectPlan) {
     }
     EXPECT_TRUE(sawAck);
     EXPECT_EQ(resolved, 1u);               // only kIdA made it into the plan
+}
+
+// ---------------------------------------------------------------------------
+// VarRingStreamSource — variable-sized rows
+// ---------------------------------------------------------------------------
+
+TEST(VarRingStreamSourceTest, StaticProduceDrainRoundtrip) {
+    VarRingStreamSource<256> src({kIdB, kIdC}, {4, 0});
+    EXPECT_EQ(src.rowSize(), 0u);  // variable rows: no fixed stride
+    src.start();
+
+    const char* msg = "abc";
+    ASSERT_TRUE(src.produce(32, [&](RingRowWriter& w) {
+        w.timestamp(777);
+        uint32_t v = 42;
+        w.putFixed(&v, sizeof(v));
+        w.putVar(msg, 3);
+    }));
+
+    std::vector<uint8_t> row;
+    size_t rowLen = 0;
+    ASSERT_EQ(src.drainRows([&](const uint8_t* r, size_t len) {
+        row.assign(r, r + len);
+        rowLen = len;
+    }, 1), 1u);
+    // Layout: u64 ts + u32 fixed + varint(3) + "abc"
+    ASSERT_EQ(rowLen, 8 + 4 + 1 + 3);
+    uint64_t ts = 0;
+    std::memcpy(&ts, row.data(), 8);
+    EXPECT_EQ(ts, 777u);
+    uint32_t v = 0;
+    std::memcpy(&v, row.data() + 8, 4);
+    EXPECT_EQ(v, 42u);
+    EXPECT_EQ(row[12], 3);  // varint length prefix
+    EXPECT_EQ(std::memcmp(row.data() + 13, "abc", 3), 0);
+    src.stop();
+}
+
+TEST(VarRingStreamSourceTest, DynamicFlavourRoundtrip) {
+    VarRingStreamSource<0> src(1024);
+    src.setSchema({kIdC}, {0});
+    src.start();
+    ASSERT_TRUE(src.produce(32, [](RingRowWriter& w) {
+        w.timestamp(1);
+        const char* s = "dynamic";
+        w.putVar(s, 7);
+    }));
+    size_t len = 0;
+    EXPECT_EQ(src.drainRows([&](const uint8_t*, size_t l) { len = l; }, 1), 1u);
+    EXPECT_EQ(len, 8 + 1 + 7u);
+    src.stop();
+}
+
+TEST(VarRingStreamSourceTest, ProduceGatedWhileInactive) {
+    VarRingStreamSource<128> src({kIdB}, {4});
+    EXPECT_FALSE(src.produce(16, [](RingRowWriter& w) { w.timestamp(1); }));
+}
+
+TEST(VarRingStreamSourceTest, WriterOverflowAbortsAndCounts) {
+    VarRingStreamSource<128> src({kIdC}, {0});
+    src.start();
+    // Reserve 12 bytes: timestamp alone is 8, the var field does not fit.
+    EXPECT_FALSE(src.produce(12, [](RingRowWriter& w) {
+        w.timestamp(1);
+        const char* s = "toolong";
+        w.putVar(s, 7);
+    }));
+    EXPECT_EQ(src.dropped(), 1u);
+    // Nothing committed.
+    EXPECT_EQ(src.drainRows([](const uint8_t*, size_t) {}, 4), 0u);
+    src.stop();
+}
+
+TEST(VarRingStreamSourceTest, VariableRowSizesCoexist) {
+    VarRingStreamSource<256> src({kIdC}, {0});
+    src.start();
+    for (size_t len = 1; len <= 5; ++len) {
+        ASSERT_TRUE(src.produce(32, [&](RingRowWriter& w) {
+            w.timestamp(100 + len);
+            std::vector<uint8_t> payload(len, static_cast<uint8_t>(len));
+            w.putVar(payload.data(), len);
+        }));
+    }
+    std::vector<size_t> lens;
+    ASSERT_EQ(src.drainRows([&](const uint8_t*, size_t l) {
+        lens.push_back(l);
+    }, 8), 5u);
+    // varint(<=5) is 1 byte: row = 8 + 1 + len
+    for (size_t i = 0; i < 5; ++i)
+        EXPECT_EQ(lens[i], 8 + 1 + (i + 1));
+    src.stop();
+}
+
+// ---------------------------------------------------------------------------
+// Session-level: variable rows end-to-end
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// Registry entries for variable-row streaming: fixed u32 + variable string.
+constexpr uint64_t kIdStr = 0x4001;
+
+void addVariableEntries(Registry& registry) {
+    SignalEntry s;
+    s.id          = kIdStr;
+    s.name        = "test.str";
+    s.description = "variable string";
+    s.group       = "test";
+    s.valueType   = ValueType::String;
+    s.maxValueSize = 64;
+    s.varReadFn   = [](void* d, size_t maxLen) -> size_t {
+        const char* v = "polled";
+        const size_t n = std::min(maxLen, size_t(6));
+        std::memcpy(d, v, n);
+        return n;
+    };
+    registry.addSignal(std::move(s));
+}
+
+} // namespace
+
+TEST_F(RingStreamTest, SessionStreamsVariableRingRows) {
+    addVariableEntries(registry_);
+    VarRingStreamSource<1024> vsrc({kIdB, kIdStr}, {4, 0});
+    ringSources_.push_back(&vsrc);
+
+    auto transport = std::make_unique<MockTransport>();
+    MockTransport* tp = transport.get();
+
+    auto cfg = configureStreamMsg({kIdB, kIdStr}, /*intervalMs*/1, /*chunk*/2);
+    auto start = startStreamMsg();
+    injectV6Handshake(*tp);
+    tp->injectSlipMessage(cfg.data(), cfg.size());
+    tp->injectSlipMessage(start.data(), start.size());
+
+    auto session = std::make_unique<Session>(
+        std::move(transport), registry_, realNowUs, nullptr, nullptr,
+        nullptr, nullptr, nullptr, nullptr,
+        Framing::Slip, &ringSources_);
+    SessionRunner runner;
+    runner.session = session.get();
+    runner.thread = std::thread([&] { session->run(); });
+
+    for (int i = 0; i < 200 && !vsrc.active(); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    ASSERT_TRUE(vsrc.active());
+
+    // 3 rows with different string lengths -> variable-sized rows.
+    const char* strings[3] = {"hi", "hello", "x"};
+    for (int i = 0; i < 3; ++i) {
+        vsrc.produce(64, [&](RingRowWriter& w) {
+            w.timestamp(8000 + i);
+            uint32_t v = static_cast<uint32_t>(1000 + i);
+            w.putFixed(&v, sizeof(v));
+            w.putVar(strings[i], std::strlen(strings[i]));
+        });
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+
+    session->requestStop();
+    runner.thread.join();
+    runner.session = nullptr;
+
+    auto pkts = tp->drainTxPackets();
+    uint32_t totalRows = 0;
+    uint32_t expectedIdx = 0;
+    bool sawData = false;
+    for (auto& p : pkts) {
+        BufReader r(p.data(), p.size());
+        if (r.getU8() != static_cast<uint8_t>(MessageType::StreamData))
+            continue;
+        sawData = true;
+        r.getU32();  // specId
+        const uint32_t rows = r.getU32();
+        totalRows += rows;
+        for (uint32_t i = 0; i < rows; ++i) {
+            const uint64_t ts = r.getU64();
+            const uint32_t b  = r.getU32();
+            const uint32_t slen = r.getVarint();
+            std::string s;
+            for (uint32_t c = 0; c < slen; ++c)
+                s.push_back(static_cast<char>(r.getU8()));
+            EXPECT_EQ(ts, 8000u + expectedIdx);
+            EXPECT_EQ(b, 1000u + expectedIdx);
+            EXPECT_EQ(s, strings[expectedIdx]);
+            ++expectedIdx;
+        }
+    }
+    EXPECT_TRUE(sawData);
+    EXPECT_EQ(totalRows, 3u);
+    EXPECT_EQ(expectedIdx, 3u);
+}
+
+TEST_F(RingStreamTest, FixedRingFieldForVariableEntryGetsVarintPrefix) {
+    // The AS715N rx_image case: a Binary (variable-classed) entry whose
+    // payload size is invariant.  A fixed-size ring field matching
+    // maxValueSize binds, and the session prepends the constant varint
+    // prefix so the wire format is identical to the polled path.
+    constexpr uint64_t kIdImg = 0x5001;
+    SignalEntry img;
+    img.id          = kIdImg;
+    img.name        = "test.image";
+    img.description = "fixed-size binary image";
+    img.group       = "test";
+    img.valueType   = ValueType::Binary;
+    img.maxValueSize = 4;
+    img.varReadFn   = [](void* d, size_t maxLen) -> size_t {
+        if (maxLen < 4) return 0;
+        std::memcpy(d, "\xAA\xBB\xCC\xDD", 4);
+        return 4;
+    };
+    registry_.addSignal(std::move(img));
+
+    // Typed fixed-row source: ts + u16 a + 4-byte image blob.
+    struct __attribute__((packed)) ImgRow {
+        uint64_t ts_us;
+        uint16_t field_a;
+        uint8_t  image[4];
+    };
+    SpscRingStreamSource<ImgRow, 8> isrc({kIdA, kIdImg}, {2, 4});
+    ringSources_.push_back(&isrc);
+
+    auto transport = std::make_unique<MockTransport>();
+    MockTransport* tp = transport.get();
+
+    auto cfg = configureStreamMsg({kIdA, kIdImg}, /*intervalMs*/1, /*chunk*/2);
+    auto start = startStreamMsg();
+    injectV6Handshake(*tp);
+    tp->injectSlipMessage(cfg.data(), cfg.size());
+    tp->injectSlipMessage(start.data(), start.size());
+
+    auto session = std::make_unique<Session>(
+        std::move(transport), registry_, realNowUs, nullptr, nullptr,
+        nullptr, nullptr, nullptr, nullptr,
+        Framing::Slip, &ringSources_);
+    SessionRunner runner;
+    runner.session = session.get();
+    runner.thread = std::thread([&] { session->run(); });
+
+    for (int i = 0; i < 200 && !isrc.active(); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    ASSERT_TRUE(isrc.active());
+
+    for (int i = 0; i < 2; ++i) {
+        isrc.produce([&](ImgRow& r) {
+            r.ts_us   = 7000 + i;
+            r.field_a = static_cast<uint16_t>(50 + i);
+            r.image[0] = static_cast<uint8_t>(0x10 + i);
+            r.image[1] = 0x20;
+            r.image[2] = 0x30;
+            r.image[3] = 0x40;
+        });
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+
+    session->requestStop();
+    runner.thread.join();
+    runner.session = nullptr;
+
+    auto pkts = tp->drainTxPackets();
+    uint32_t totalRows = 0;
+    bool sawData = false;
+    for (auto& p : pkts) {
+        BufReader r(p.data(), p.size());
+        if (r.getU8() != static_cast<uint8_t>(MessageType::StreamData))
+            continue;
+        sawData = true;
+        r.getU32();
+        const uint32_t rows = r.getU32();
+        totalRows += rows;
+        for (uint32_t i = 0; i < rows; ++i) {
+            EXPECT_EQ(r.getU64(), 7000u + i);
+            EXPECT_EQ(r.getU16(), static_cast<uint16_t>(50 + i));
+            // Variable entry: varint length prefix + content, exactly like
+            // the polled wire format.
+            EXPECT_EQ(r.getVarint(), 4u);
+            EXPECT_EQ(r.getU8(), static_cast<uint8_t>(0x10 + i));
+            EXPECT_EQ(r.getU8(), 0x20);
+            EXPECT_EQ(r.getU8(), 0x30);
+            EXPECT_EQ(r.getU8(), 0x40);
+        }
+    }
+    EXPECT_TRUE(sawData);
+    EXPECT_EQ(totalRows, 2u);
+}
+
+TEST_F(RingStreamTest, SchemaFixedLayoutEntryBindsWithoutMaxValueSize) {
+#if TETHER_IO_SCHEMA_ENABLED
+    // Packed struct { F64, F64 } — fixed wire size 16 by schema, with NO
+    // maxValueSize hint on the entry: the binding must derive the size
+    // from fixedWireSizeOf() through the schema catalog.
+    SchemaGraph graph;
+    SchemaNode f64node;
+    f64node.key = {};
+    f64node.key[15] = 1;
+    f64node.kind = SchemaKind::Scalar;
+    f64node.scalarType = ValueType::F64;
+    f64node.name = "f64";
+    graph.nodes.push_back(f64node);
+
+    SchemaNode structNode;
+    structNode.key = {};
+    structNode.key[15] = 2;
+    structNode.kind = SchemaKind::Struct;
+    structNode.structEncoding = StructEncoding::Packed;
+    structNode.name = "pair";
+    for (uint32_t k = 1; k <= 2; ++k) {
+        SchemaField field;
+        field.key = k;
+        field.schema = f64node.ref();
+        field.name = "v" + std::to_string(k);
+        structNode.fields.push_back(field);
+    }
+    graph.nodes.push_back(structNode);
+    resolveSchemaDigests(graph);
+
+    SchemaCatalog catalog;
+    ASSERT_TRUE(catalog.install(graph, buildSchemaManifest(graph)));
+    const auto slot = catalog.slotForKey(structNode.key);
+    ASSERT_TRUE(slot.has_value());
+
+    constexpr uint64_t kIdPair = 0x6001;
+    SignalEntry pair;
+    pair.id          = kIdPair;
+    pair.name        = "test.pair";
+    pair.description = "schema-typed packed struct";
+    pair.group       = "test";
+    pair.valueType   = ValueType::Struct;   // variable-classed, no size hint
+    pair.maxValueSize = 0;
+    pair.schema      = structNode.ref();
+    pair.schemaSlot  = *slot;
+    registry_.addSignal(std::move(pair));
+
+    struct __attribute__((packed)) PairRow {
+        uint64_t ts_us;
+        double   v1;
+        double   v2;
+    };
+    SpscRingStreamSource<PairRow, 8> psrc({kIdPair}, {16});
+    ringSources_.push_back(&psrc);
+
+    auto transport = std::make_unique<MockTransport>();
+    MockTransport* tp = transport.get();
+
+    auto cfg = configureStreamMsg({kIdPair}, /*intervalMs*/1, /*chunk*/1);
+    auto start = startStreamMsg();
+    injectV6Handshake(*tp);
+    tp->injectSlipMessage(cfg.data(), cfg.size());
+    tp->injectSlipMessage(start.data(), start.size());
+
+    auto session = std::make_unique<Session>(
+        std::move(transport), registry_, realNowUs, nullptr, nullptr,
+        nullptr, nullptr, nullptr, nullptr,
+        Framing::Slip, &ringSources_, &catalog);
+    SessionRunner runner;
+    runner.session = session.get();
+    runner.thread = std::thread([&] { session->run(); });
+
+    for (int i = 0; i < 200 && !psrc.active(); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    ASSERT_TRUE(psrc.active()) << "schema-fixed entry must bind to the ring";
+
+    psrc.produce([](PairRow& r) {
+        r.ts_us = 6000;
+        r.v1    = 1.5;
+        r.v2    = -2.5;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+
+    session->requestStop();
+    runner.thread.join();
+    runner.session = nullptr;
+
+    auto pkts = tp->drainTxPackets();
+    bool sawData = false;
+    for (auto& p : pkts) {
+        BufReader r(p.data(), p.size());
+        if (r.getU8() != static_cast<uint8_t>(MessageType::StreamData))
+            continue;
+        sawData = true;
+        r.getU32();
+        const uint32_t rows = r.getU32();
+        ASSERT_EQ(rows, 1u);
+        EXPECT_EQ(r.getU64(), 6000u);
+        EXPECT_EQ(r.getVarint(), 16u);   // constant schema wire size
+        uint64_t bits1 = r.getU64();
+        uint64_t bits2 = r.getU64();
+        double v1, v2;
+        std::memcpy(&v1, &bits1, 8);
+        std::memcpy(&v2, &bits2, 8);
+        EXPECT_DOUBLE_EQ(v1, 1.5);
+        EXPECT_DOUBLE_EQ(v2, -2.5);
+    }
+    EXPECT_TRUE(sawData);
+#endif
+}
+
+TEST_F(RingStreamTest, VariableRingRowSubsetProjection) {
+    // Stream only the string field of a (u32, string) row layout: the
+    // session must walk past the fixed field to find the variable tail.
+    addVariableEntries(registry_);
+    VarRingStreamSource<1024> vsrc({kIdB, kIdStr}, {4, 0});
+    ringSources_.push_back(&vsrc);
+
+    auto transport = std::make_unique<MockTransport>();
+    MockTransport* tp = transport.get();
+
+    auto cfg = configureStreamMsg({kIdStr}, /*intervalMs*/1, /*chunk*/1);
+    auto start = startStreamMsg();
+    injectV6Handshake(*tp);
+    tp->injectSlipMessage(cfg.data(), cfg.size());
+    tp->injectSlipMessage(start.data(), start.size());
+
+    auto session = std::make_unique<Session>(
+        std::move(transport), registry_, realNowUs, nullptr, nullptr,
+        nullptr, nullptr, nullptr, nullptr,
+        Framing::Slip, &ringSources_);
+    SessionRunner runner;
+    runner.session = session.get();
+    runner.thread = std::thread([&] { session->run(); });
+
+    for (int i = 0; i < 200 && !vsrc.active(); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    ASSERT_TRUE(vsrc.active());
+
+    vsrc.produce(64, [](RingRowWriter& w) {
+        w.timestamp(5555);
+        uint32_t v = 0xDEADBEEF;
+        w.putFixed(&v, sizeof(v));
+        const char* s = "subset";
+        w.putVar(s, 6);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+
+    session->requestStop();
+    runner.thread.join();
+    runner.session = nullptr;
+
+    auto pkts = tp->drainTxPackets();
+    bool sawData = false;
+    for (auto& p : pkts) {
+        BufReader r(p.data(), p.size());
+        if (r.getU8() != static_cast<uint8_t>(MessageType::StreamData))
+            continue;
+        sawData = true;
+        r.getU32();
+        ASSERT_EQ(r.getU32(), 1u);  // one row
+        EXPECT_EQ(r.getU64(), 5555u);
+        EXPECT_EQ(r.getVarint(), 6u);
+        std::string s;
+        for (int i = 0; i < 6; ++i) s.push_back(static_cast<char>(r.getU8()));
+        EXPECT_EQ(s, "subset");
+    }
+    EXPECT_TRUE(sawData);
 }

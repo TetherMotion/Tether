@@ -291,7 +291,7 @@ TEST_F(SlaveEmulatorCovTest, DriveStateSimulate) {
 // --- Error injection ---
 
 TEST_F(SlaveEmulatorCovTest, GetSetErrorInjection) {
-    auto& ei = emu->getErrorInjection();
+    auto ei = emu->getErrorInjection();
     (void)ei;
     emu->setErrorInjection({});
 }
@@ -381,7 +381,8 @@ TEST_F(SlaveEmulatorCovTest, ErrorInjectionClear) {
     ErrorInjection ei{};
     ei.inject_al_error = true;
     emu->setErrorInjection(ei);
-    emu->getErrorInjection().clear();
+    ei.clear();
+    emu->setErrorInjection(ei);
     EXPECT_FALSE(emu->getErrorInjection().inject_al_error);
 }
 

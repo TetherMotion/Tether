@@ -288,6 +288,7 @@ set(IO_TRANSPORT_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/io/test_io_ws_transport.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/io/test_io_pipe_transport.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/io/test_io_ring_stream.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/io/test_io_correlation.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/io/test_io_spi.cpp"
 )
 set(IO_SERVICES_SOURCES
@@ -1062,6 +1063,7 @@ gtest_discover_tests(tether_header_tests PROPERTIES TIMEOUT ${TETHER_TEST_TIMEOU
 # Utility tests (header-only utilities, no EtherCAT dependencies)
 tether_add_test_executable(tether_utils_tests
     utils/test_spsc_ring.cpp
+    utils/test_spsc_byte_ring.cpp
     common/test_pending_slot.cpp
     common/test_stage_timer.cpp
     common/test_window_stats.cpp

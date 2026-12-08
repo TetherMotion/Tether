@@ -104,19 +104,33 @@ void TerminalBase::resolveSyncManagers() {
     // terminals may use further channels).
     for (size_t i = 0; i < info_->sync_managers->size() && i < 8; ++i) {
         const auto& sm = (*info_->sync_managers)[i];
-        if (!sm.isEnabled() || sm.length == 0) continue;
+        if (!sm.isEnabled()) continue;
         const bool input  = sm.sm_type == SII::SM_TYPE_PROCESS_IN;
         const bool output = sm.sm_type == SII::SM_TYPE_PROCESS_OUT;
         if (!input && !output) continue;
 
+        /* Pure bit-level terminals (EL2004 & family) report SM length 0
+           in the SII — a 4-bit output bank has no whole-byte size.  The
+           length is then the PDO bit total rounded up, exactly what the
+           byte-oriented SM programming needs.  Skipping length-0 SMs
+           instead would drop every pure-digital terminal silently. */
+        const auto& pdos = input ? info_->tx_pdos : info_->rx_pdos;
+        uint16_t len = sm.length;
+        if (len == 0 && pdos) {
+            size_t bits = 0;
+            for (const auto& pdo : *pdos)
+                if (pdo.sync_manager == i) bits += pdo.totalBits();
+            len = static_cast<uint16_t>((bits + 7) / 8);
+        }
+        if (len == 0) continue;
+
         SmRegion r;
         r.channel   = static_cast<uint8_t>(i);
         r.phys_addr = sm.phys_start_address;
-        r.length    = sm.length;
+        r.length    = len;
         r.ctrl      = std::bit_cast<uint8_t>(sm.control_register);
         r.enabled   = true;
 
-        const auto& pdos = input ? info_->tx_pdos : info_->rx_pdos;
         if (pdos) {
             for (const auto& pdo : *pdos) {
                 if (pdo.sync_manager == r.channel) {

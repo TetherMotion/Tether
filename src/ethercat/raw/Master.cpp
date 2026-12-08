@@ -152,6 +152,17 @@ Master::~Master()
 
 void Master::start(const NetworkInterface& iface, const uint8_t src_mac[6])
 {
+    // iface_ is reassigned below while wire I/O threads may already be
+    // inside drainWire()/sendFrame() invoking its std::function members —
+    // a second start() on a running master is therefore a data race (and
+    // would leak/rebuild transport_ + SDO state anyway).  Treat it as a
+    // no-op; restart via stop() first if reconfiguration is intended.
+    if (running_.load(std::memory_order_acquire)) {
+        TETHER_LOGW(TAG, "Master::start() ignored — already running "
+                         "(call stop() first to restart)");
+        return;
+    }
+
     iface_ = iface;
     std::memcpy(src_mac_, src_mac, 6);
 

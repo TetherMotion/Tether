@@ -31,12 +31,16 @@
 #endif
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
+#include <unordered_map>
 #include <vector>
 #include <expected>
 #include <variant>
@@ -231,9 +235,17 @@ public:
      * Construct with a transport (takes ownership).
      * @param transport Transport to the server; the client drives it.
      * @param defaultTimeoutMs Default request timeout [ms].
+     * @param encodingFeatures Feature bits advertised in the ClientHello.
+     *        0 selects the default set (typed descriptors + request
+     *        correlation). Pass a smaller mask (e.g. only
+     *        ENCODING_FEATURE_TYPED_DESCRIPTORS) to force the legacy
+     *        single-flight behaviour against correlation-capable servers.
      */
     explicit TetherIOClient(std::unique_ptr<ITransport> transport,
-                            uint32_t defaultTimeoutMs = 5000);
+                            uint32_t defaultTimeoutMs = 5000,
+                            uint32_t encodingFeatures = 0,
+                            std::string clientName = {},
+                            std::string clientVersion = {});
     ~TetherIOClient();
 
     TetherIOClient(const TetherIOClient&) = delete;
@@ -276,6 +288,26 @@ public:
      * @return Feature bitmask supported by both sides.
      */
     uint32_t negotiatedFeatures() const { return negotiatedFeatures_; }
+
+    /**
+     * Self-declared identification of the connected server, announced in
+     * its ServerInfo push (ENCODING_FEATURE_IDENTIFICATION).  Empty until
+     * the frame has been received and pumped — typically after the first
+     * request or receiveMessage() call — and always empty against
+     * pre-feature servers.
+     */
+    std::string serverName() const {
+        std::lock_guard<std::mutex> lock(serverInfoMutex_);
+        return serverName_;
+    }
+    std::string serverVersion() const {
+        std::lock_guard<std::mutex> lock(serverInfoMutex_);
+        return serverVersion_;
+    }
+    std::string serverConnectionType() const {
+        std::lock_guard<std::mutex> lock(serverInfoMutex_);
+        return serverConnType_;
+    }
 
 #if TETHER_IO_SCHEMA_ENABLED
     /**
@@ -493,6 +525,23 @@ public:
                     uint64_t triggerEntryId = 0);
 
     /**
+     * Microsecond-resolution variant of configureStream() for streaming
+     * cadences below 1 ms (e.g. 100 us for 10 kHz state streaming).
+     * Encoded on the wire with the interval high bit set.  Fails with
+     * FeatureNotSupported unless the server negotiated
+     * ENCODING_FEATURE_STREAM_INTERVAL_US — a pre-extension server would
+     * otherwise misread the tagged value as a huge millisecond interval
+     * and the stream would silently never fire.
+     */
+    std::expected<ConfigureStreamResult, ClientError>
+    configureStreamUs(const std::vector<uint64_t>& entryIds,
+                      uint32_t intervalUs,
+                      uint32_t chunkSize = 1,
+                      uint32_t skipCount = 0,
+                      uint8_t triggerMode = 0,
+                      uint64_t triggerEntryId = 0);
+
+    /**
      * Start streaming (no response expected).
      * @return Empty on success, or an error.
      */
@@ -588,11 +637,18 @@ public:
     bool sendRaw(const uint8_t* data, size_t len);
 
     /**
-     * Receive the next message, dispatching StreamData/LogData and
-     * answering incoming InvokeExReq messages.  Returns the frame for
-     * anything else.  Safe to call from a dedicated pump thread; it
-     * serializes with request() so a synchronous call never starves —
-     * but one caller at a time holds the receive wait.
+     * Receive and dispatch messages: StreamData/LogData go to their
+     * callbacks, incoming InvokeExReq messages are answered, and — when
+     * request correlation was negotiated — responses are routed to the
+     * pending request they belong to.  Returns the frame for anything
+     * else (legacy mode: any non-async frame, as before).
+     *
+     * Safe to call from a dedicated pump thread.  The pump shares the
+     * transport receive role through a starvation-free arbitration:
+     * a concurrent request() always becomes the receiver within at most
+     * one in-progress transport wait, so the pump timeout bounds the
+     * worst-case request latency.  Shorter pump timeouts therefore mean
+     * lower request latency at some idle CPU cost.
      * @param timeoutMs Maximum wait [ms]; 0 uses the client default.
      * @return Raw frame bytes, or an error.
      */
@@ -613,6 +669,15 @@ public:
             uint32_t timeoutMs = 0);
 
 private:
+    std::expected<ConfigureStreamResult, ClientError>
+    configureStreamWire(const std::vector<uint64_t>& entryIds,
+                        uint32_t interval,
+                        bool intervalIsUs,
+                        uint32_t chunkSize,
+                        uint32_t skipCount,
+                        uint8_t triggerMode,
+                        uint64_t triggerEntryId);
+
     std::unique_ptr<ITransport> transport_;
     uint32_t defaultTimeoutMs_;
 #if TETHER_IO_STREAMING_ENABLED
@@ -634,10 +699,105 @@ private:
     std::vector<FunctionEntry> localFunctions_;
 #endif
     /**
-     * Recursive: request() holds it while receiveMessage() dispatches an
-     * InvokeExReq whose handler sends the InvokeExResp.
+     * Serializes transport_->send() only — short critical sections, never
+     * held across a blocking receive.  Fire-and-forget writes
+     * (inputStreamData, startStream) therefore never queue behind the
+     * receive pump.
      */
-    std::recursive_mutex mutex_;
+    std::mutex sendMutex_;
+
+    // ---- Receive-role arbitration (starvation-free) ----
+    /**
+     * The transport is single-consumer: exactly one thread may wait in
+     * transport_->receiveMessage().  Ownership is passed through this
+     * token; threads waiting to issue a request have priority over the
+     * pump, so a requester becomes the receiver within at most one
+     * in-progress transport wait regardless of OS scheduler fairness.
+     * Reentrant for the owning thread (nested dispatch of InvokeExReq
+     * may re-enter request machinery on the same thread).
+     */
+    std::mutex rxMutex_;
+    std::condition_variable rxCv_;
+    std::thread::id rxOwner_{};
+    uint32_t rxDepth_ = 0;
+    uint32_t rxWaitingRequesters_ = 0;
+
+    void acquireRx(bool requester);
+    bool tryAcquireRx(bool requester);
+    void releaseRx();
+
+    /**RAII holder for the receive token. */
+    struct RxGuard {
+        TetherIOClient* client;
+        explicit RxGuard(TetherIOClient* c, bool requester) : client(c) {
+            client->acquireRx(requester);
+        }
+        ~RxGuard() { client->releaseRx(); }
+        RxGuard(const RxGuard&) = delete;
+        RxGuard& operator=(const RxGuard&) = delete;
+    };
+
+    // ---- Correlated request demux ----
+    /**
+     * When ENCODING_FEATURE_REQUEST_CORRELATION is negotiated, responses
+     * are routed by request id: whoever pumps the transport deposits the
+     * frame into the matching slot instead of returning it positionally.
+     * Slots are registered before the request is sent (a response can be
+     * dispatched microseconds after send).  All members are protected by
+     * pendingMutex_; each slot's cv shares that mutex.
+     */
+    struct PendingSlot {
+        /**Set (release) after frame is fully written; polled by the
+         * pumping thread without taking pendingMutex_. */
+        std::atomic<bool> done{false};
+        /**Legacy-layout frame (correlation id stripped).  InvokeExResp
+         * frames are stored raw — their inline id is part of the body. */
+        std::vector<uint8_t> frame;
+    };
+    std::mutex pendingMutex_;
+    std::unordered_map<uint64_t, std::unique_ptr<PendingSlot>> pending_;
+    /**Shared wait primitive for all slots: signalled when any slot fills
+     * and when the receive token is released with requests still pending
+     * (pump-duty handoff).  Waiters re-check their own slot. */
+    std::condition_variable pendingCv_;
+
+    bool correlationActive() const {
+        return (negotiatedFeatures_ & ENCODING_FEATURE_REQUEST_CORRELATION) != 0;
+    }
+
+    /**
+     * Dispatch one received frame: async pushes to callbacks, InvokeExReq
+     * to the local catalog, correlated responses to their pending slot.
+     * @return true when the frame was consumed (never returnable);
+     *         false when the caller should treat it as an unexpected
+     *         frame (legacy-mode responses, unknown types).
+     */
+    bool dispatchFrame(std::vector<uint8_t>& msg);
+
+    /**
+     * Core pump loop shared by receiveMessage() and the request paths.
+     * Caller must hold the receive token.  Receives and dispatches until
+     * a non-consumable frame arrives (returned) or the deadline expires.
+     */
+    std::expected<std::vector<uint8_t>, ClientError>
+    pumpUntil(std::chrono::steady_clock::time_point deadline,
+              const std::atomic<bool>* stopFlag = nullptr);
+
+    /**Correlated-mode request: register slot, send with id, wait. */
+    std::expected<std::vector<uint8_t>, ClientError>
+    requestCorrelated(const std::vector<uint8_t>& payload,
+                      uint64_t requestId,
+                      MessageType expectedResponseType,
+                      uint32_t timeoutMs,
+                      bool insertId);
+
+    /**Wait for a registered correlated slot, pumping cooperatively. */
+    std::expected<std::vector<uint8_t>, ClientError>
+    waitForSlot(uint64_t requestId, MessageType expectedResponseType,
+                std::chrono::steady_clock::time_point deadline);
+
+    /**State consistency for catalog-like members (was the big lock). */
+    std::mutex stateMutex_;
     std::atomic<uint64_t> nextRequestId_{1};
     uint64_t schemaEpoch_ = 0;
 #if TETHER_IO_SCHEMA_ENABLED
@@ -646,6 +806,12 @@ private:
 #endif
     SchemaNegotiationLimits serverLimits_{};
     uint32_t negotiatedFeatures_ = 0;
+    std::string clientName_;
+    std::string clientVersion_;
+    mutable std::mutex serverInfoMutex_;
+    std::string serverName_;
+    std::string serverVersion_;
+    std::string serverConnType_;
 
     // Internal helpers
     ClientError makeError(ErrorCode code, std::string msg);

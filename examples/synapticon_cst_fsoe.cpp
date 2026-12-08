@@ -68,7 +68,7 @@
 
 #include "DS402ExampleSupport.hpp"
 #include "common/ExampleHelpers.hpp"
-#include "../../examples/CpuIsolationCli.hpp"
+#include "CpuIsolationCli.hpp"
 #include "tether/drives/Synapticon.hpp"
 #include "tether/drives/Synapticon/SynapticonPDO.hpp"
 #include "tether/drives/Synapticon/SafetyDiagnostics.hpp"
@@ -933,7 +933,7 @@ bool parseArgs(int argc, char** argv, Args& out) {
         .scan<'i', int>()
         .default_value(1000)
         .help("Diagnostics print interval in ms");
-    ESC211Examples::CpuIsolationCli::addArgument(program);
+    TetherExamples::CpuIsolationCli::addArgument(program);
     program.add_argument("--debug")
         .default_value(std::string(""))
         .help("Comma-separated debug flags. Use '--debug help' for a list.");
@@ -2287,7 +2287,7 @@ int main(int argc, char** argv) {
     // The cyclic-task scheduler (which runs FSoEPDOExchangeTask) is driven
     // by the realtime motion loop; the loop is what actually exchanges the
     // FSoE PDOs (and the motion PDOs when --torque-nm is given).
-    auto cpu_isolation = ESC211Examples::CpuIsolationCli::fromText(
+    auto cpu_isolation = TetherExamples::CpuIsolationCli::fromText(
         args.cpu_isolation, TAG);
     if (cpu_isolation.enabled()) cpu_isolation.configure(2);
     EtherCAT::Master::RealtimeMotionLoopConfig loop_config;

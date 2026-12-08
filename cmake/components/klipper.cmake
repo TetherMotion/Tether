@@ -32,6 +32,97 @@ file(GLOB_RECURSE TETHER_KLIPPER_SOURCES CONFIGURE_DEPENDS
     "${TETHER_ROOT}/src/klipper/motion/*.cpp"
     "${TETHER_ROOT}/src/klipper/klippy/*.cpp"
     "${TETHER_ROOT}/src/klipper/device/*.cpp"
+    "${TETHER_ROOT}/src/klipper/host/*.cpp"
+    "${TETHER_ROOT}/src/klipper/host/*/*.cpp"
+)
+
+# Jinja2Cpp is a private implementation dependency of tether_klipper only.
+# It is used by the host2 macro/template layer and must not leak into other
+# Tether components or public headers.
+#
+# We compile the pinned Jinja2Cpp sources directly instead of using its
+# add_subdirectory() integration: upstream's dependency modes either FetchContent
+# all of Boost from source or rely on Boost package targets that are not present
+# in Debian/Ubuntu's Boost 1.90 packaging.  This keeps the dependency private,
+# header-light, and pinned while still using system Boost/RapidJSON.
+set(TETHER_JINJA2CPP_ROOT "${TETHER_ROOT}/dependencies/jinja2cpp")
+if(NOT EXISTS "${TETHER_JINJA2CPP_ROOT}/include/jinja2cpp/template.h")
+    message(FATAL_ERROR
+        "dependencies/jinja2cpp submodule is missing or incomplete. "
+        "Run: git submodule update --init --recursive")
+endif()
+if(NOT EXISTS "${TETHER_ROOT}/dependencies/expected-lite/include/nonstd/expected.hpp"
+   OR NOT EXISTS "${TETHER_ROOT}/dependencies/variant-lite/include/nonstd/variant.hpp"
+   OR NOT EXISTS "${TETHER_ROOT}/dependencies/optional-lite/include/nonstd/optional.hpp"
+   OR NOT EXISTS "${TETHER_ROOT}/dependencies/string-view-lite/include/nonstd/string_view.hpp")
+    message(FATAL_ERROR
+        "Jinja2Cpp requires the pinned nonstd/*-lite submodules under dependencies/. "
+        "Run: git submodule update --init --recursive")
+endif()
+
+file(GLOB_RECURSE TETHER_JINJA2CPP_SOURCES CONFIGURE_DEPENDS
+    "${TETHER_JINJA2CPP_ROOT}/src/*.cpp"
+)
+# The Boost.JSON binding is unused (we use the RapidJSON binding) and would
+# otherwise require Boost.JSON linkage.
+list(FILTER TETHER_JINJA2CPP_SOURCES EXCLUDE REGEX "binding/boost_json_serializer\\.cpp$")
+
+find_package(Boost 1.70 CONFIG REQUIRED COMPONENTS filesystem)
+find_path(TETHER_RAPIDJSON_INCLUDE_DIR NAMES rapidjson/document.h REQUIRED)
+# Jinja2Cpp 1.3.2 was written against fmt 10.x (conanfile pins fmt/10.1.1).
+# Tether's bundled fmt is 11.x, whose formatter API changed enough to break
+# Jinja2Cpp's error-rendering code paths, so use the system fmt 10 package
+# privately for tether_jinja2cpp only.
+# jinja2cpp (TetherMotion fork) is verified against fmt 8.1.1 and fmt 11.x
+# alike.  On platforms where Tether's <format>/<print> shim is active (any
+# native header missing), the vendored fmt 11 headers and FMT_HEADER_ONLY
+# are already on the global include path — jinja2cpp compiles against them
+# and needs neither a system fmt package nor a link step.  Mixing in the
+# system fmt there would compile fmt-11 headers but link libfmt.so.8 — an
+# ODR violation.  Only fully-native platforms use the system fmt.
+if(TETHER_HAVE_NATIVE_STD_FORMAT AND TETHER_HAVE_NATIVE_STD_PRINT)
+    find_package(fmt 8 CONFIG REQUIRED)
+    set(TETHER_JINJA2CPP_FMT_LIB fmt::fmt)
+else()
+    set(TETHER_JINJA2CPP_FMT_LIB "")
+endif()
+
+add_library(tether_jinja2cpp STATIC ${TETHER_JINJA2CPP_SOURCES})
+# Build-interface-only include paths: the jinja2cpp headers are bundled with
+# the source tree and not installed, so the export interface must not
+# reference them (consumers of the static archive only need the linker
+# artifacts, klipper's public API does not expose jinja2 types).
+target_include_directories(tether_jinja2cpp
+    PUBLIC
+        "$<BUILD_INTERFACE:${TETHER_JINJA2CPP_ROOT}/include>"
+        "$<BUILD_INTERFACE:${TETHER_ROOT}/dependencies/expected-lite/include>"
+        "$<BUILD_INTERFACE:${TETHER_ROOT}/dependencies/variant-lite/include>"
+        "$<BUILD_INTERFACE:${TETHER_ROOT}/dependencies/optional-lite/include>"
+        "$<BUILD_INTERFACE:${TETHER_ROOT}/dependencies/string-view-lite/include>"
+    PRIVATE
+        "${TETHER_JINJA2CPP_ROOT}/src"
+        "${TETHER_RAPIDJSON_INCLUDE_DIR}"
+)
+# Jinja2Cpp 1.3.2 was written against the nonstd/*-lite implementations for
+# expected/variant/optional.  On C++23 those headers would otherwise alias to
+# std::expected/std::variant/std::optional, which have a different API/ABI
+# (no get_unexpected/make_unexpected).  string_view can safely use the std
+# implementation because fmt has a formatter for std::basic_string_view.
+target_compile_definitions(tether_jinja2cpp
+    PUBLIC
+        nsel_CONFIG_SELECT_EXPECTED=nsel_EXPECTED_NONSTD
+        variant_CONFIG_SELECT_VARIANT=variant_VARIANT_NONSTD
+        optional_CONFIG_SELECT_OPTIONAL=optional_OPTIONAL_NONSTD
+        nssv_CONFIG_SELECT_STRING_VIEW=nssv_STRING_VIEW_STD
+)
+target_compile_features(tether_jinja2cpp PRIVATE cxx_std_17)
+target_link_libraries(tether_jinja2cpp PUBLIC Boost::filesystem Boost::headers PRIVATE ${TETHER_JINJA2CPP_FMT_LIB})
+set_target_properties(tether_jinja2cpp PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON
+    POSITION_INDEPENDENT_CODE ON
 )
 
 # CAN transport is gated behind TETHER_ENABLE_KLIPPER_CAN.
@@ -79,6 +170,20 @@ foreach(_tgt IN LISTS _variants)
     )
 
     target_compile_features(${_tgt} PRIVATE cxx_std_23)
+
+    # zlib for the data dictionary wire format: real klippy requires the
+    # identify data to be zlib compressed (klippy msgproto does an
+    # unconditional zlib.decompress).  Without this define the dictionary
+    # is served in a tether-internal stored format that real klippy cannot
+    # parse, so zlib is effectively mandatory for host interoperability.
+    find_package(ZLIB)
+    if(ZLIB_FOUND)
+        target_link_libraries(${_tgt} PRIVATE ZLIB::ZLIB)
+        target_compile_definitions(${_tgt} PRIVATE TETHER_KLIPPER_HAS_ZLIB=1)
+    else()
+        message(WARNING "zlib not found: tether_klipper dictionary will not"
+                " be compatible with real klippy hosts")
+    endif()
 
     if(TETHER_ENABLE_KLIPPER_JSON)
         target_include_directories(${_tgt} PRIVATE ${GLAZE_PATH}/include)
@@ -151,13 +256,24 @@ foreach(_tgt IN LISTS _variants)
     # TCP transport requires pthreads (for non-blocking connect)
     target_link_libraries(${_tgt} PRIVATE pthread)
 
+    # host2 macro/template engine (private to tether_klipper)
+    if(TARGET tether_jinja2cpp)
+        target_link_libraries(${_tgt} PRIVATE tether_jinja2cpp)
+    endif()
+
     set_target_properties(${_tgt} PROPERTIES
         POSITION_INDEPENDENT_CODE ON
     )
 endforeach()
 
-# Export for install/collection (matches other components)
+# Export for install/collection (matches other components).  The jinja2cpp
+# static archive must be exported alongside: static-library consumers link
+# it transitively even though it is a PRIVATE dependency (CMake records it
+# as $<LINK_ONLY:...> in the export interface).
 set(TETHER_KLIPPER_TARGETS ${_variants})
+if(TARGET tether_jinja2cpp)
+    list(APPEND TETHER_KLIPPER_TARGETS tether_jinja2cpp)
+endif()
 
 # Alias targets for convenience (shared preferred, matches other components)
 if(TARGET tether_klipper_shared)

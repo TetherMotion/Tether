@@ -57,11 +57,14 @@ jobs:
           gcc \
           libc6-dev \
           libboost-dev \
+          libboost-filesystem-dev \
+          libfmt-dev \
+          rapidjson-dev \
           make \
           ccache \
           lld \
           mold \
-          ninja-build
+          ninja-build \
     
     - name: Cache googletest source
       uses: actions/cache@v6
@@ -189,11 +192,14 @@ jobs:
           gcc \
           libc6-dev \
           libboost-dev \
+          libboost-filesystem-dev \
+          libfmt-dev \
+          rapidjson-dev \
           make \
           ccache \
           lld \
           mold \
-          ninja-build
+          ninja-build \
 
     - name: Cache googletest source
       uses: actions/cache@v6
@@ -321,11 +327,14 @@ jobs:
           gcc \
           libc6-dev \
           libboost-dev \
+          libboost-filesystem-dev \
+          libfmt-dev \
+          rapidjson-dev \
           make \
           ccache \
           lld \
           mold \
-          ninja-build
+          ninja-build \
 
     - name: Show toolchain versions
       run: |
@@ -523,6 +532,12 @@ jobs:
     - name: Run privileged tests (rootless netns, or sudo fallback)
       run: |
         BIN=build/bin/tests/tether_ethercat_rt_privileged_tests
+        # CpuIsolation intentionally drops CAP_DAC_OVERRIDE on any thread
+        # that enters it (including the gtest main thread), so at exit the
+        # process can no longer create files in this runner-owned directory
+        # even as uid 0.  Pre-create the report world-writable: fopen("w")
+        # on an existing 0666 file needs no directory write permission.
+        touch junit.xml && chmod 0666 junit.xml
         if unshare -rn true 2>/dev/null; then
           echo "::notice::Running under rootless user+net namespace"
           # Fresh netns: full CAP_NET_RAW/CAP_NET_ADMIN over it —
@@ -744,12 +759,15 @@ jobs:
         export ASAN_OPTIONS=detect_leaks=1:halt_on_error=0
         # Exclude known-slow tests that exceed the per-test timeout under
         # sanitizers (see AGENTS.md): the ThermalIntegrationTest suite
-        # (~6 min each, documented slow) and the CertifiedCurvatureSampler
-        # brute-force fuzz (20x100k samples). The rest of the curvature
-        # sampler suite still runs.
+        # (~6 min each, documented slow), the CertifiedCurvatureSampler
+        # brute-force fuzz (20x100k samples), and the heaviest mesh
+        # stress/validation-pipeline tests (DelaunayMeshStress*Validate-
+        # AfterEveryInsertion* ~100 s and Validation*Pipeline* ~40 s even
+        # in an unsanitized Release build — minutes under ASAN/TSAN).
+        # The rest of the curvature sampler and mesh suites still run.
         .github/scripts/run_ctest.sh build-asan asan_all.log \
           --parallel $(nproc) \
-          -E "ThermalIntegrationTest|CertifiedBoundDominatesBruteForce"
+          -E "ThermalIntegrationTest|CertifiedBoundDominatesBruteForce|ValidateAfterEveryInsertionManySeeds|Validation2D.Pipeline|Validation2D.OverestimateIsBoundedCost|Validation3D.PipelineConvergesIn3D"
 
     # Coverage is collected from this ASAN run: one build+test pass
     # produces both sanitizer results and gcov data instead of a second
@@ -907,7 +925,10 @@ jobs:
           ccache \
           lld \
           mold \
-          ninja-build
+          ninja-build \
+          libboost-filesystem-dev \
+          libfmt-dev \
+          rapidjson-dev
     
     - name: Restore ccache
       uses: actions/cache@v6
@@ -981,12 +1002,15 @@ jobs:
         export TSAN_OPTIONS=halt_on_error=0
         # Exclude known-slow tests that exceed the per-test timeout under
         # sanitizers (see AGENTS.md): the ThermalIntegrationTest suite
-        # (~6 min each, documented slow) and the CertifiedCurvatureSampler
-        # brute-force fuzz (20x100k samples). The rest of the curvature
-        # sampler suite still runs.
+        # (~6 min each, documented slow), the CertifiedCurvatureSampler
+        # brute-force fuzz (20x100k samples), and the heaviest mesh
+        # stress/validation-pipeline tests (DelaunayMeshStress*Validate-
+        # AfterEveryInsertion* ~100 s and Validation*Pipeline* ~40 s even
+        # in an unsanitized Release build — minutes under ASAN/TSAN).
+        # The rest of the curvature sampler and mesh suites still run.
         .github/scripts/run_ctest.sh build-tsan tsan_all.log \
           --parallel $(nproc) \
-          -E "ThermalIntegrationTest|CertifiedBoundDominatesBruteForce"
+          -E "ThermalIntegrationTest|CertifiedBoundDominatesBruteForce|ValidateAfterEveryInsertionManySeeds|Validation2D.Pipeline|Validation2D.OverestimateIsBoundedCost|Validation3D.PipelineConvergesIn3D"
 
     - name: Upload test results to Codecov
       if: ${{ !cancelled() }}
@@ -1219,6 +1243,9 @@ jobs:
           mold \
           ninja-build \
           libboost-dev \
+          libboost-filesystem-dev \
+          libfmt-dev \
+          rapidjson-dev \
           python3
 
     # compile_commands.json drives clang-tidy; tests/examples off — the

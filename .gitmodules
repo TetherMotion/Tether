@@ -31,3 +31,18 @@
 [submodule "dependencies/glyb"]
 	path = dependencies/glyb
 	url = https://github.com/ulikoehler/glyb.git
+[submodule "dependencies/jinja2cpp"]
+	path = dependencies/jinja2cpp
+	url = https://github.com/TetherMotion/Jinja2Cpp.git
+[submodule "dependencies/expected-lite"]
+	path = dependencies/expected-lite
+	url = https://github.com/martinmoene/expected-lite.git
+[submodule "dependencies/variant-lite"]
+	path = dependencies/variant-lite
+	url = https://github.com/martinmoene/variant-lite.git
+[submodule "dependencies/optional-lite"]
+	path = dependencies/optional-lite
+	url = https://github.com/martinmoene/optional-lite.git
+[submodule "dependencies/string-view-lite"]
+	path = dependencies/string-view-lite
+	url = https://github.com/martinmoene/string-view-lite.git

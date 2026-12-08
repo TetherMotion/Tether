@@ -19,6 +19,7 @@
 #endif
 #include <cstdint>
 #include <cstddef>
+#include <string>
 #include <string_view>
 #include <vector>
 #include <memory>
@@ -55,6 +56,16 @@ struct ServerConfig {
      * input streams resolve their session-local slots against this catalog.
      */
     const SchemaCatalog* schemaCatalog = nullptr;
+    /**
+     * Self-declared identification announced to clients in the ServerInfo
+     * push when ENCODING_FEATURE_IDENTIFICATION is negotiated (successor of
+     * the v5 FeatureExchange server_name/server_version/connection_type
+     * keys).  Informational only; empty strings mean "not configured".
+     */
+    std::string serverName;
+    std::string serverVersion;
+    std::string connectionType;  // e.g. "ethercat", "simulation", "sensor"
+
     /**
      * Optional per-session initializer invoked once on the accept thread
      * right after a Session is constructed and before its run thread

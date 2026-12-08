@@ -1,0 +1,2600 @@
+# Tether klippy parity remediation plan
+
+**Status:** implementation plan, not yet implemented  
+**Audience:** a junior developer implementing the work without needing to rediscover the architecture  
+**Scope:** the `tether_klipper` host-side klippy compatibility layer, its interaction with the Klipper MCU wire-protocol layer, and the boundary to the optional Moonraker-compatible facade
+
+## Contents
+
+1. [Purpose and hard requirements](#1-purpose-and-hard-requirements)
+2. [Reference baseline and sources of truth](#2-reference-baseline-and-non-negotiable-sources-of-truth)
+3. [Definition of parity](#3-definition-of-100-parity)
+4. [Target architecture](#4-architectural-decision-build-host2-then-replace-the-facade)
+5. [Dependencies and build system](#5-dependency-plan)
+6. [Phased implementation plan](#7-phase-0--parity-inventory-and-executable-acceptance-matrix)
+7. [Module coverage and universal implementation recipe](#21-universal-module-implementation-recipe)
+8. [Objects, UDS API, migration, testing, and documentation](#22-printer-objects-and-uds-api-parity)
+9. [Final acceptance checklist](#28-final-acceptance-checklist)
+10. [Appendix A: complete upstream module file index](#appendix-a--complete-upstream-module-file-index)
+11. [Appendix B: detailed core implementation notes](#appendix-b--detailed-core-implementation-notes)
+12. [Appendix C: initial parity fixtures](#appendix-c--initial-concrete-parity-fixtures)
+13. [Appendix D: actionable ticket breakdown](#appendix-d--actionable-ticket-breakdown)
+14. [Appendix E: false-compatibility traps](#appendix-e--implementation-traps-that-previously-caused-false-compatibility)
+
+---
+
+## 1. Purpose and hard requirements
+
+The goal is to make `tether_klipper` a real host-side replacement for native Klipper `klippy`, not merely a parser/status facade. At completion:
+
+1. A valid upstream Klipper `printer.cfg` must either:
+   - load and create the same objects/commands/status surface as upstream klippy, or
+   - fail at startup with the same kind of explicit configuration error.
+2. Unknown config sections/options must never be silently ignored.
+3. Unknown G-code commands must never be silently acknowledged as success.
+4. Macros must execute real Jinja-style templates with Klipper's `printer`, `params`, `rawparams`, variables, actions, recursion protection, and command renaming semantics.
+5. Homing/probing must be driven by MCU-endstop trigger state machines, not software position simulation.
+6. Virtual-SD printing must autonomously feed the G-code dispatcher, with correct pause/resume/cancel/error semantics.
+7. Toolhead motion must implement Klipper-style move objects, lookahead, junction velocity propagation, print-time buffering, kinematic checks, extruder checks, and step-generation flushing.
+8. Printer objects must exist only because corresponding configuration/modules exist, use native names, and expose native-compatible status keys/types.
+9. There must be no command that is documented or registered as implemented but is actually a text-only placeholder.
+10. No Python interpreter, embedded Python, or runtime Python dependency may be used in `tether_klipper`.
+
+External C/C++ libraries are allowed **only** as dependencies of `tether_klipper`. They must not become dependencies of unrelated Tether components.
+
+---
+
+## 2. Reference baseline and non-negotiable sources of truth
+
+The upstream baseline used for this plan is the clean Klipper checkout at:
+
+```text
+/home/uli/dev/Metexon/MetexonKlipperAdapter/klipper
+```
+
+Current baseline commit: `ce7002bed` (upstream `master` at the time of analysis).
+
+Before starting, copy or submodule that exact commit to a stable location. Do not track a moving branch while implementing. Recommended:
+
+```text
+dependencies/reference/klipper-upstream/   # optional reference checkout, not linked
+```
+
+If adding a git submodule is undesirable, document the exact commit and archive checksum in `dependencies/reference/klipper-upstream.VERSION`.
+
+### 2.1 Upstream files that define the behavioral contract
+
+These are the files a developer must read while implementing. The documentation is useful, but the source is authoritative.
+
+| Domain | Upstream files |
+|---|---|
+| Host lifecycle/object registry | `klippy/klippy.py` |
+| Reactor/cooperative scheduling | `klippy/reactor.py` |
+| Config parsing/autosave/validation | `klippy/configfile.py` |
+| G-code tokenization/dispatch/errors | `klippy/gcode.py` |
+| Pin parsing/aliases/chips | `klippy/pins.py` |
+| MCU objects/commands/clock/error handling | `klippy/mcu.py`, `klippy/serialhdl.py`, `klippy/clocksync.py`, `klippy/msgproto.py` |
+| Host webhooks/UDS API | `klippy/webhooks.py` |
+| Toolhead/lookahead/moves | `klippy/toolhead.py` |
+| MCU step generation | `klippy/stepper.py`, `klippy/extras/motion_queuing.py`, `klippy/chelper/stepcompress.c`, `klippy/chelper/steppersync.c`, `klippy/chelper/itersolve.c`, `klippy/chelper/trapq.c` |
+| Endstop homing | `klippy/extras/homing.py` |
+| Probing | `klippy/extras/probe.py`, `klippy/extras/manual_probe.py` |
+| Kinematics | `klippy/kinematics/*.py` plus `klippy/chelper/kin_*.c` |
+| Macros | `klippy/extras/gcode_macro.py` |
+| Virtual SD | `klippy/extras/virtual_sdcard.py` |
+| Config documentation | `docs/Config_Reference.md` |
+| Command documentation | `docs/G-Codes.md` |
+| Status object documentation | `docs/Status_Reference.md` |
+| API documentation | `docs/API_Server.md` |
+
+### 2.2 Important legal/licensing decision
+
+Upstream Klipper is GPL-licensed. Tether is dual Apache-2.0/MPL-2.0. A line-by-line translation of upstream Python/C into C++ may legally be a derivative work even if rewritten in another language. Before implementation starts, the project owner must decide and document one of these approaches:
+
+1. **Behavioral reimplementation:** implement from the public documentation and observed behavior, using upstream source only as a semantic reference. Keep copyright/license hygiene notes in the files.
+2. **Direct derivative port:** explicitly accept the GPL consequences for the ported portions and combined artifact, add correct copyright/license notices, and do not claim those files are Apache/MPL-only.
+
+This plan intentionally describes **what** must be implemented and points to upstream files. It does not authorize copying upstream code wholesale. Do not skip this decision.
+
+---
+
+## 3. Definition of “100% parity”
+
+“100% parity” must be measurable. For this project it means:
+
+### 3.1 Included
+
+- all upstream core host behavior listed in section 2.1;
+- all upstream kinematics modules listed in Appendix A;
+- all upstream `extras` modules listed in Appendix A, including prefix/instantiated modules;
+- all config sections/options documented in upstream `Config_Reference.md` at the pinned commit;
+- all commands those modules can register, including dynamically registered commands and mux commands;
+- native object names, object presence, status keys, value types, and update behavior;
+- command acceptance, validation, output, error, shutdown, and not-ready behavior;
+- virtual-SD lifecycle and print statistics;
+- host-generated MCU command sequences and timing semantics to the extent observable in loopback/mock-MCU tests;
+- multi-MCU clock synchronization semantics;
+- native UDS JSON-RPC endpoints exposed by klippy itself.
+
+### 3.2 Not required for klippy parity
+
+These can remain optional Tether extensions, but must not be represented as native parity:
+
+- bit-for-bit identical floating-point output in every optimized trajectory on every platform;
+- Moonraker's full HTTP server, authentication, update manager, power-device control, webcam database, job history, or systemd integration;
+- CNC/RS274 commands that upstream Klipper deliberately rejects;
+- Tether-specific non-Newtonian extrusion, Pareto planning, posdrive, and autotuning behavior;
+- behavior of physical MCU firmware beyond the host-visible wire protocol;
+- Python-runtime implementation internals that have no printer-visible meaning in C++ (for example, literally invoking Python's cyclic garbage collector). Config/object/command/status surfaces must still match. Where upstream uses Python asyncio or GC as an implementation detail, provide the equivalent cooperative execution/resource-maintenance behavior in C++ and document the mapping honestly rather than registering a fake Python-specific behavior.
+
+Tether extensions may remain, but they must live behind explicit extension names/configuration and must not change native behavior when native compatibility mode is enabled.
+
+### 3.3 Motion parity tolerance
+
+Exact wall-clock timing is hardware-dependent. Motion parity is therefore defined as:
+
+- identical commanded positions and move segmentation;
+- identical constraint decisions and error cases;
+- junction/cruise/start/end velocities equal within numerical tolerance (`1e-9` for deterministic unit tests, `1e-6` for integration tests);
+- equivalent trapezoid queue contents before step compression;
+- generated step times within MCU-clock quantization tolerance;
+- no violation of configured velocity/acceleration/kinematic/extruder limits.
+
+Do not use Tether's Pareto planner as the default native Klipper path. It can be an opt-in extension after parity exists.
+
+### 3.4 Extension isolation rules
+
+Tether-specific features may survive, but only behind explicit extension boundaries:
+
+- Pareto/time-energy planning may be an alternate experimental backend, never the implementation used to satisfy native parity tests.
+- Tether's non-Newtonian/flow/thermal compensation may expose additional objects, commands, or opt-in hooks, but must not alter native pressure-advance/extruder behavior when those extensions are disabled.
+- Posdrive/direct-position-drive commands must be namespaced or documented as extensions and omitted from the native command parity count.
+- CNC/RS274 commands that upstream rejects must either be disabled in native-compatibility mode or produce upstream-native errors for native profiles.
+- Extension status keys may be added only under Tether-specific objects or clearly namespaced keys; native object schemas used for parity comparisons must not depend on them.
+
+A useful implementation pattern is `NativeKlipperCore` plus composable extension adapters. Do not implement extensions by adding conditionals throughout homing, lookahead, macros, or command parsing.
+
+---
+
+## 4. Architectural decision: build `host2`, then replace the facade
+
+The current implementation is centered on `KlippyInstance`, a large facade/god object in:
+
+```text
+include/tether/klipper/klippy/KlippyInstance.hpp
+include/tether/klipper/klippy/KlippyInstanceCallbacks.ipp
+include/tether/klipper/klippy/KlippyInstanceConfigProcessing.ipp
+include/tether/klipper/klippy/KlippyInstanceExtendedCommands.ipp
+```
+
+Incremental patching will not scale to 134 upstream modules, correct object lifecycles, and a real toolhead. Implement a new host architecture in parallel, migrate the server endpoints to it, and only then remove or reduce the old facade.
+
+### 4.1 New directory layout
+
+Create:
+
+```text
+include/tether/klipper/host/
+  Errors.hpp
+  Reactor.hpp
+  ReactorTask.hpp
+  Printer.hpp
+  PrinterObject.hpp
+  Module.hpp
+  ModuleRegistry.hpp
+  ConfigFile.hpp
+  ConfigWrapper.hpp
+  PythonLiteral.hpp
+  Pins.hpp
+  Mcu.hpp
+  McuStepper.hpp
+  Endstop.hpp
+  Trsync.hpp
+  MotionQueuing.hpp
+  TrapQ.hpp
+  StepCompress.hpp
+  IterSolve.hpp
+  Move.hpp
+  LookaheadQueue.hpp
+  Toolhead.hpp
+  Kinematics.hpp
+  kinematics/*.hpp
+  GcodeCommand.hpp
+  GcodeDispatch.hpp
+  Shlex.hpp
+  TemplateEngine.hpp
+  GcodeMacro.hpp
+  VirtualSdcard.hpp
+  StatusTypes.hpp
+  modules/*.hpp
+src/klipper/host/
+  *.cpp
+  kinematics/*.cpp
+  modules/*.cpp
+tests/klipper/host2/
+  test_*.cpp
+tests/klipper/parity/
+  fixtures/
+  expected/
+```
+
+Do not put these files under `include/tether/klipper/klippy/`; that directory already contains the legacy facade and would make migration ambiguous.
+
+### 4.2 Layering
+
+```text
+UDS/HTTP transports
+        |
+        v
+KlippyServer endpoint adapter           (thin translation only)
+        |
+        v
+host::Printer / object registry / event bus
+        |
+        +--> host::GcodeDispatch
+        +--> host::Toolhead
+        +--> host modules (extras)
+        |
+        v
+host::MCU / pin / endstop / motion queue abstractions
+        |
+        v
+existing low-level tether::klipper protocol/transports/reliability
+```
+
+Rules:
+
+- Only the reactor thread mutates printer/module/toolhead state.
+- Implement the native klippy Unix socket with reactor fd callbacks, mirroring upstream `webhooks.py`; do not create a second socket event loop that directly touches printer state.
+- HTTP/WebSocket frameworks that already own worker threads (such as Drogon) must marshal work into the reactor with `Reactor::post()`/async completion and must never mutate printer state directly.
+- Endpoint handlers translate JSON to host calls and results back to JSON; they do not implement printer behavior themselves.
+- Module objects implement both behavior and status. Do not create parallel fake status objects.
+- Existing `objects::Stepper` in `include/tether/klipper/objects/Stepper.hpp` is primarily a device-side simulation primitive. Do not use it as the host-side `MCU_stepper` abstraction.
+
+---
+
+## 5. Dependency plan
+
+### 5.1 Jinja-compatible template engine
+
+Use **Jinja2Cpp**, pinned to release `1.3.2` unless a newer stable release has been explicitly reviewed. It is MPL-2.0 licensed. It is much closer to Jinja2 than `pantor/inja`.
+
+Integration requirements:
+
+1. Add it only to the Klipper component build.
+2. Prefer an external/system package if present; otherwise use `FetchContent` or a pinned submodule under `dependencies/jinja2cpp`.
+3. Disable its tests/examples/install rules when embedded.
+4. Link privately to `tether_klipper` variants in `cmake/components/klipper.cmake`.
+5. Ensure its bundled/private fmt does not collide with Tether's fmt shim. If necessary, build it as a static private dependency with hidden visibility.
+6. Add license notice to the dependency documentation.
+7. Before building the macro module, write a small dependency-conformance test binary that verifies the exact Jinja features Klipper users rely on: `{% if %}`/`{% elif %}`/`{% else %}`, `{% for %}` with `loop` variables, nested object lookup, dict/list indexing, slicing such as `printer.toolhead.position[:3]`, arithmetic/comparison/boolean operators, `in` tests, `is defined`, common numeric/string filters, whitespace control, and callable action functions. If any are missing or incompatible, patch/fork Jinja2Cpp before continuing rather than weakening macro compatibility.
+
+Fallback if Jinja2Cpp cannot satisfy Klipper macros even after patching: implement a dedicated small Jinja2-compatible expression/template engine in host2. Do not downgrade to simple string replacement and do not embed Python.
+
+### 5.2 Other dependencies
+
+No additional large dependencies are required. Implement these in-project:
+
+- Python-literal parser for macro variables (`PythonLiteral.hpp`);
+- POSIX-shlex-like lexer for extended command parameters (`Shlex.hpp`);
+- INI parser matching Python `RawConfigParser` semantics (`ConfigFile.hpp`).
+
+Use existing Glaze only for JSON at the UDS boundary. Do not expose Glaze types inside core modules.
+
+---
+
+## 6. Build-system work
+
+Modify `cmake/components/klipper.cmake`:
+
+1. Keep the existing recursive glob for `src/klipper/host/*.cpp`; the current recursive glob already includes new `.cpp` files under `src/klipper/klippy` only, so explicitly add:
+
+```cmake
+"${TETHER_ROOT}/src/klipper/host/*.cpp"
+"${TETHER_ROOT}/src/klipper/host/*/*.cpp"
+```
+
+2. Add Jinja2Cpp privately to both shared and static variants.
+3. Add compile definition `TETHER_KLIPPER_HOST2=1` once the migration starts.
+4. Keep legacy code compiling until host2 reaches phase 12. Add option:
+
+```cmake
+option(TETHER_KLIPPER_LEGACY_FACADE "Build legacy klippy facade" ON)
+```
+
+5. When host2 becomes default, turn the legacy facade off in CI builds but keep it temporarily for migration comparison.
+
+Modify `tests/CMakeLists.txt` so tests in `tests/klipper/host2/*.cpp` are included in `tether_klipper_tests`. They will be picked up automatically only if under `tests/klipper/*.cpp`; because they are in a subdirectory, add an explicit glob or move them flat as `test_klipper_host2_*.cpp`.
+
+Build verification after every phase:
+
+```bash
+cmake --build build --target tether_klipper_tests -j8
+./build/bin/tests/tether_klipper_tests --gtest_filter='*Host2*:*Parity*'
+```
+
+Never use more than `-j8`.
+
+---
+
+## 7. Phase 0 — parity inventory and executable acceptance matrix
+
+Before writing production code, create the compatibility matrix.
+
+### 7.1 Files to create
+
+```text
+tests/klipper/parity/README.md
+tests/klipper/parity/fixtures/minimal_cartesian.cfg
+tests/klipper/parity/fixtures/corexy.cfg
+tests/klipper/parity/fixtures/delta.cfg
+tests/klipper/parity/fixtures/bed_mesh_probe.cfg
+tests/klipper/parity/fixtures/macros.cfg
+tests/klipper/parity/fixtures/multi_extruder.cfg
+tests/klipper/parity/fixtures/input_shaper_adxl.cfg
+tests/klipper/parity/fixtures/full_featured.cfg
+tools/klipper_parity/generate_inventory.cpp   # or a C++ test helper
+docs/KlipperParityMatrix.md
+```
+
+A development-time Python script may optionally regenerate expected data from upstream, but it must not be a runtime dependency and CI must be able to run without it. Prefer committing static expected files.
+
+### 7.2 Matrix rows
+
+For every fixture record:
+
+- config parse result;
+- startup error text category if invalid;
+- loaded object names;
+- registered command names;
+- command help keys;
+- mux registrations;
+- status keys/types for every object;
+- output lines for a scripted scenario;
+- error lines for invalid commands;
+- motion constraint decisions for scripted moves.
+
+### 7.3 Acceptance gate
+
+No phase is complete unless its new matrix rows are marked `PASS`. A row may not be marked pass because a command exists; it must pass behavior/output/status criteria.
+
+---
+
+## 8. Phase 1 — core errors, reactor, printer object model, and threading
+
+### 8.1 Create `include/tether/klipper/host/Errors.hpp`
+
+Implement distinct exception types:
+
+```cpp
+class CommandError : public std::runtime_error {};
+class ConfigError : public std::runtime_error {};
+class PinError : public ConfigError {};
+class McuError : public std::runtime_error {};
+class ShutdownRequested : public std::runtime_error {};
+```
+
+Do not use `std::expected` across module boundaries; native semantics are exception-like and module code will be much clearer if validation errors throw `CommandError`/`ConfigError`.
+
+### 8.2 Create `Reactor` and cooperative tasks
+
+Files:
+
+```text
+include/tether/klipper/host/Reactor.hpp
+include/tether/klipper/host/ReactorTask.hpp
+src/klipper/host/Reactor.cpp
+src/klipper/host/ReactorTask.cpp
+```
+
+Required API:
+
+```cpp
+class Reactor {
+public:
+    static constexpr double NOW = 0.0;
+    static constexpr double NEVER = 9999999999999999.0;
+
+    using TimerCallback = std::function<double(double eventtime)>;
+
+    double monotonic() const;
+    TimerHandle registerTimer(TimerCallback cb, double waketime = NEVER);
+    void updateTimer(TimerHandle, double waketime);
+    void unregisterTimer(TimerHandle);
+
+    void post(std::function<void()>);       // cross-thread safe
+    CallbackHandle registerCallback(std::function<void(double)>); // reactor-thread callback
+    CallbackHandle registerAsyncCallback(std::function<void(double)>); // cross-thread safe
+    FdHandle registerFd(int fd, std::function<void(double)> readCb,
+                        std::function<void(double)> writeCb = {});
+    void unregisterFd(FdHandle);
+    void setFdWake(FdHandle, bool readWake, bool writeWake);
+    void pause(double waketime);            // synchronous test helper only
+    int run();
+    void stop();
+
+    ReactorMutex mutex();
+    ReactorPreventPause assertNoPause();
+};
+```
+
+Implement C++20 coroutine support:
+
+```cpp
+template<typename T>
+class Completion {
+public:
+    bool test() const;
+    void complete(T value);
+    // Awaitable; resumes the waiting coroutine on the reactor thread.
+};
+
+template<typename T>
+struct Task {
+    // standard coroutine promise; captures exceptions and propagates to caller
+};
+
+Task<void> runScript(std::string script);
+```
+
+Required semantics modeled on upstream `reactor.py`:
+
+- timers execute in waketime order;
+- a timer callback returning `NEVER` is one-shot;
+- returning a time reschedules it;
+- `post()`/async callbacks wake the event loop through a pipe/eventfd;
+- file-descriptor readers/writers are integrated into the same poll/select loop as timers, with edge/level behavior chosen so partial writes and repeated reads are not lost;
+- `ReactorMutex` is cooperative and FIFO;
+- `assertNoPause()` prevents coroutine yields in critical sections;
+- exceptions in reactor callbacks invoke printer shutdown, not process termination.
+
+Junior implementation guidance: implement timers and `post()` first with plain callbacks. Add coroutines second. Do not try to implement all module logic while designing coroutines.
+
+### 8.3 Tests
+
+Create `tests/klipper/test_klipper_host2_reactor.cpp` covering:
+
+- timer ordering;
+- timer cancellation;
+- cross-thread `post()` and async callback ordering;
+- pipe fd read/write wake handling, partial-write rearm, and fd unregistration;
+- completion wait/wakeup;
+- FIFO mutex behavior;
+- noPause violation detection in debug builds;
+- exception propagation into a recorded shutdown state.
+
+### 8.4 Create `Printer`
+
+Files:
+
+```text
+include/tether/klipper/host/Printer.hpp
+include/tether/klipper/host/PrinterObject.hpp
+include/tether/klipper/host/ModuleRegistry.hpp
+src/klipper/host/Printer.cpp
+src/klipper/host/ModuleRegistry.cpp
+```
+
+Mirror upstream `klippy.py`:
+
+```cpp
+class Printer {
+public:
+    void addObject(const std::string& name, std::shared_ptr<PrinterObject>);
+    std::shared_ptr<PrinterObject> lookupObject(const std::string& name); // throws
+    std::shared_ptr<PrinterObject> lookupObject(const std::string& name, std::nullptr_t) noexcept;
+    std::vector<std::pair<std::string,std::shared_ptr<PrinterObject>>> lookupObjects(std::string_view modulePrefix = {});
+
+    std::shared_ptr<PrinterObject> loadObject(ConfigWrapper& config, const std::string& section);
+    void registerEventHandler(std::string event, EventCallback);
+    void sendEvent(std::string event, EventArgs args = {});
+
+    void invokeShutdown(std::string msg, StatusMap details = {});
+    void invokeAsyncShutdown(std::string msg, StatusMap details = {});
+    void requestExit(ExitReason);
+    void setRolloverInfo(std::string name, std::optional<std::string> info, bool log = true);
+    std::pair<std::string,std::string> stateMessage() const; // message, category
+    bool isShutdown() const;
+    const StartArgs& startArgs() const;
+    Reactor& reactor();
+};
+```
+
+Exact object-name rules from upstream:
+
+- objects are keyed by full section names such as `output_pin my_pin`, not generic names;
+- `lookup_objects(module='mcu')` returns `mcu` plus all keys beginning `mcu `;
+- duplicate object names are config errors;
+- missing required objects are config errors.
+
+`ModuleRegistry` replaces Python dynamic imports. Register factories by module kind:
+
+```cpp
+registerModule("output_pin", ModuleKind::PrefixRequired, factory);
+registerModule("bed_mesh", ModuleKind::Singleton, factory);
+registerModule("homing", ModuleKind::Support, factory); // loadable support object
+```
+
+`Printer::loadObject(config, section, default)` must behave like upstream:
+
+1. Return the existing object if the full section name is already registered.
+2. Split the section at whitespace. The first word is the module name.
+3. If the section has an instance suffix, use the module's `load_config_prefix` equivalent; if it has no suffix, use its `load_config` equivalent.
+4. If the appropriate factory does not exist, return the supplied default when one was supplied; otherwise throw `ConfigError("Unable to load module '<section>'")`-equivalent.
+5. Store the newly created object under the full section name before or exactly as upstream semantics require. Be careful with recursive object loading; infinite recursion must produce a controlled error, not stack overflow.
+6. A module factory may create auxiliary internal objects but must not register extra printer objects under names upstream would not create.
+
+Some upstream files are support implementation units rather than independently configured modules. Preserve those distinctions instead of exposing everything as a config module.
+
+`PrinterObject` must expose:
+
+```cpp
+virtual StatusMap getStatus(double eventtime);
+virtual std::pair<bool,std::string> stats(double eventtime);
+```
+
+Modules must implement behavior in the same object; delete the old pattern of behavior-less status holders.
+
+---
+
+## 9. Phase 2 — config parser and validation parity
+
+The current parser in `include/tether/klipper/config/ConfigParser.hpp` is not close enough: it drops malformed input, treats unknown sections as warnings, does not implement Python configparser continuation behavior correctly, and does not implement autosave semantics. Leave it for legacy users, but do not use it in host2.
+
+### 9.1 Create `ConfigFile` and `ConfigWrapper`
+
+Files:
+
+```text
+include/tether/klipper/host/ConfigFile.hpp
+include/tether/klipper/host/ConfigWrapper.hpp
+src/klipper/host/ConfigFile.cpp
+```
+
+Implement these exact upstream features from `configfile.py`:
+
+1. `RawConfigParser(strict=False, inline_comment_prefixes=(';', '#'))` behavior.
+2. Section parsing with duplicate sections/options resolved according to `strict=False` semantics (later definitions win; verify exact behavior with tests).
+3. Python configparser multi-line continuation: continuation lines begin with whitespace and become part of the prior option. Preserve newlines in macro bodies exactly as Python configparser exposes them.
+4. Inline comments and the upstream pre-strip of `#` comments. Be careful: upstream strips from the first `#` in a line before parsing.
+5. `[include spec]` support:
+   - resolve relative to including file;
+   - support globs;
+   - sort glob results;
+   - direct missing file is an error;
+   - empty wildcard expansion is okay;
+   - recursive includes are errors;
+   - parse buffered chunks linearly so override ordering matches upstream.
+6. CRLF normalization to LF.
+7. Preserve section insertion order and option insertion/order semantics needed by `sections()`, `options()`, `get_prefix_sections()`, and deterministic module loading. A plain unordered `std::map` is insufficient unless paired with insertion-order vectors.
+8. Autosave block extraction using the exact `SAVE_CONFIG` header.
+9. Duplicate stripping between regular config and autosave config.
+10. Include-conflict detection for autosave values.
+11. `SAVE_CONFIG` atomic write behavior:
+    - write temporary file;
+    - rename existing config to timestamped backup;
+    - rename temporary into place;
+    - request restart.
+
+### 9.2 Typed access with use tracking
+
+`ConfigWrapper` must implement upstream methods:
+
+```cpp
+get(option, default/sentinel)
+getInt(..., minval/maxval)
+getFloat(..., minval/maxval/above/below)
+getBool(...)
+getChoice(...)
+getList(...)
+getIntList(...)
+getFloatList(...)
+getPrefixOptions(prefix)
+getPrefixSections(prefix)
+deprecate(option, optionalValue)
+```
+
+Every successful access records `(lowercase_section, lowercase_option) -> typed value` in access tracking unless `note_valid=false`. A default that is actually used is recorded **only when it is not `None`**, matching upstream `_get_wrapper`. This tracking drives both unused validation and `configfile.settings` status.
+
+Implement exact error forms, at least semantically:
+
+- missing required option;
+- unparsable option;
+- min/max/above/below violation;
+- invalid choice;
+- invalid list count.
+
+### 9.3 Strict validation
+
+After all modules load, replicate upstream `ConfigValidate::check_unused`:
+
+- every section must correspond to a loaded/valid object or accessed section;
+- every option must have been consumed or be an autosave option;
+- unknown sections/options throw `ConfigError` and prevent ready state.
+
+### 9.4 Tests
+
+Create `tests/klipper/test_klipper_host2_config.cpp` with cases for:
+
+- comments and inline comments;
+- quoted `#` behavior (match upstream even if surprising);
+- indented multi-line macro bodies;
+- duplicate options;
+- include ordering and recursive include errors;
+- glob include ordering;
+- autosave parse/write round trip;
+- unused section and unused option errors;
+- min/max/above/below and list parsing errors;
+- `configfile.settings` content/type fidelity.
+
+---
+
+## 10. Phase 3 — native G-code command representation and dispatcher
+
+The current `GCodeExecutor` in `include/tether/klipper/klippy/GCodeExecutor.hpp` mixes CNC behavior, callbacks, and silent fallback. Do not extend it for host2. Implement a native dispatcher.
+
+### 10.1 Create `GcodeCommand`
+
+File: `include/tether/klipper/host/GcodeCommand.hpp`
+
+Mirror upstream `GCodeCommand`:
+
+```cpp
+class GcodeCommand {
+public:
+    std::string command() const;
+    std::string commandline() const;
+    const ParamMap& params() const;
+    std::string rawParams() const;
+    bool ack(std::optional<std::string> msg = std::nullopt);
+
+    std::string get(std::string name);                    // required
+    std::string get(std::string name, std::string def);
+    int getInt(... minval/maxval ...);
+    double getFloat(... minval/maxval/above/below ...);
+};
+```
+
+Behavior requirements:
+
+- params remain strings until typed access;
+- missing required parameter throws `CommandError` with command line context;
+- numeric conversion failure throws;
+- range failures throw;
+- `ack()` emits exactly one `ok`/`ok msg` only when `need_ack` is true;
+- `rawParams` handles leading line numbers and trailing `*checksum` exactly like upstream.
+
+### 10.2 Implement upstream lexical parsing
+
+File: `src/klipper/host/GcodeDispatch.cpp`
+
+Replicate the upstream regex behavior:
+
+```python
+args_r = re.compile('([A-Z_]+|[A-Z*])')
+parts = args_r.split(line.upper())
+```
+
+Implement this exact algorithm:
+
+1. `origline = trim_ascii_whitespace(input_line)`; preserve it as the command line exactly, including lowercase letters and comments.
+2. Make a parse copy of `origline`, truncate it at the first `;`, uppercase it, then split it with the equivalent of the capturing regex above. Because the regex captures, Python-style `re.split` yields alternating non-token/token fragments. Return the same alternating vector from the C++ implementation so golden tests can compare it directly.
+3. If `join(parts[0:2]) == "N"`, the command is `trim(join(parts[3:5]))`; otherwise it is `trim(join(parts[0:3]))`.
+4. Build traditional params from odd/even pairs exactly as upstream: for `i = 1, 3, 5...`, key `parts[i]`, value `trim(parts[i+1])` when present. Do not reject unusual keys at this layer.
+5. If no alphabetic parameter text follows commands such as `M117`, the command string can legitimately contain a space (for example `M117 123`). Preserve upstream's special re-dispatch logic for `M117`, `M118`, and `M23` in `cmd_default`.
+6. Native Klipper does not validate checksums. A trailing `*digits` is only ignored when extracting raw extended parameters; it is not a CRC acceptance check.
+
+`getRawCommandParameters()` must reproduce upstream exactly:
+
+```cpp
+param_start = command.size();
+param_end = origline.size();
+if uppercase(origline.prefix(command.size())) != command:
+    param_start += uppercase(origline).find(command);
+    star = origline.rfind('*');
+    if star != npos and suffix_after_star_is_all_digits:
+        param_end = star;
+if origline[param_start] is whitespace:
+    ++param_start;
+return origline.substr(param_start, param_end - param_start);
+```
+
+This preservation of case/spacing is what makes `M117`, `M118`, `M23`, macro `rawparams`, and shlex parsing behave correctly.
+
+Do not use the RS274 lexer. Implement the split manually and add golden tests for:
+
+- `G1 X1 Y2`;
+- lowercase input;
+- `N123 G1 X1*45`;
+- extended commands with underscores;
+- `M117 text with spaces and numbers`;
+- `M118 text`;
+- `M23 filename with spaces`;
+- empty/comment-only lines;
+- malformed lines.
+
+### 10.3 Implement POSIX shlex subset for extended commands
+
+File: `include/tether/klipper/host/Shlex.hpp`
+
+Required behavior:
+
+- whitespace splitting;
+- single and double quotes;
+- backslash escaping compatible with POSIX shlex;
+- comments `#` and `;`;
+- malformed quoting -> `CommandError("Malformed command ...")`;
+- split each token at the first `=`;
+- uppercase parameter names.
+
+### 10.4 Implement `GcodeDispatch`
+
+Required state and behavior:
+
+- `ready_handlers`, `base_handlers`, active `handlers`;
+- pre-ready commands: `M110`, `M112`, `M115`, `RESTART`, `FIRMWARE_RESTART`, `ECHO`, `STATUS`, `HELP`;
+- command registration validation from upstream `register_command`;
+- unregister/rename support used by macros;
+- mux command registration, duplicate validation, and detailed invalid-value errors;
+- command help/status map;
+- output handlers;
+- `run_script` under the cooperative G-code mutex;
+- `run_script_from_command` without acks;
+- command errors emit `//` context when multiline and `!! firstline`;
+- unknown commands emit `// Unknown command:"..."` when ready and errors when not ready;
+- upstream special cases for unavailable `M105`, `M21`, heater-off and fan-off commands;
+- `M112` invokes shutdown;
+- `M115` returns native firmware identification shape;
+- `STATUS`, `HELP`, `RESTART`, `FIRMWARE_RESTART` behavior.
+
+### 10.5 Implement `gcode_io`
+
+Native klippy always has a `gcode_io` object even though embedders often interact through webhooks. Implement the equivalent behavior:
+
+- register the configured input file descriptor/PTY with the reactor when one is supplied;
+- buffer partial bytes and dispatch complete newline-terminated commands;
+- decode input using the same byte/error handling behavior as upstream;
+- write response lines to the same output pipe while it is active;
+- track `bytes_read` in `stats()`;
+- do not block the reactor while waiting for input;
+- cleanly deactivate output on write errors.
+
+In embedded use there may be no PTY, in which case the object exists but no fd reader is active. The UDS `gcode/script` path is not a replacement for this object because upstream tests and integrations can exercise both independently.
+
+### 10.6 Remove silent failure
+
+Acceptance tests must prove:
+
+- `executeGcode("DOES_NOT_EXIST")` produces an unknown-command response/error;
+- missing required extended parameters produce `!!` errors;
+- malformed extended params produce errors;
+- invalid mux values produce upstream-style suggestions/options.
+
+---
+
+## 11. Phase 4 — real Jinja macro system
+
+Replace `include/tether/klipper/klippy/GCodeMacro.hpp` for host2. Keep it only for legacy compilation.
+
+### 11.1 Implement Python literal parser
+
+File: `include/tether/klipper/host/PythonLiteral.hpp`
+
+Support the `ast.literal_eval` subset used by Klipper macro variables:
+
+- strings with Python quoting/escapes;
+- integers/floats;
+- booleans `True`/`False`;
+- `None`;
+- lists;
+- tuples;
+- dictionaries;
+- nested combinations.
+
+Represent values in a `VariantValue` type that can serialize to JSON/status. Reject non-literals and non-JSON-serializable values exactly as upstream does via `json.dumps`.
+
+### 11.2 Template context
+
+File: `include/tether/klipper/host/TemplateEngine.hpp`
+
+Construct context containing:
+
+- macro `variable_*` values;
+- `params`: named command parameters as strings;
+- `rawparams`: exact raw suffix;
+- `printer`: object status materialization;
+- `action_emergency_stop`;
+- `action_respond_info`;
+- `action_raise_error`;
+- `action_call_remote_method`.
+
+For `printer`, implement the upstream `GetStatusWrapper` semantics, not a static snapshot unless the engine integration can prove semantic equivalence:
+
+- lookup is lazy by object name and cached per wrapper;
+- the first lookup fixes one event time for the whole render;
+- object status is queried under a no-pause guard;
+- returned status is deep-copied so template mutation cannot mutate live module state;
+- missing/non-status objects raise a template-visible key error;
+- `in` and iteration operate over objects that provide `get_status`.
+
+If stock Jinja2Cpp cannot bind such a dynamic object faithfully, patch/fork it or implement the template engine adapter needed for this behavior. Do not silently downgrade to pre-materializing every object if that changes observable behavior; it can invoke expensive or erroneous status methods that a native macro never touches and can alter `in`/iteration behavior.
+
+Implement a central `PrinterGCodeMacro` support object registered as `gcode_macro` when first loaded. It owns the template environment with upstream delimiters (`{%`, `%}`, `{`, `}`), implements `load_template(config, option, default)`, creates the common action/printer context, and is reused by modules outside `[gcode_macro]` — including `virtual_sdcard`, `homing_override`, `gcode_button`, filament sensors, probe activation templates, `delayed_gcode`, `idle_timeout`, and display/menu templates. `load_template` errors must include template name, line number, source line, and upstream-style diagnostic information.
+
+### 11.3 Macro object behavior
+
+Implement upstream `GCodeMacro` semantics:
+
+- object name `[gcode_macro name]` becomes command `NAME` uppercase;
+- macro section names with extra whitespace-separated words are config errors;
+- `description` controls help text;
+- `rename_existing` validation and delayed rename at `klippy:connect`;
+- command type mismatch (`traditional` vs extended) is a config error;
+- if the command being renamed does not exist at connect time, startup/connect fails with a config error;
+- `SET_GCODE_VARIABLE` mux registration with `MACRO=name` where `name` preserves the config spelling used by upstream;
+- every `variable_*` option is parsed at config load with Python-literal semantics, stripped of the prefix, deep-copied into the macro's variables, and rejected if not JSON-serializable;
+- macro object `get_status()` returns those variables;
+- variables copied into template context before action/printer context is added;
+- `params` is the traditional command parameter dictionary and `rawparams` is the raw suffix;
+- recursion protection using per-macro `in_script` with reliable reset through RAII/finally semantics;
+- template syntax errors are config errors with line information;
+- render/evaluation errors become command errors;
+- rendered output is executed through `run_script_from_command`;
+- `action_call_remote_method` logs/consumes webhooks command errors as upstream does rather than accidentally aborting unrelated template evaluation.
+
+### 11.4 Tests
+
+Create fixture `tests/klipper/parity/fixtures/macros.cfg` covering at least:
+
+- `{% if %}`, `{% elif %}`, `{% else %}`;
+- `{% for %}` over arrays and printer object fields;
+- filters such as `default`, `round`, `int`, `float`, `length`;
+- printer object lookup;
+- missing object behavior;
+- variables and `SET_GCODE_VARIABLE`;
+- recursion error;
+- macro overriding `M104` or another builtin using `rename_existing`;
+- actions;
+- multiline output execution ordering.
+
+---
+
+## 12. Phase 5 — pins, MCU, and host-side step generation substrate
+
+### 12.1 Implement pins
+
+File: `include/tether/klipper/host/Pins.hpp`
+
+Mirror upstream `pins.py`:
+
+- chip lookup (`mcu` and named MCUs);
+- pin inversion/pullup syntax (`!`, `^`, `~` as upstream specifies);
+- pin aliases from `[board_pins]`;
+- `duplicate_pin_override`;
+- endstop/analog/digital/pwm pin parameter objects;
+- exact duplicate-pin errors;
+- pin reservation/sharing rules.
+
+### 12.2 Refactor existing low-level MCU protocol into host MCU objects
+
+Reuse but do not blindly keep unchanged:
+
+```text
+include/tether/klipper/klippy/KlippyHost.hpp
+src/klipper/klippy/KlippyHost.cpp
+include/tether/klipper/protocol/*
+include/tether/klipper/reliability/*
+include/tether/klipper/transport/*
+```
+
+Create `host::MCU` in `host/Mcu.hpp` implementing upstream `mcu.py` semantics:
+
+- identify/data dictionary download;
+- dynamic command lookup and command tags;
+- OID allocation;
+- config command accumulation and restart config transmission;
+- clock conversion and clock-sync estimation;
+- `estimated_print_time`;
+- restart methods (`command`, `rpi_usb`, `cheetah` where applicable);
+- MCU constants exposure;
+- connect/start/stop/error states;
+- stats (`bytes_read`, `bytes_write`, retransmits, awake time);
+- multi-MCU clock calibration.
+
+The existing zlib-compatible dictionary work must remain mandatory for interoperability.
+
+Use this disposition map for existing code:
+
+| Existing Tether component | Required disposition |
+|---|---|
+| `protocol/DataDictionary.*`, `CommandTable.*`, `ParameterFormat.*`, `Vlq.hpp`, `MessageBlock.hpp`, `BlockParser.*` | Adapt into host-side message parsing/encoding. Audit every type/tag/encoding rule against `msgproto.py`; do not assume current behavior is complete. |
+| `reliability/SerialQueue.*`, `AckMessage.hpp`, `RtoEstimator.hpp`, `SequenceCounter.hpp` | Adapt into the equivalent of `serialhdl.py`. Add exact scheduling, ack wait, retransmission, block parsing, shutdown, and statistics semantics. |
+| `transport/*` | Keep as byte-stream implementations. Add a loopback URI/factory needed by tests, but keep transport independent from host state. |
+| `clock/ClockSync.hpp`, `McuClock.hpp`, `MultiMcuSync.hpp` | Audit against `clocksync.py` and `mcu.py`. Replace if they do not implement clock-estimation/filtering behavior exactly enough for homing and multi-MCU timing. |
+| `klippy/KlippyHost.*` | Split into `host::MCU`, connection/config helper, command wrappers, and serial handler. Do not keep it as one monolithic host/protocol object. |
+| `motion/MotionTranslator.hpp`, `MotionDispatcher.hpp` | Do not use as the native Klipper production path. They may remain as opt-in Tether motion research adapters or golden-comparison helpers, but native motion must go through toolhead/trapq/itersolve/stepcompress. |
+| `objects/Stepper.*`, `objects/Endstop.hpp`, `objects/Sync.hpp` | Treat primarily as device-side MCU simulation/test infrastructure. Host-side stepper/endstop abstractions need different responsibilities. |
+| `klippy/MultiMcuManager.hpp` | Replace with native per-MCU object ownership and primary/secondary clock synchronization. |
+
+### 12.3 Implement trsync/endstop triggering
+
+Files:
+
+```text
+host/Endstop.hpp
+host/Trsync.hpp
+```
+
+Implement:
+
+- MCU endstop registration;
+- `home_start`, `home_wait`, `query_endstop`;
+- trigger completion objects;
+- multi-endstop completion composition;
+- timeout/error behavior;
+- trigger-time-to-position conversion using stepper history.
+
+### 12.4 Port the motion queue substrate
+
+Implement in C++ the semantics of upstream:
+
+```text
+klippy/extras/motion_queuing.py
+klippy/chelper/trapq.c
+klippy/chelper/stepcompress.c
+klippy/chelper/steppersync.c
+klippy/chelper/itersolve.c
+```
+
+Recommended classes:
+
+```cpp
+class TrapQ;             // trapezoid queue/history
+class StepCompress;      // compresses step times to queue_step messages
+class StepperSync;       // per-MCU synchronization
+class SyncEmitter;       // per-stepper emitter
+class IterSolve;         // inverse kinematics step-time generation
+class MotionQueuing;     // flush policy and drip-mode handling
+```
+
+Required exact constants from upstream:
+
+- `BUFFER_TIME_HIGH = 1.0`
+- `BUFFER_TIME_START = 0.250`
+- `PRIMING_CMD_TIME = 0.100`
+- `LOOKAHEAD_FLUSH_TIME = 0.150`
+- `BGFLUSH_LOW_TIME = 0.200`
+- `BGFLUSH_HIGH_TIME = 0.400`
+- `BGFLUSH_SG_LOW_TIME = 0.450`
+- `BGFLUSH_SG_HIGH_TIME = 0.700`
+- `BGFLUSH_EXTRA_TIME = 0.250`
+- `MOVE_HISTORY_EXPIRE = 30.`
+- `MIN_KIN_TIME = 0.100`
+- `STEPCOMPRESS_FLUSH_TIME = 0.050`
+- `SDS_CHECK_TIME = 0.001`
+- `DRIP_SEGMENT_TIME = 0.050`
+- `DRIP_TIME = 0.100`
+
+Do not approximate the flush logic. It controls whether motion can be streamed without underruns and is central to homing/probing.
+
+### 12.5 Implement host `MCUStepper`
+
+File: `host/McuStepper.hpp`
+
+Mirror upstream `MCU_stepper`:
+
+- rotation distance/steps per rotation/step distance;
+- same-MCU validation for step/dir;
+- invert direction and step pulse duration;
+- step-on-both-edges feature negotiation based on MCU constants;
+- `config_stepper`, `reset_step_clock`, `queue_step`, `set_next_step_dir` commands;
+- commanded position/mcu position conversion;
+- past position lookup through compressed history;
+- active callback checks.
+
+### 12.6 Implement config-level steppers and rails
+
+Files:
+
+```text
+host/PrinterStepper.hpp
+host/Rail.hpp
+src/klipper/host/PrinterStepper.cpp
+src/klipper/host/Rail.cpp
+```
+
+Implement upstream helpers from `klippy/stepper.py`:
+
+1. `PrinterStepper(config, units_in_radians)`:
+   - parse `step_pin`/`dir_pin` through `Pins` with inversion support;
+   - enforce same-MCU step/dir placement through `MCUStepper`;
+   - implement `step_pulse_duration` validation;
+   - register the stepper with `stepper_enable`, `force_move`, and `motion_report` support modules exactly as upstream.
+2. `parse_step_distance` semantics:
+   - `rotation_distance` vs angular/radian mode inference;
+   - `microsteps` and `full_steps_per_rotation` validation, including the divisible-by-four rule;
+   - nested `gear_ratio` parsing using `:` and `,` separators and multiplication of numerator/denominator pairs;
+   - returned steps-per-rotation includes gearing.
+3. `GenericPrinterRail` semantics:
+   - one or more steppers/endstops per rail;
+   - endstop pin lookup including virtual probe endstops;
+   - `position_endstop`, `position_min`, `position_max` validation;
+   - `homing_speed`, `homing_retract_speed`, `homing_retract_dist`, `second_homing_speed`;
+   - inference of `homing_positive_dir` using the upstream quarter-axis rule and explicit error when it cannot infer safe direction;
+   - invalid direction/endstop combinations must be config errors.
+4. Multi-stepper rail support for additional sections formed by appending digits to the primary section name (for example `[stepper_x1]`, `[stepper_x2]` when the primary is `[stepper_x]`), including shared endstop mapping and multi-endstop homing consistency. Implement upstream `LookupRail` and `LookupMultiRail` behavior distinctly.
+5. Rails own configuration and motion-constraint metadata; they do not perform homing directly. Homing remains in the homing state machine.
+
+Add unit tests for every invalid combination upstream rejects. This is an area where silent acceptance creates physically dangerous machine configurations.
+
+---
+
+## 13. Phase 6 — native kinematics and toolhead
+
+### 13.1 Implement kinematic interfaces
+
+Files:
+
+```text
+host/Kinematics.hpp
+host/kinematics/*.hpp
+src/klipper/host/kinematics/*.cpp
+```
+
+Interface requirements:
+
+```cpp
+class Kinematics {
+public:
+    virtual std::vector<Rail*> rails() = 0;
+    virtual void checkMove(Move&) = 0;
+    virtual Coord calcPosition() = 0;
+    virtual void setPosition(Coord newpos, std::string homingAxes) = 0;
+    virtual void noteZNotHomed() = 0;
+    virtual void clearHomingState() = 0;
+    virtual StatusMap getStatus(double eventtime) = 0;
+};
+```
+
+Implement all upstream kinematics:
+
+- `cartesian`
+- `corexy`
+- `corexz`
+- `delta`
+- `deltesian`
+- `generic_cartesian` including `SET_STEPPER_CARRIAGES`
+- `hybrid_corexy`
+- `hybrid_corexz`
+- `idex_modes` and dual-carriage state save/restore
+- `kinematic_stepper`
+- `none`
+- `polar`
+- `rotary_delta`
+- `winch`
+- `extruder` as an extra-axis implementation, not XYZ kinematics
+
+Each one must implement homed-axis logic, rail limits, `check_move`, inverse position calculation, and stepper kinematics generation. Do not use the simplified `tether::kinematics::KinematicsTransform` as the source of truth; it is mathematically incomplete for parity.
+
+Implement a separate `KinematicsRegistry` mapping the `[printer] kinematics` string to a `load_kinematics(toolhead, config)` factory. Unknown kinematics must produce the upstream-style config error. Do not silently fall back to Cartesian. Kinematics factories are distinct from extras-module factories because upstream loads them through `klippy/kinematics/<name>.py`, not `extras/<name>.py`.
+
+### 13.2 Implement `Move` exactly
+
+File: `host/Move.hpp`
+
+Implement the fields and formulas in upstream `toolhead.py`:
+
+- `axes_d`, `axes_r`, `move_d`, `min_move_t`;
+- extrude-only behavior (`is_kinematic_move=false`, high accel);
+- `max_start_v2`, `max_cruise_v2`, `delta_v2`, `next_junction_v2`;
+- minimum-cruise-ratio pseudo-acceleration fields;
+- `limit_speed`, `limit_next_junction_speed`;
+- `calc_junction` including approximated centripetal velocity and junction deviation;
+- `set_junction` calculating accel/cruise/decel distances and times.
+
+Write algebra tests independent of motion hardware. These are deterministic and should match hand-computed/upstream-generated vectors.
+
+### 13.3 Implement `LookaheadQueue`
+
+Port the backward/forward algorithms exactly:
+
+- backward pass computes reachable start velocities;
+- minimum-cruise-ratio logic;
+- lazy flushing;
+- forward pass propagates cruise velocities;
+- queue flush count and `junction_flush` timing.
+
+### 13.4 Implement `Toolhead`
+
+File: `host/Toolhead.hpp`
+
+Required behavior:
+
+- commanded position of arbitrary dimensionality (`x,y,z,e,...` extra axes);
+- print-time tracking;
+- priming states (`NeedPrime`, `Priming`, main);
+- pause/backpressure behavior based on estimated print time;
+- `move`, `manual_move`, `dwell`, `wait_moves`;
+- `set_position` with trapq position reset and event;
+- extra axes add/remove/status;
+- drip moves for homing/probing;
+- shutdown behavior;
+- native status keys: `print_time`, `stalls`, `estimated_print_time`, `extruder`, `position`, `max_velocity`, `max_accel`, `minimum_cruise_ratio`, `square_corner_velocity`, `extra_axes`, plus kinematics-provided keys.
+
+Implement `ToolHeadCommandHelper` exactly. It registers:
+
+- `G4` — dwell in milliseconds from parameter `P`;
+- `M400` — wait for current moves to finish;
+- `SET_VELOCITY_LIMIT` — update/report `VELOCITY`, `ACCEL`, `SQUARE_CORNER_VELOCITY`, `MINIMUM_CRUISE_RATIO` with upstream validation and six-decimal response formatting;
+- `M204` — upstream acceleration compatibility behavior using `S` or minimum of `P` and `T`, including the upstream informational error when neither form is valid.
+
+### 13.5 Extruder object and motion constraints
+
+Implement `klippy/kinematics/extruder.py` semantics:
+
+- pressure advance and smooth time;
+- extrude-only velocity/acceleration limits;
+- filament cross-section checks;
+- minimum extrude temperature;
+- max extrude-only ratio errors;
+- motion queue synchronization (`SYNC_EXTRUDER_MOTION`);
+- `ACTIVATE_EXTRUDER` mux behavior and extruder position handoff/events. Do not implement built-in `T0`/`T1` tool-change commands as native behavior merely because other firmware uses them; upstream uses `ACTIVATE_EXTRUDER` unless a user macro defines `T0`/`T1`;
+- past position calculation;
+- `SET_PRESSURE_ADVANCE` as both a normal command and an `EXTRUDER` mux;
+- `SET_E_ROTATION_DISTANCE` with the exact pinned-upstream name, including mux behavior where upstream provides it;
+- correct status keys (`pressure_advance`, `smooth_time`, `motion_queue`).
+
+---
+
+## 14. Phase 7 — `gcode_move` and correct basic motion semantics
+
+Implement upstream `extras/gcode_move.py` rather than the current executor logic.
+
+Required state:
+
+- `last_position`;
+- `base_position`;
+- `homing_position`;
+- absolute/relative XYZ and E modes;
+- speed, speed factor, extrude factor;
+- coordinate transform hooks used by bed mesh/skew/etc.
+
+Required commands registered directly by `gcode_move`:
+
+- `G0`, `G1`, `G20`, `G21`, `G90`, `G91`, `G92`;
+- `M82`, `M83`, `M114`, `M220`, `M221`;
+- `SET_GCODE_OFFSET`;
+- `SAVE_GCODE_STATE`, `RESTORE_GCODE_STATE`;
+- `GET_POSITION`.
+
+Do not register `G4` here: upstream `G4` belongs to `ToolHeadCommandHelper`. Do not register `G2`/`G3` here: upstream arc commands belong to `gcode_arcs`. `G28` belongs to the homing support module; `gcode_move` must nevertheless interact correctly with homing events and position resets.
+
+Critical corrections relative to current Tether behavior:
+
+1. `M221` must actually scale E deltas.
+2. `G20` must follow upstream behavior exactly; upstream currently rejects it with “Machine does not support G20 (inches) command.”
+3. `G92` changes logical position through base/homing position bookkeeping; it must not redefine physical machine position.
+4. `M114` output must use native rounding/formatting.
+5. `GET_POSITION` must report mcu, stepper, kinematic, toolhead, gcode, base, and homing positions as upstream does.
+6. Only one authority may transform coordinates. Remove the current executor/callback double-transform pattern.
+
+---
+
+## 15. Phase 8 — homing and probing
+
+### 15.1 Homing
+
+Implement `extras/homing.py` semantics:
+
+- rails and multi-stepper endstop coordination;
+- `position_endstop`, `position_min`, `position_max` validation;
+- positive/negative homing directions;
+- retract distance and second homing speed;
+- drip-mode motion;
+- endstop trigger-time capture;
+- stepper-position-at-trigger reconstruction;
+- multi-endstop consistency checks;
+- probe virtual-endstop support;
+- `homing_override`;
+- `endstop_phase` support.
+
+The existing `objects/Homing.hpp` and `HomingAxisSimulator` are not sufficient. They may remain for simulation tests, but production homing must use `host::Toolhead::dripMove()` and `host::MCU_endstop` trigger completion.
+
+### 15.2 Probe/manual probe
+
+Implement all behavior in:
+
+```text
+extras/probe.py
+extras/manual_probe.py
+```
+
+Required commands include:
+
+- `PROBE`;
+- `QUERY_PROBE`;
+- `PROBE_CALIBRATE`;
+- `PROBE_ACCURACY`;
+- `Z_ENDSTOP_CALIBRATE`;
+- `TESTZ`, `ACCEPT`, `ABORT`, `NEXT` as applicable;
+- `Z_OFFSET_APPLY_PROBE` and `Z_OFFSET_APPLY_ENDSTOP`. Note that upstream does **not** expose a command literally named `Z_OFFSET_APPLY_DELTA_ENDSTOPS`; on delta printers the same `Z_OFFSET_APPLY_ENDSTOP` command is bound to delta-endstop adjustment logic.
+
+Required behavior:
+
+- multi-probe sampling, median/average selection, retries, lift speed, sample retract distance;
+- probe offsets;
+- probe-as-endstop through `probe:z_virtual_endstop`;
+- session state for manual probe;
+- correct abort/cleanup;
+- correct `save_config` integration.
+
+No fake probe accuracy data. If there is no physical/virtual probe event source, command startup must fail.
+
+---
+
+## 16. Phase 9 — virtual SD, print lifecycle, pause/resume, and print stats
+
+Implement upstream `extras/virtual_sdcard.py`, `pause_resume.py`, and `print_stats.py` as reactor-native modules.
+
+### 16.1 Virtual SD requirements
+
+- file root handling and path safety;
+- file size, position, progress, active/paused state;
+- `M20`, `M21`, `M23`, `M24`, `M25`, `M26`, `M27`;
+- `SDCARD_PRINT_FILE`, `SDCARD_RESET_FILE`;
+- autonomous work handler streaming lines into `GcodeDispatch::runScript`;
+- gcode mutex contention behavior;
+- error handling and configured `on_error_gcode`;
+- correct EOF completion;
+- pause state must stop further dispatch;
+- cancel/reset must safely interrupt streaming;
+- file-position tracking must account for bytes, not line count.
+
+### 16.2 Pause/resume requirements
+
+Implement commands:
+
+- `PAUSE`;
+- `RESUME`;
+- `CANCEL_PRINT`;
+- `CLEAR_PAUSE`.
+
+Integrate with virtual SD, `print_stats`, and user macros. M24/M25 are not substitutes for these commands.
+
+### 16.3 Print stats/display status/exclude object
+
+Implement:
+
+- `print_stats` state (`standby`, `printing`, `paused`, `complete`, `cancelled`, `error` as upstream), durations, filament used, filename;
+- `SET_PRINT_STATS_INFO`;
+- `display_status` progress/message behavior and `M117`/`M73`;
+- `exclude_object` object tracking/commands/status/UDS endpoint where upstream provides it.
+
+Acceptance test: starting a print through `printer/print/start` must execute lines without example-application pumping. The current manual pump in `examples/klipper_http.cpp` must be removed after migration.
+
+---
+
+## 17. Phase 10 — core bed leveling and printer operation modules
+
+Implement these modules before long-tail hardware modules because many real configs depend on them:
+
+```text
+bed_mesh, bed_tilt, bed_screws, screws_tilt_adjust, z_tilt,
+quad_gantry_level, skew_correction, z_thermal_adjust,
+axis_twist_compensation, delta_calibrate,
+safe_z_home, idle_timeout, firmware_retraction, gcode_arcs,
+manual_stepper, force_move, stepper_enable, extruder_stepper,
+tuning_tower, delayed_gcode, save_variables, sdcard_loop
+```
+
+For each module, port behavior from the exact upstream file listed in Appendix A. Important non-negotiables:
+
+- no hard-coded Z-tilt/gantry positions; use config;
+- bed mesh must perform real probe sequencing and mesh interpolation;
+- `BED_MESH_PROFILE` save/load/remove semantics and `SAVE_CONFIG` integration;
+- skew correction must integrate with `gcode_move` transform hooks;
+- `force_move` uses manual stepper control and correct `SET_KINEMATIC_POSITION`;
+- `firmware_retraction` implements `G10/G11`, `SET_RETRACTION`, `GET_RETRACTION` behavior;
+- `gcode_arcs` implements real `G2/G3` segmentation and `M73`/pause integration as upstream;
+- `delayed_gcode` uses reactor timers;
+- `save_variables` persists in the native format/location semantics.
+
+---
+
+## 18. Phase 11 — heaters, fans, sensors, output pins, and safety
+
+Implement thermal and IO semantics in dependency order.
+
+### 18.1 Heater core
+
+Modules:
+
+```text
+heaters, heater_bed, heater_generic, verify_heater, homing_heaters,
+temperature_sensor, temperature_mcu, temperature_host,
+temperature_combined, temperature_probe, thermistor,
+adc_temperature, spi_temperature
+```
+
+Required behavior:
+
+- sensor polling cadence and conversion;
+- heater PWM control loop using MCU clock/time semantics;
+- PID/profile behavior;
+- minimum/maximum temperature shutdown behavior;
+- `can_extrude` state;
+- `SET_HEATER_TEMPERATURE`;
+- `TEMPERATURE_WAIT` mux behavior and timeout/cancellation semantics;
+- `TURN_OFF_HEATERS`;
+- `M104/M109/M140/M190` behavior including temperature reports and wait semantics;
+- `PID_CALIBRATE` behavior.
+
+The current `objects::Heater` may be reused internally only if its control behavior is adapted to Klipper timing/status; it must not remain a fixed-temperature status stub.
+
+### 18.2 Fans
+
+Modules:
+
+```text
+fan, fan_generic, heater_fan, controller_fan, temperature_fan
+```
+
+Implement native commands including exact upstream names such as `SET_TEMPERATURE_FAN_TARGET`; do not expose incorrect aliases as native commands.
+
+### 18.3 Sensor families
+
+Implement all modules in the sensor wave listed in Appendix A. Hardware-independent parts must be implemented fully; hardware-dependent parts must generate correct MCU commands and parse real responses. If a physical backend is absent in loopback, use mock MCU responses rather than returning constant values.
+
+### 18.4 Pins/output/servo/buttons/LED
+
+Implement:
+
+```text
+output_pin, servo, gcode_button, buttons, multi_pin,
+static_digital_output, static_pwm_clock, pwm_tool, pwm_cycle_time,
+led, neopixel, dotstar, pca9533, pca9632
+```
+
+Commands must affect MCU pin objects or produce explicit startup errors if hardware support is unavailable. No map-only success behavior.
+
+---
+
+## 19. Phase 12 — input shaping, resonance testing, motion report
+
+Implement:
+
+```text
+input_shaper, shaper_calibrate, shaper_defs, resonance_tester,
+motion_report, motion_queuing, statistics,
+adxl345, icm20948, lis2dw, lis3dh, bmi160, mpu9250
+```
+
+Requirements:
+
+- correct `SET_INPUT_SHAPER` parameter names (`SHAPER_TYPE_X`, `DAMPING_RATIO_X`, `SHAPER_FREQ_X`, etc.) and validation;
+- shaper kinematics wrappers in the step generation path, not just stored parameters;
+- accelerometer command muxing and raw data capture;
+- resonance test motion sequencing using real toolhead motion;
+- measured axes noise and shaper calibration behavior;
+- `motion_report` live position/velocity/status fields;
+- shutdown on sensor communication errors consistent with upstream.
+
+---
+
+## 20. Phase 13 — TMC drivers, current control, filament sensors, advanced probes, displays, long-tail modules
+
+Implement every remaining upstream module. Do not ship partial command registration.
+
+### 20.1 TMC/current-control wave
+
+```text
+tmc, tmc2130, tmc2208, tmc2209, tmc2240, tmc2660, tmc5160, tmc_uart,
+ad5206, dac084S085, mcp4018, mcp4451, mcp4728
+```
+
+Requirements:
+
+- register decoding/encoding;
+- UART/SPI command generation;
+- `DUMP_TMC` real register contents;
+- `SET_TMC_CURRENT`;
+- `SET_TMC_FIELD`;
+- initialization error behavior;
+- correct per-driver config validation.
+
+### 20.2 Filament wave
+
+```text
+filament_switch_sensor, filament_motion_sensor,
+tsl1401cl_filament_width_sensor, hall_filament_width_sensor,
+palette2
+```
+
+Implement runout events, enable/disable, query status, width measurement conversion, logging commands, and all Palette2 commands or explicitly fail startup until complete. Do not leave half-connected command handlers.
+
+### 20.3 Advanced probe wave
+
+```text
+bltouch, smart_effector, probe_eddy_current,
+load_cell, load_cell_probe, ldc1612, angle
+```
+
+Implement probe deployment, debug/store commands, tap calibration, load-cell calibration/tare/read diagnostics, angle calibration/debug access, and virtual endstop integration.
+
+### 20.4 Display/menu wave
+
+Implement upstream display stack:
+
+```text
+klippy/extras/display/display.py      # core display support, including
+                                      # [display_data], [display_template],
+                                      # and [display_glyph] handling
+klippy/extras/display/font8x14.py     # font/glyph data support
+klippy/extras/display/hd44780.py
+klippy/extras/display/hd44780_spi.py
+klippy/extras/display/st7920.py
+klippy/extras/display/uc1701.py
+klippy/extras/display/aip31068_spi.py
+klippy/extras/display/menu.py
+klippy/extras/display/menu_keys.py
+klippy/extras/display/display.cfg     # upstream default display config data
+klippy/extras/display_status.py       # separate status/progress module
+```
+
+`display_data`, `display_template`, and `display_glyph` are **not** separate upstream Python modules at this baseline; they are config-section families implemented inside `display.py`. Do not invent a different module structure, but do implement those section families fully. Even though many users do not use displays, parity requires them. Template rendering in display modules must use the same template engine/context rules as macros, including the display-specific `render()` behavior described in upstream `Config_Reference.md`.
+
+### 20.5 Remaining utility/hardware modules
+
+Implement:
+
+```text
+board_pins, duplicate_pin_override, bus, canbus_ids, canbus_stats,
+error_mcu, garbage_collection, aio_executor,
+adc_scaled, ads1220, ads131m0x, ads1x1x, aht10, bme280, htu21d,
+sht3x, lm75, ds18b20, bulk_sensor, pulse_counter, query_adc,
+trigger_analog, sx1509, replicape, samd_sercom,
+cs1237, hx71x, ldc1612, temperature_host
+```
+
+Some of these are support modules rather than config modules. They still must exist because other modules depend on them.
+
+---
+
+## 21. Universal module implementation recipe
+
+Use this exact recipe for every module. Do not improvise a different pattern.
+
+1. Open the upstream file listed in Appendix A.
+2. Identify whether it exports `load_config` or `load_config_prefix`.
+3. Register a factory in `ModuleRegistry` under the first word of the section name.
+4. Parse every documented config option through `ConfigWrapper`; do not pre-copy raw values into a parallel settings struct.
+5. Verify validation by deliberately leaving one unknown option in a fixture; startup must fail.
+6. Register the object under the exact full section name.
+7. Register commands in the constructor/config connect path exactly as upstream.
+8. Register mux commands using exact key/value names.
+9. Implement event handlers in the same lifecycle order (`klippy:connect`, `klippy:ready`, shutdown events) as upstream.
+10. Implement `get_status()` directly on the module object.
+11. Implement `stats()` if upstream defines it.
+12. Write at least one positive behavior test and one error/validation test.
+13. Add the module to `docs/KlipperParityMatrix.md` only after behavior tests pass.
+14. Search the implementation for words like “stub”, “would be”, “simulate”, and “not implemented”. None may remain in production paths.
+15. If full implementation depends on another unfinished subsystem, the module factory must throw `ConfigError` rather than register misleading commands.
+
+---
+
+## 22. Printer objects and UDS API parity
+
+### 22.1 Object lifecycle correction
+
+The legacy `setupObjects()` pattern in `KlippyInstance.hpp` must not be carried forward. In host2:
+
+- core objects always present: `configfile`, `gcode`, `gcode_io`, `webhooks`, `pins`, primary `mcu`, and `toolhead` after config processing;
+- upstream default modules are always present even without explicit sections: `gcode_move`, `homing`, `idle_timeout`, `statistics`, `manual_probe`, `tuning_tower`, `garbage_collection`, plus default extruder infrastructure created by the toolhead layer. The upstream `statistics` module also creates the `system_stats` object and starts the once-per-second stats fanout timer after ready; implement that behavior rather than merely registering a `statistics` name;
+- configured modules create their own objects;
+- prefix objects use exact full names;
+- no unconfigured probe/fan/LED/TMC/load-cell/menu/palette objects appear merely because the object type exists in the binary.
+
+### 22.2 Status shape tests
+
+For every fixture, compare the object list and status keys against upstream `docs/Status_Reference.md` and the pinned source. Check JSON types exactly:
+
+- arrays must be arrays, not strings;
+- floats must remain numeric;
+- optional `rpm: null` must be representable;
+- object-specific keys must not be replaced by generic placeholders;
+- `configfile.settings` must reflect consumed typed config values.
+
+### 22.3 Native klippy UDS endpoints
+
+Implement upstream endpoints only in the klippy core:
+
+- `list_endpoints`
+- `info`
+- `emergency_stop`
+- `register_remote_method`
+- `gcode/help`
+- `gcode/script`
+- `gcode/restart`
+- `gcode/firmware_restart`
+- `gcode/subscribe_output`
+- `objects/list`
+- `objects/query`
+- `objects/subscribe`
+- `pause_resume/cancel`, `pause_resume/pause`, `pause_resume/resume` when module loaded
+- `bed_mesh/dump_mesh` when module loaded
+- `query_endstops/status` when module loaded
+
+Match upstream framing (`\x03`-delimited JSON messages), request ids, error object shape, notifications, and subscription behavior.
+
+### 22.4 Moonraker separation
+
+Keep Moonraker-compatible endpoints as a separate adapter layer. Do not conflate their semantics with klippy parity. Recommended structure:
+
+```text
+src/klipper/klippy/KlippyServer*.cpp       # native klippy UDS adapter
+src/klipper/moonraker/*.cpp                # optional compatibility facade
+```
+
+Moonraker endpoints may translate to the native core, but fake machine/update/systemd behavior must be explicitly documented as emulation. Klippy parity tests must exercise only the native API.
+
+---
+
+## 23. Migration plan from legacy facade
+
+### Step 1 — isolate
+
+- Treat the following as legacy-only:
+  - `GCodeExecutor.hpp` host dispatch parts;
+  - `GCodeMacro.hpp`;
+  - `VirtualSdcard.hpp`;
+  - `KlippyInstance*.ipp`;
+  - most `PrinterObjects*.hpp` behavior-less objects.
+- Do not delete them immediately; examples/tests still depend on them.
+
+### Step 2 — introduce host2 composition root
+
+Create `include/tether/klipper/host/HostInstance.hpp`:
+
+```cpp
+class HostInstance {
+public:
+    bool loadConfigFile(const std::string& path);
+    bool start();
+    void stop();
+    Reactor& reactor();
+    Printer& printer();
+    GcodeDispatch& gcode();
+};
+```
+
+This is the replacement for `KlippyInstance` as a composition root, but it contains almost no behavior itself.
+
+### Step 3 — endpoint migration
+
+Move endpoint behavior in this order:
+
+1. `objects/list`, `objects/query`, `objects/subscribe`;
+2. `gcode/script`, `gcode/subscribe_output`;
+3. restart/emergency-stop/info;
+4. print start/pause/resume/cancel;
+5. Moonraker file facade.
+
+At each step, maintain old tests where meaningful but rewrite tests that asserted fake state.
+
+### Step 4 — remove manual virtual-SD pumping
+
+Delete the application-loop pumping logic in `examples/klipper_http.cpp` after virtual SD is reactor-native. The example should only select/start through the API.
+
+### Step 5 — retire legacy facade
+
+When host2 matrix passes:
+
+- set `TETHER_KLIPPER_LEGACY_FACADE=OFF` by default;
+- remove unused legacy tests;
+- rewrite remaining examples;
+- keep only reusable low-level protocol/device/motion primitives.
+
+---
+
+## 24. Immediate bug fixes required during migration
+
+These bugs are small enough that they should be fixed in legacy code only if users depend on it before migration; otherwise they are explicit regression tests in host2:
+
+1. `M221` extrusion scaling ignored.
+2. `G20` accepted but not consistently scaled; native rejects it.
+3. unknown commands return success.
+4. `PROBE` and `QUERY_PROBE` documented but absent.
+5. print-start does not select/stream files.
+6. coordinate transform appears applied in both executor and callback.
+7. `SET_INPUT_SHAPER` reads damping-ratio parameters where shaper-type parameters are expected.
+8. object registry contains unconfigured placeholder objects.
+9. config parser does not support normal Klipper macro bodies.
+10. `M400` does not actually wait for physical motion completion.
+
+Add one regression test per item in host2 regardless of whether legacy is patched.
+
+---
+
+## 25. Testing strategy
+
+### 25.1 Unit tests
+
+Every foundational class needs direct tests:
+
+- config parser;
+- Python literal parser;
+- shlex parser;
+- G-code lexer/parser;
+- command dispatch/mux;
+- macro render;
+- move/junction algebra;
+- lookahead;
+- trapq/stepcompress;
+- clock conversion;
+- pin parsing.
+
+### 25.2 Module tests
+
+Every module gets at minimum:
+
+- valid config startup test;
+- missing/invalid config test;
+- command behavior test;
+- status shape test;
+- shutdown/error path where upstream defines one.
+
+### 25.3 Loopback/integration tests
+
+Use existing loopback transport and device implementations, but upgrade mocks so they emulate MCU responses/endstop events/timing. Add scenarios:
+
+- startup minimal Cartesian printer;
+- CoreXY homing;
+- delta config validation;
+- bed mesh probe sequence;
+- virtual-SD start/pause/resume/cancel;
+- input shaping;
+- multi-extruder activation;
+- multi-MCU clock synchronization.
+
+### 25.4 Differential/golden tests
+
+Create expected outputs from native klippy where practical and commit them. Do not require Python at test runtime.
+
+Suggested golden classes:
+
+1. Config acceptance/rejection corpus.
+2. Macro render corpus.
+3. Command response corpus.
+4. Move algebra vectors.
+5. Object status schemas.
+
+### 25.5 Fuzz/property tests
+
+Extend existing fuzz tests:
+
+- malformed config must fail cleanly, never crash;
+- malformed G-code must never leave dispatcher in a bad state;
+- random macros must not escape recursion/action constraints;
+- random move sequences must never produce negative times/NaNs/infs;
+- queue_step messages must remain monotonic in MCU clock ordering.
+
+### 25.6 Quality gates in CI
+
+Add checks that fail CI if production host2 code contains:
+
+- `not implemented` in a command path;
+- `would be displayed here`;
+- `TODO(parity)`;
+- unconditional creation of hardware objects absent from config;
+- docs claiming a command that is not registered in the matching fixture.
+
+### 25.7 Hardware validation campaign
+
+Loopback tests are necessary but insufficient. Before declaring parity, run a documented hardware campaign:
+
+1. **Upstream MCU firmware control test:** connect host2 to a real board running pinned-version Klipper MCU firmware over serial/USB. Verify identify, config, clock sync, stepping, endstop triggering, ADC input, PWM output, shutdown, and restart recovery.
+2. **Tether device backend test:** repeat the same scenarios against `KlipperDevice`/Tether motion backends. Differences must be device-backend bugs or explicitly documented backend limitations, not hidden host emulation.
+3. **Homing/probing validation:** use real or electrically simulated endstop inputs. Verify trigger time conversion, retract, second homing, probe accuracy, and timeout behavior.
+4. **Multi-MCU validation:** use at least two MCU endpoints with independent clocks. Verify secondary clock synchronization and cross-MCU motion/endstop behavior.
+5. **Motion soak:** run representative print files for extended periods and monitor buffer time, retransmits, missed deadlines, step positions, and shutdowns.
+6. **I/O validation:** exercise heater PWM, fan PWM, ADC temperature inputs, servos, output pins, and at least one SPI/UART peripheral if available.
+7. **Fault injection:** unplug/reset an MCU, corrupt/drop loopback packets, delay responses, force endstop timeout, and verify correct shutdown/error behavior.
+
+Hardware tests need not run in ordinary CI, but their scripts, board configuration, wiring notes, expected results, and last-run results must live under `tests/klipper/hardware/` with an opt-in runner.
+
+---
+
+## 26. Documentation updates
+
+After implementation, update these files:
+
+- `docs/KlipperGcodeCommands.md` — generated from actual registry, not manually inflated;
+- `docs/KlipperPrinterObjects.md` — generated/verified object schema reference;
+- `docs/KlipperArchitecture.md` — document host2 layering and Moonraker split;
+- `docs/KlipperMoonrakerApi.md` — clearly label Moonraker emulation vs klippy parity;
+- `AGENTS.md` — update build/test commands if new host2 targets or fixtures are added.
+
+No command may appear in docs unless the parity matrix says it is implemented for at least one fixture configuration.
+
+---
+
+## 27. Recommended implementation order summary
+
+The strict order is important because later systems depend on earlier semantics:
+
+1. legal/licensing decision and pinned reference checkout;
+2. parity matrix and fixture skeleton;
+3. build scaffolding/dependencies;
+4. reactor/task/threading;
+5. printer object/event/lifecycle core;
+6. config parser/access tracking/autosave/validation;
+7. G-code command representation/dispatch/mux/output/errors;
+8. Jinja macro engine;
+9. pins/MCU/endstop/clock infrastructure;
+10. trapq/stepcompress/motion queuing;
+11. kinematics/toolhead/extruder/gcode_move;
+12. homing/probing;
+13. `aio_executor`, then virtual SD/pause/print stats;
+14. heaters/fans/basic IO;
+15. bed leveling/homing customization;
+16. input shaping/resonance;
+17. TMC/current control;
+18. sensors;
+19. advanced probes/filament;
+20. displays/menu;
+21. all remaining long-tail modules;
+22. UDS/object API hardening;
+23. legacy migration/removal;
+24. documentation generation and final parity audit.
+
+Do not implement long-tail hardware modules before the core substrate exists; doing so will recreate the current placeholder problem.
+
+---
+
+## 28. Final acceptance checklist
+
+The port may be called feature-complete only when every item below is true:
+
+- [ ] All fixture configs either load or fail with matching error categories.
+- [ ] Unknown config sections/options always fail startup.
+- [ ] Object lists are config-driven and match upstream fixture expectations.
+- [ ] Command lists are config-driven and match upstream fixture expectations.
+- [ ] No documented command is absent.
+- [ ] No registered command is a placeholder.
+- [ ] Macro corpus passes without Python.
+- [ ] Virtual-SD print executes autonomously through the reactor.
+- [ ] `PAUSE`, `RESUME`, `CANCEL_PRINT`, `CLEAR_PAUSE` work.
+- [ ] `PROBE` and `QUERY_PROBE` exist and perform real state-machine operations.
+- [ ] Homing uses MCU endstop triggers.
+- [ ] `M400`/wait moves waits for actual queued motion completion.
+- [ ] Lookahead/velocity/junction tests pass.
+- [ ] Input shaping affects step generation.
+- [ ] TMC dump/current commands use real register state/commands.
+- [ ] Native UDS framing/endpoints/subscriptions pass conformance tests.
+- [ ] Moonraker emulation is separated and clearly documented.
+- [ ] Legacy facade is no longer required for examples or tests.
+- [ ] Hardware validation campaign has been executed and results committed.
+- [ ] Full `tether_klipper_tests` and `tether_klipper_http_tests` pass after explicit rebuild with `-j8`.
+
+---
+
+## Appendix A — complete upstream module file index
+
+The table below intentionally lists files rather than copying possibly stale command inventories. Command availability is often config- and mux-dependent; use the linked source file and upstream `docs/G-Codes.md` at the pinned commit as the implementation contract.
+| Module | Upstream implementation | Prefix instances |
+|---|---|---:|
+| `ad5206` | `klippy/extras/ad5206.py` | yes |
+| `adc_scaled` | `klippy/extras/adc_scaled.py` | yes |
+| `adc_temperature` | `klippy/extras/adc_temperature.py` | yes |
+| `ads1220` | `klippy/extras/ads1220.py` | no |
+| `ads131m0x` | `klippy/extras/ads131m0x.py` | no |
+| `ads1x1x` | `klippy/extras/ads1x1x.py` | yes |
+| `adxl345` | `klippy/extras/adxl345.py` | yes |
+| `aht10` | `klippy/extras/aht10.py` | no |
+| `aio_executor` | `klippy/extras/aio_executor.py` | no |
+| `angle` | `klippy/extras/angle.py` | yes |
+| `axis_twist_compensation` | `klippy/extras/axis_twist_compensation.py` | no |
+| `bed_mesh` | `klippy/extras/bed_mesh.py` | no |
+| `bed_screws` | `klippy/extras/bed_screws.py` | no |
+| `bed_tilt` | `klippy/extras/bed_tilt.py` | no |
+| `bltouch` | `klippy/extras/bltouch.py` | no |
+| `bme280` | `klippy/extras/bme280.py` | no |
+| `bmi160` | `klippy/extras/bmi160.py` | yes |
+| `board_pins` | `klippy/extras/board_pins.py` | yes |
+| `bulk_sensor` | `klippy/extras/bulk_sensor.py` | no |
+| `bus` | `klippy/extras/bus.py` | no |
+| `buttons` | `klippy/extras/buttons.py` | no |
+| `canbus_ids` | `klippy/extras/canbus_ids.py` | no |
+| `canbus_stats` | `klippy/extras/canbus_stats.py` | yes |
+| `controller_fan` | `klippy/extras/controller_fan.py` | yes |
+| `cs1237` | `klippy/extras/cs1237.py` | no |
+| `dac084S085` | `klippy/extras/dac084S085.py` | yes |
+| `delayed_gcode` | `klippy/extras/delayed_gcode.py` | yes |
+| `delta_calibrate` | `klippy/extras/delta_calibrate.py` | no |
+| `display_status` | `klippy/extras/display_status.py` | no |
+| `dotstar` | `klippy/extras/dotstar.py` | yes |
+| `ds18b20` | `klippy/extras/ds18b20.py` | no |
+| `duplicate_pin_override` | `klippy/extras/duplicate_pin_override.py` | no |
+| `endstop_phase` | `klippy/extras/endstop_phase.py` | yes |
+| `error_mcu` | `klippy/extras/error_mcu.py` | no |
+| `exclude_object` | `klippy/extras/exclude_object.py` | no |
+| `extruder_stepper` | `klippy/extras/extruder_stepper.py` | yes |
+| `fan` | `klippy/extras/fan.py` | no |
+| `fan_generic` | `klippy/extras/fan_generic.py` | yes |
+| `filament_motion_sensor` | `klippy/extras/filament_motion_sensor.py` | yes |
+| `filament_switch_sensor` | `klippy/extras/filament_switch_sensor.py` | yes |
+| `firmware_retraction` | `klippy/extras/firmware_retraction.py` | no |
+| `force_move` | `klippy/extras/force_move.py` | no |
+| `garbage_collection` | `klippy/extras/garbage_collection.py` | no |
+| `gcode_arcs` | `klippy/extras/gcode_arcs.py` | no |
+| `gcode_button` | `klippy/extras/gcode_button.py` | yes |
+| `gcode_macro` | `klippy/extras/gcode_macro.py` | yes |
+| `gcode_move` | `klippy/extras/gcode_move.py` | no |
+| `hall_filament_width_sensor` | `klippy/extras/hall_filament_width_sensor.py` | no |
+| `heater_bed` | `klippy/extras/heater_bed.py` | no |
+| `heater_fan` | `klippy/extras/heater_fan.py` | yes |
+| `heater_generic` | `klippy/extras/heater_generic.py` | yes |
+| `heaters` | `klippy/extras/heaters.py` | no |
+| `homing` | `klippy/extras/homing.py` | no |
+| `homing_heaters` | `klippy/extras/homing_heaters.py` | no |
+| `homing_override` | `klippy/extras/homing_override.py` | no |
+| `htu21d` | `klippy/extras/htu21d.py` | no |
+| `hx71x` | `klippy/extras/hx71x.py` | no |
+| `icm20948` | `klippy/extras/icm20948.py` | yes |
+| `idle_timeout` | `klippy/extras/idle_timeout.py` | no |
+| `input_shaper` | `klippy/extras/input_shaper.py` | no |
+| `ldc1612` | `klippy/extras/ldc1612.py` | no |
+| `led` | `klippy/extras/led.py` | yes |
+| `lis2dw` | `klippy/extras/lis2dw.py` | yes |
+| `lis3dh` | `klippy/extras/lis3dh.py` | yes |
+| `lm75` | `klippy/extras/lm75.py` | no |
+| `load_cell` | `klippy/extras/load_cell.py` | yes |
+| `load_cell_probe` | `klippy/extras/load_cell_probe.py` | no |
+| `manual_probe` | `klippy/extras/manual_probe.py` | no |
+| `manual_stepper` | `klippy/extras/manual_stepper.py` | yes |
+| `mcp4018` | `klippy/extras/mcp4018.py` | yes |
+| `mcp4451` | `klippy/extras/mcp4451.py` | yes |
+| `mcp4728` | `klippy/extras/mcp4728.py` | yes |
+| `motion_queuing` | `klippy/extras/motion_queuing.py` | no |
+| `motion_report` | `klippy/extras/motion_report.py` | no |
+| `mpu9250` | `klippy/extras/mpu9250.py` | yes |
+| `multi_pin` | `klippy/extras/multi_pin.py` | yes |
+| `neopixel` | `klippy/extras/neopixel.py` | yes |
+| `output_pin` | `klippy/extras/output_pin.py` | yes |
+| `palette2` | `klippy/extras/palette2.py` | no |
+| `pause_resume` | `klippy/extras/pause_resume.py` | no |
+| `pca9533` | `klippy/extras/pca9533.py` | yes |
+| `pca9632` | `klippy/extras/pca9632.py` | yes |
+| `pid_calibrate` | `klippy/extras/pid_calibrate.py` | no |
+| `print_stats` | `klippy/extras/print_stats.py` | no |
+| `probe` | `klippy/extras/probe.py` | no |
+| `probe_eddy_current` | `klippy/extras/probe_eddy_current.py` | yes |
+| `pulse_counter` | `klippy/extras/pulse_counter.py` | no |
+| `pwm_cycle_time` | `klippy/extras/pwm_cycle_time.py` | yes |
+| `pwm_tool` | `klippy/extras/pwm_tool.py` | yes |
+| `quad_gantry_level` | `klippy/extras/quad_gantry_level.py` | no |
+| `query_adc` | `klippy/extras/query_adc.py` | no |
+| `query_endstops` | `klippy/extras/query_endstops.py` | no |
+| `replicape` | `klippy/extras/replicape.py` | no |
+| `resonance_tester` | `klippy/extras/resonance_tester.py` | no |
+| `respond` | `klippy/extras/respond.py` | no |
+| `safe_z_home` | `klippy/extras/safe_z_home.py` | no |
+| `samd_sercom` | `klippy/extras/samd_sercom.py` | yes |
+| `save_variables` | `klippy/extras/save_variables.py` | no |
+| `screws_tilt_adjust` | `klippy/extras/screws_tilt_adjust.py` | no |
+| `sdcard_loop` | `klippy/extras/sdcard_loop.py` | no |
+| `servo` | `klippy/extras/servo.py` | yes |
+| `shaper_calibrate` | `klippy/extras/shaper_calibrate.py` | no |
+| `shaper_defs` | `klippy/extras/shaper_defs.py` | no |
+| `sht3x` | `klippy/extras/sht3x.py` | no |
+| `skew_correction` | `klippy/extras/skew_correction.py` | no |
+| `smart_effector` | `klippy/extras/smart_effector.py` | no |
+| `spi_temperature` | `klippy/extras/spi_temperature.py` | no |
+| `static_digital_output` | `klippy/extras/static_digital_output.py` | yes |
+| `static_pwm_clock` | `klippy/extras/static_pwm_clock.py` | yes |
+| `statistics` | `klippy/extras/statistics.py` | no |
+| `stepper_enable` | `klippy/extras/stepper_enable.py` | no |
+| `sx1509` | `klippy/extras/sx1509.py` | yes |
+| `temperature_combined` | `klippy/extras/temperature_combined.py` | no |
+| `temperature_fan` | `klippy/extras/temperature_fan.py` | yes |
+| `temperature_host` | `klippy/extras/temperature_host.py` | no |
+| `temperature_mcu` | `klippy/extras/temperature_mcu.py` | no |
+| `temperature_probe` | `klippy/extras/temperature_probe.py` | yes |
+| `temperature_sensor` | `klippy/extras/temperature_sensor.py` | yes |
+| `thermistor` | `klippy/extras/thermistor.py` | yes |
+| `tmc` | `klippy/extras/tmc.py` | no |
+| `tmc2130` | `klippy/extras/tmc2130.py` | yes |
+| `tmc2208` | `klippy/extras/tmc2208.py` | yes |
+| `tmc2209` | `klippy/extras/tmc2209.py` | yes |
+| `tmc2240` | `klippy/extras/tmc2240.py` | yes |
+| `tmc2660` | `klippy/extras/tmc2660.py` | yes |
+| `tmc5160` | `klippy/extras/tmc5160.py` | yes |
+| `tmc_uart` | `klippy/extras/tmc_uart.py` | no |
+| `trigger_analog` | `klippy/extras/trigger_analog.py` | no |
+| `tsl1401cl_filament_width_sensor` | `klippy/extras/tsl1401cl_filament_width_sensor.py` | no |
+| `tuning_tower` | `klippy/extras/tuning_tower.py` | no |
+| `verify_heater` | `klippy/extras/verify_heater.py` | yes |
+| `virtual_sdcard` | `klippy/extras/virtual_sdcard.py` | no |
+| `z_thermal_adjust` | `klippy/extras/z_thermal_adjust.py` | no |
+| `z_tilt` | `klippy/extras/z_tilt.py` | no |
+
+| Kinematics | Upstream implementation |
+|---|---|
+| `cartesian` | `klippy/kinematics/cartesian.py` |
+| `corexy` | `klippy/kinematics/corexy.py` |
+| `corexz` | `klippy/kinematics/corexz.py` |
+| `delta` | `klippy/kinematics/delta.py` |
+| `deltesian` | `klippy/kinematics/deltesian.py` |
+| `extruder` | `klippy/kinematics/extruder.py` |
+| `generic_cartesian` | `klippy/kinematics/generic_cartesian.py` |
+| `hybrid_corexy` | `klippy/kinematics/hybrid_corexy.py` |
+| `hybrid_corexz` | `klippy/kinematics/hybrid_corexz.py` |
+| `idex_modes` | `klippy/kinematics/idex_modes.py` |
+| `kinematic_stepper` | `klippy/kinematics/kinematic_stepper.py` |
+| `none` | `klippy/kinematics/none.py` |
+| `polar` | `klippy/kinematics/polar.py` |
+| `rotary_delta` | `klippy/kinematics/rotary_delta.py` |
+| `winch` | `klippy/kinematics/winch.py` |
+
+| Display module | Upstream implementation |
+|---|---|
+| `aip31068_spi` | `klippy/extras/display/aip31068_spi.py` |
+| `display` | `klippy/extras/display/display.py` |
+| `font8x14` | `klippy/extras/display/font8x14.py` |
+| `hd44780` | `klippy/extras/display/hd44780.py` |
+| `hd44780_spi` | `klippy/extras/display/hd44780_spi.py` |
+| `menu` | `klippy/extras/display/menu.py` |
+| `menu_keys` | `klippy/extras/display/menu_keys.py` |
+| `st7920` | `klippy/extras/display/st7920.py` |
+| `uc1701` | `klippy/extras/display/uc1701.py` |
+
+---
+
+## Appendix B — detailed core implementation notes
+
+This appendix expands the phases above into implementation-level checklists. When this document and upstream source disagree, the pinned upstream source wins.
+
+### B.1 Exact klippy lifecycle to reproduce
+
+Implement this sequence in `host::HostInstance`:
+
+1. Create reactor.
+2. Create `Printer` with start args containing at least config path, API socket path, start reason, and optional debug input/output settings.
+3. Add early objects in upstream order:
+   - `gcode`
+   - `gcode_io`
+   - `webhooks`
+4. At reactor startup, call the equivalent of `_connect()`.
+5. In `_connect()`:
+   1. create/register `configfile`;
+   2. parse main config and all includes/autosave state;
+   3. call the equivalent of `pins.add_printer_objects(config)`;
+   4. call the equivalent of `mcu.add_printer_objects(config)` — this must create `[mcu]` and `[mcu name]` objects before other modules can resolve pins;
+   5. iterate `config.get_prefix_sections('')` **in configuration order** and call `loadObject(section, default=nullptr)` for each section. Match upstream exactly here: absence of an extras module during this first pass is not immediately fatal because sections such as `[printer]` are consumed by core objects rather than loaded as extras; unused-section validation below is what rejects truly unknown sections. An explicit dependency lookup without a default must throw `ConfigError` when the module/object is missing;
+   6. call the equivalent of `toolhead.add_printer_objects(config)` only after the config-section pass. This must create `toolhead`, register its command helper, create default extruder objects, and load the upstream default modules `gcode_move`, `homing`, `idle_timeout`, `statistics`, `manual_probe`, `tuning_tower`, and `garbage_collection` even when they have no explicit config section;
+   7. validate unused sections/options;
+   8. send `klippy:mcu_identify`;
+   9. invoke every `klippy:connect` callback in registration order unless state changed;
+   10. set state to `Ready` only after successful connect;
+   11. invoke every `klippy:ready` callback under a no-pause guard.
+6. Config errors must produce a restart-required error state, not a crash.
+7. Protocol/MCU errors must produce MCU error state and `klippy:notify_mcu_error` notification details.
+8. `invoke_shutdown` must:
+   - be idempotent;
+   - set shutdown state/message;
+   - invoke `klippy:shutdown` handlers while catching/logging individual failures;
+   - invoke `klippy:analyze_shutdown` handlers with message/details.
+9. On reactor exit:
+   - if result is `firmware_restart`, send `klippy:firmware_restart`;
+   - always send `klippy:disconnect`.
+
+`RESTART` and `FIRMWARE_RESTART` are lifecycle operations, not formatted responses. Implement enough host process/session management for them to cause the same logical exit/reload behavior. In an embedded library this can mean stopping the current `HostInstance` and asking the owning application to recreate it; expose that explicitly through a restart callback rather than pretending success internally.
+
+### B.2 MCU command infrastructure checklist
+
+Implement these upstream concepts in `host::MCU` instead of exposing raw protocol calls directly:
+
+1. **Message parser and dynamic dictionary**
+   - Parse identify response and compressed/uncompressed dictionary exactly as `msgproto.py` does.
+   - Build command/response IDs, field types, parameter encoders, output tags.
+   - Validate protocol version/constants.
+   - Treat malformed dictionary/protocol mismatch as protocol error.
+
+2. **Serial queue semantics**
+   - Reliable ordered message transmission.
+   - sequence numbers, acks, retransmission, negative-ack recovery.
+   - clock-scheduled commands use `minclock`/`reqclock` rules.
+   - shutdown/reset messages have upstream priority behavior.
+   - A dedicated serial I/O/threading layer is acceptable and often necessary for latency, but every parsed response/callback that touches printer state must be marshaled onto the reactor thread. Locking shared printer state from the serial thread is prohibited.
+
+3. **Command wrappers**
+   - `CommandWrapper::send()` / `send_wait_ack()`.
+   - `CommandQueryWrapper` with retry and timeout behavior.
+   - async long-lived response subscriptions with OID filtering.
+   - dummy responses only in debug/file-output mode.
+
+4. **Clock conversion**
+   - Implement clock synchronization estimation from `clocksync.py`.
+   - Implement `clock_to_print_time`, `print_time_to_clock`, `estimated_print_time`, `seconds_to_clock`, `clock_to_seconds`.
+   - Multi-MCU time conversion uses each MCU's own calibration.
+
+5. **Configuration lifecycle**
+   - config callbacks append commands before connection finalization;
+   - `add_config_cmd(cmd, is_init=False, on_restart=False)` ordering semantics;
+   - `finalize_config` sends correct `finalize_config` command/crc;
+   - restart config commands are retransmitted on MCU restart;
+   - MCU reset during active use triggers host shutdown/error behavior.
+
+6. **MCU status/stats**
+   - expose upstream keys for version, build versions, constants, frequency, task count, stats counters.
+   - implement `mcu` prefix objects for multiple MCUs.
+
+7. **Pin and bus objects**
+   - digital output setup/write scheduling/cycle-time/max-duration semantics;
+   - ADC setup/sample callback and query command behavior;
+   - PWM setup/write scheduling;
+   - endstop query registration;
+   - MCU SPI objects with shared-bus configuration, chip-select handling, transfer commands, response parsing, and error propagation;
+   - MCU I2C objects with address/speed/bus configuration, write/read commands, response parsing, and error propagation;
+   - exact error when a pin is used in incompatible modes or when multiple consumers require incompatible bus configuration.
+
+### B.3 Endstop/trsync implementation checklist
+
+Use upstream `mcu.py` `MCU_trsync`/`MCU_endstop` and `chelper/trdispatch.c` as the semantic contract.
+
+Required state machine:
+
+1. Allocate one trsync OID per logical trigger group.
+2. Configure `config_trsync` and restart-time `trsync_start`.
+3. Register steppers that must stop when trigger fires.
+4. On `home_start`:
+   - compute home end clock;
+   - configure trigger timeout/reporting;
+   - send `stepper_stop_on_trigger` for each stepper;
+   - re-arm trigger.
+5. On endstop state response:
+   - decode trigger reason/end clock;
+   - complete homing waiters;
+   - distinguish endstop hit, host request, past end time, communications timeout.
+6. `home_wait` returns whether all relevant trsyncs triggered and enforces timeout.
+7. Convert trigger clock to print time and then to commanded stepper position using past step history.
+
+A purely simulated implementation is acceptable only behind `MockMCU` in tests. Production host paths must send the same protocol commands.
+
+### B.4 TrapQ/step-generation implementation notes
+
+Implement these as deterministic data structures first, before wiring to hardware.
+
+#### TrapQ
+
+A move contributes up to three trapezoid entries:
+
+1. acceleration from start velocity to cruise velocity;
+2. constant cruise;
+3. deceleration from cruise velocity to end velocity.
+
+Each entry must carry start time, duration, acceleration, start position/velocity, and the move coordinate payload needed by inverse kinematics. Preserve history entries because homing, past-position queries, input shaping, and extruder calculations depend on them.
+
+#### IterSolve
+
+For each stepper, inverse kinematics is a scalar function:
+
+```text
+position(t) = f(move coordinates at time t)
+```
+
+Generate step times by solving for the next half-step boundary. Upstream uses carefully bounded iterative bracketing/Newton-like methods in `itersolve.c` and per-kinematics functions in `kin_*.c`. Port the mathematical behavior exactly; do not approximate positions by fixed time sampling.
+
+#### StepCompress
+
+Compress exact step times into MCU `queue_step` runs represented by:
+
+```text
+interval, count, add
+```
+
+Respect MCU max scheduling duration, minimum step durations, direction-change filtering, step-on-both-edges behavior, and maximum compression error (`MAX_STEPCOMPRESS_ERROR = 0.000025`). Maintain history sufficient for `find_past_position`.
+
+#### Flush policy
+
+Implement both normal background flushing and homing/probing drip mode. The drip mode behavior in `motion_queuing.py` is not optional: without it, endstop triggering can race ahead of actual motion.
+
+### B.5 Toolhead/lookahead implementation notes
+
+The developer should first implement pure algebraic tests before connecting MCU output.
+
+1. Construct moves from `(start_pos, end_pos, speed, accel)` using upstream `Move` formulas.
+2. Validate junction velocity equations with independently calculated examples.
+3. Verify backward lookahead propagation over chains of zero-end-velocity moves.
+4. Verify minimum-cruise-ratio behavior.
+5. Verify lazy flush behavior and `junction_flush` timing.
+6. Verify forward cruise propagation after backward processing.
+7. Verify zero-distance and zero-time move filtering.
+8. Verify extrude-only high-accel behavior.
+9. Verify kinematic `check_move` errors are raised before queue mutation.
+10. Verify toolhead positions only mutate after the move is accepted.
+
+Do not couple these tests to wall-clock time. Use virtual print times.
+
+### B.6 Homing sequence pseudocode
+
+The implementation should structurally match upstream `PrinterHoming`/`Homing`/`HomingMove`:
+
+```cpp
+Task<void> homeRails(rails, forcepos, homingAxes) {
+    // Perform all setup/cleanup with RAII guards so the homing notification
+    // and toolhead state are restored correctly on every error path.
+    notifyHomingStart(forcepos, homingAxes);
+    for (rail : rails) rail.verifyNoProbeHoming();
+
+    for each rail:
+        validate endstop positions and directions;
+    if any Z unhomed: kinematics.noteZNotHomed();
+
+    auto homingMove = makeHomingMove(forcepos, rails);
+    co_await homingMove.homeNoDripMode(forcepos, speed, probePos=true, verify=false);
+    co_await homingMove.homeNoDripMode(retractpos, retractSpeed, probePos=false, verify=false);
+    if secondHomingSpeed > 0:
+        co_await homingMove.homeNoDripMode(forcepos, secondSpeed, probePos=true, verify=true);
+
+    setHomedPosition(kinematics.calcPosition(), homingAxes);
+}
+```
+
+Individual `homingMove` logic must use `toolhead.dripMove`, endstop trigger completion, trigger-time-to-position conversion, multi-endstop verification, and retract cleanup. Do not implement this as “set simulated axis to endstop over time”.
+
+### B.7 Virtual-SD state-machine notes
+
+Implement the upstream work handler as a coroutine:
+
+```cpp
+Task<void> workHandler() {
+    while (active()) {
+        co_await dispatcher.mutex();
+        auto line = nextLine();
+        if (!line) {
+            if eof: finishPrint();
+            continue;
+        }
+        try {
+            co_await dispatcher.runScript(*line, /*fromCommand=*/false);
+        } catch (CommandError& e) {
+            cancelPrint();
+            runErrorGcode(e);
+        }
+    }
+}
+```
+
+Important upstream details that the simplified pseudocode must not obscure:
+
+- open the file in binary/unbuffered mode through `aio_executor` so filesystem latency does not block the reactor; wrapped blocking file methods must complete back on the reactor;
+- read chunks of 8192 bytes, split on `\n`, prepend any partial line from the prior chunk, retain the trailing partial line for the next chunk, and use the completed lines as a stack in file order;
+- before dispatching a line, check whether another user of the cooperative G-code mutex is pending and pause briefly rather than starving host-issued commands;
+- set `cmd_from_sd` around each dispatch so commands such as `SDCARD_RESET_FILE` can reject recursive/unsafe use exactly as upstream;
+- update byte positions from encoded line length plus upstream's newline accounting, and support intentional position override through `set_file_position`/seek logic;
+- at EOF close the file, emit `Done printing file`, and notify print-stats completion;
+- on command error, render/run `on_error_gcode` and notify print-stats error with the command error message;
+- pause/resume/cancel must stop or restart the reactor work timer safely, including when the work handler is currently paused inside the dispatcher;
+- print start validates file presence/size/extension rules as upstream, opens the selected file, notes print start, and schedules the work handler — no external pump;
+- implement `M28`/`M29`/`M30` as upstream command errors rather than omitting them or silently accepting them;
+- stats and debuginput-exit behavior must match upstream because batch tests depend on them.
+
+### B.8 Macro implementation traps
+
+1. Klipper passes command parameters as strings. `params.X|int` conversion happens inside Jinja, not before.
+2. `rawparams` must preserve capitalization/spacing exactly after command extraction.
+3. A macro variable can be a list/dict/number/bool/null; do not stringify it.
+4. Macro rendering happens per invocation, so changing variables/printer status affects the next invocation.
+5. `action_raise_error` aborts rendering and command processing.
+6. Recursion is per macro object, not global.
+7. Macro body lines are executed as a single script after rendering; they are not streamed one line at a time with independent acks.
+8. Jinja whitespace behavior matters for whether blank lines are emitted, but blank lines are harmless to the dispatcher; still preserve them in golden tests.
+9. Missing object lookup must produce a template error, not silently empty status.
+10. `printer` status values must be snapshots at a consistent event time during a render.
+
+### B.9 Pin/config traps
+
+1. Object names are case-sensitive section names; option names are normalized consistently with Python configparser.
+2. `[output_pin my_pin]` object key is exactly `output_pin my_pin`; do not strip the module prefix.
+3. MCU aliases can be named (`mcu z`) and affect pin lookup.
+4. Endstop pin inversion affects both digital state interpretation and homing direction errors.
+5. `position_endstop` is in rail coordinate space, not arbitrary Cartesian coordinates.
+6. `homing_positive_dir` defaults are derived from endstop position/min/max relationships, not always false.
+7. Config options can be deprecated rather than invalid. Implement `ConfigWrapper::deprecate` so old upstream configs behave correctly.
+
+### B.10 Exact toolhead state machine notes
+
+The following is an implementation-oriented restatement of upstream `toolhead.py`. Use it together with the pinned source; do not substitute a simpler “queue and dispatch immediately” design.
+
+#### Move construction
+
+For start position `sp`, end position `ep`, and requested speed:
+
+1. `axes_d[i] = ep[i] - sp[i]`.
+2. Cartesian move distance is the Euclidean norm of `axes_d[0:3]`.
+3. If that norm is below `1e-9`, treat the move as extrude/extra-axis-only:
+   - X/Y/Z end positions are forced equal to start positions;
+   - move distance is the largest absolute extra-axis delta;
+   - acceleration is effectively unlimited (`99999999.9`);
+   - velocity is not clamped by XYZ `max_velocity` in the same way;
+   - `is_kinematic_move = false`.
+4. Otherwise clamp speed to `max_velocity` and compute `axes_r = axes_d / move_d`.
+5. `min_move_t = move_d / velocity`.
+6. Track squared velocities. `delta_v2 = 2 * move_d * accel` is the maximum squared-velocity change possible over the move.
+7. `limit_speed(speed, accel)` lowers cruise speed/acceleration and recomputes `min_move_t`, `delta_v2`, and minimum-cruise pseudo-acceleration distance.
+
+#### Junction calculation
+
+For adjacent kinematic moves:
+
+1. Candidate junction speed is limited by both moves' cruise speeds, the previous move's `next_junction_v2`, acceleration reachable within the previous move, and every active extra-axis constraint.
+2. Compute the cosine of the negative direction change from XYZ unit direction vectors.
+3. Compute half-angle sine/cosine terms. When nonzero, derive the junction-deviation radius ratio `sin(half)/(1-sin(half))`.
+4. Limit junction speed by both moves' junction-deviation allowances and by centripetal caps proportional to quarter tangent and available acceleration distance.
+5. Store both the normal max start velocity and the minimum-cruise-ratio-constrained start velocity.
+6. Non-kinematic moves adjacent to kinematic moves do not get smoothed junction velocity.
+
+`set_junction(start_v2, cruise_v2, end_v2)` must derive acceleration/cruise/deceleration distances from trapezoid kinematics, then derive segment times using average velocities. Protect numerically degenerate cases exactly as upstream behavior does; do not emit negative durations or NaNs.
+
+#### Lookahead flushing
+
+Maintain a queue of unprocessed moves. When adding a move:
+
+1. Calculate its junction relative to the previous queued move.
+2. Subtract its minimum move time from `junction_flush`.
+3. Request lazy processing once enough future motion is queued.
+
+The backward pass starts with zero end velocity after the final move and walks toward the first move. At each move it computes:
+
+- the start velocity reachable from the following move plus current acceleration distance;
+- the minimum-cruise-ratio start velocity;
+- whether the move can accelerate, decelerate, or both;
+- a peak cruise velocity candidate;
+- how many moves can be flushed lazily without preventing later junction optimization.
+
+The forward pass propagates cruise velocity through moves that cannot accelerate and finalizes `(start, cruise, end)` velocities. Do not simplify this to independent trapezoids per move.
+
+#### Print-time and buffering
+
+Important state transitions:
+
+- `NeedPrime`: no synchronized print-time pipeline is active.
+- `Priming`: lookahead exists but the host is waiting until enough buffer/time is available.
+- empty string/main: moves are being committed to trapq and step generation.
+
+When first committing moves after priming, calculate print time as the maximum of estimated MCU print time plus `BUFFER_TIME_START` and the motion queue's step-generation restart time. Emit `toolhead:sync_print_time` when advancing the synchronized time.
+
+Commit each finalized move at `next_move_time`, incrementing by `accel_t + cruise_t + decel_t`. Invoke move timing callbacks with the move end time. Then advance toolhead print time and notify motion queuing so background step generation flushes.
+
+`_check_pause()` must pause the cooperative script execution when the host is further than `BUFFER_TIME_HIGH` ahead of the MCU, clamping pauses to the upstream range. It must also yield in some non-paused cases to avoid starving other reactor work. This is why a coroutine-capable dispatcher is mandatory.
+
+#### Waiting and dwell
+
+- `dwell(delay)` flushes lookahead, extends print time, and participates in pause/backpressure.
+- `wait_moves()` flushes lookahead and cooperatively waits until the MCU estimated print time catches up with queued print time or shutdown/file-output mode prevents waiting.
+- `M400` maps directly to `wait_moves()`. A depth-counter reset is not an implementation.
+- `flush_step_generation()` must flush lookahead and all queued step generation before operations that mutate position, rotation distance, shaper state, or similar time-dependent kinematic state.
+
+#### Drip moves
+
+Drip mode exists because homing/probing must stop as soon as an endstop triggers. Implement the upstream sequence:
+
+1. Validate move kinematics.
+2. Dwell for the maximum kinematic flush delay so movement cannot begin before the nominal start.
+3. Flush existing lookahead.
+4. Load only the drip move into trapq.
+5. Ask motion queuing to stream step generation in small time segments until the trigger completion fires.
+6. Wipe unexecuted trapq remnants after completion.
+
+Do not implement drip moves by pre-uploading an entire homing move.
+
+### B.11 Minimum move/lookahead test vectors
+
+Implement these deterministic tests before any MCU integration. Values here are algebraic expectations, not hardware timings:
+
+1. **Single trapezoid:** one Cartesian move from rest to rest with enough distance to reach cruise. Verify positive accel/cruise/decel times and total distance conservation.
+2. **Triangular move:** short move from rest to rest that cannot reach configured cruise. Verify cruise velocity is the triangular peak and cruise time is zero within tolerance.
+3. **Collinear chain:** several same-direction moves should retain nonzero junction speeds consistent with acceleration constraints rather than stopping at every segment.
+4. **Right angle:** junction speed must be limited by junction deviation/square-corner behavior.
+5. **Reversal/degenerate angle:** verify the exact upstream junction calculation for opposite-direction and near-opposite-direction moves, including half-angle numerical edge cases; do not substitute what seems physically intuitive if upstream differs.
+6. **Extrude-only move:** X/Y/Z positions unchanged, high pseudo-acceleration behavior active, and extruder constraints enforced.
+7. **Lazy flush:** verify flushing a prefix does not destroy the ability of the following queued move to accelerate correctly.
+8. **Extra-axis constraint:** an extruder or additional axis must reduce junction velocity when its instantaneous-corner/constraint calculation requires it.
+9. **Dwell:** no motion is appended, but print time advances by exactly the requested delay after prior moves complete.
+10. **Invalid move:** kinematic/extruder rejection must leave commanded position and lookahead unchanged.
+
+Use independent math or pinned upstream-generated vectors for expected values. Do not assert only that “a move was dispatched”.
+
+### B.12 Native webhooks/UDS protocol details
+
+Implement these wire details exactly; do not infer them from the existing broad Tether endpoint layer.
+
+1. **Framing:** each request/response/notification is one compact JSON object followed by byte `0x03`. Received data may contain partial frames and multiple frames per read. Preserve partial data across reads.
+2. **Request shape:** top-level object with optional `id`, required string `method`, and object `params` defaulting to `{}`. Non-object/mistyped requests are logged and ignored, not fatal.
+3. **Response shape:** if `id` is absent, no response is sent. Otherwise send `{"id": id, "result": ...}` or `{"id": id, "error": {"error":"WebRequestError","message":"..."}}`. A handler that never calls `send` defaults to `{}`.
+4. **Socket lifecycle:** Unix-domain stream socket, nonblocking accept/read/write, remove stale socket path before bind, close clients on `klippy:disconnect`, and close unresponsive clients after the upstream blocking-count interval.
+5. **Write backpressure:** if a send would block, retain the remainder, wake the fd for write, and resume read wake when drained. Do not spin or drop data.
+6. **Endpoint registration:** duplicate endpoint registration is an error. Implement mux endpoints with one fixed key, duplicate-value validation, default mux value support, and upstream invalid-value errors.
+7. **`list_endpoints`:** returns the currently registered endpoint names. This is dynamic, so the list grows as modules load.
+8. **`info`:** preserve the upstream key set as closely as possible. `python_path` is inherently Python-specific in upstream; because this implementation must not embed Python, report a deliberate documented value (preferably empty string or host executable path) while preserving the key for client compatibility. Do not claim it is a real Python interpreter path.
+9. **`register_remote_method`:** store per-client response templates; `call_remote_method` sends merged template plus `params`, prunes closed clients, and raises command errors when no active connection exists.
+10. **`gcode/subscribe_output`:** forward every output line to subscribed clients using their response templates under `params.response`.
+11. **Object query/subscription:** validate object names and optional string-list field filters. `objects/query` returns one complete snapshot. `objects/subscribe` immediately returns a snapshot and then sends diffs every `0.25` seconds. If a field list is `null`, infer and retain all currently present keys. Missing objects/fields serialize as empty maps or JSON null exactly as upstream logic produces.
+12. **No pause during status fanout:** collect statuses for all subscribers at one event time under a no-pause guard so subscribers observe consistent state.
+
+Add conformance tests with raw socket bytes, including two frames in one read, a frame split across reads, absent `id`, malformed JSON/type errors, backpressure, close cleanup, and subscription diffs.
+
+
+### B.13 Batch/debug input-output modes
+
+Native klippy has noninteractive modes that are useful both for compatibility and for deterministic parity testing. Implement them rather than treating interactive serial/UDS operation as the only mode:
+
+1. `debuginput` reads newline-delimited G-code input from a file/fd instead of a terminal input source. In this mode command errors request `error_exit`, and the webhooks server is not enabled just as upstream disables it for file input.
+2. `debugoutput` writes encoded MCU commands to an output stream/file rather than transmitting to a live serial device. This mode uses supplied MCU dictionaries and affects behavior throughout the host:
+   - MCU query wrappers produce dummy responses;
+   - pause behavior is disabled;
+   - alternate flush handling is used;
+   - clock estimates are deterministic/file-output-specific as upstream implements.
+3. Expose these modes through `HostInstance` start args, not hard-coded global state.
+4. Use debug output extensively for golden tests, but do not mistake “file output mode passes” for real hardware validation.
+
+
+---
+
+## Appendix C — initial concrete parity fixtures
+
+These fixtures are intentionally small. Add larger upstream-derived fixtures after the core passes.
+
+### C.1 `minimal_cartesian.cfg`
+
+```ini
+[stepper_x]
+step_pin: xstep
+dir_pin: xdir
+enable_pin: !xenable
+microsteps: 16
+rotation_distance: 40
+endstop_pin: xmin
+position_endstop: 0
+position_min: 0
+position_max: 200
+homing_speed: 20
+
+[stepper_y]
+step_pin: ystep
+dir_pin: ydir
+enable_pin: !yenable
+microsteps: 16
+rotation_distance: 40
+endstop_pin: ymin
+position_endstop: 0
+position_min: 0
+position_max: 200
+homing_speed: 20
+
+[stepper_z]
+step_pin: zstep
+dir_pin: zdir
+enable_pin: !zenable
+microsteps: 16
+rotation_distance: 8
+endstop_pin: zmin
+position_endstop: 0
+position_min: 0
+position_max: 200
+homing_speed: 5
+
+[extruder]
+step_pin: estep
+dir_pin: edir
+enable_pin: !eenable
+microsteps: 16
+rotation_distance: 33.5
+nozzle_diameter: 0.4
+filament_diameter: 1.75
+heater_pin: eheat
+sensor_type: EPCOS 100K B57560G104F
+sensor_pin: etemp
+control: pid
+pid_Kp: 22.2
+pid_Ki: 1.08
+pid_Kd: 114
+min_temp: 0
+max_temp: 250
+max_extrude_only_distance: 100
+
+[heater_bed]
+heater_pin: bedheat
+sensor_type: EPCOS 100K B57560G104F
+sensor_pin: bedtemp
+control: pid
+pid_Kp: 71.0
+pid_Ki: 1.0
+pid_Kd: 130.0
+min_temp: 0
+max_temp: 120
+
+[fan]
+pin: fan0
+
+[printer]
+kinematics: cartesian
+max_velocity: 300
+max_accel: 3000
+max_z_velocity: 5
+max_z_accel: 100
+
+[mcu]
+serial: loopback://mock0
+
+[virtual_sdcard]
+path: ./sdcard
+
+[pause_resume]
+
+[display_status]
+```
+
+`loopback://mock0` is a Tether test transport. It must implement enough of the MCU identify/dictionary/endstop behavior to satisfy host startup. Do not relax config validation merely because the transport is loopback.
+
+### C.2 `macros.cfg`
+
+Start from `minimal_cartesian.cfg` and append:
+
+```ini
+[gcode_macro TEST_SIMPLE]
+gcode:
+    M118 hello
+
+[gcode_macro TEST_VARS]
+variable_count: 0
+gcode:
+    {% if params.AMOUNT is defined %}
+        M118 amount={{ params.AMOUNT }}
+    {% else %}
+        M118 count={{ count }}
+    {% endif %}
+
+[gcode_macro TEST_LOOP]
+gcode:
+    {% for x in printer.toolhead.position[:3] %}
+        M118 axis={{ x }}
+    {% endfor %}
+
+[gcode_macro M900]
+rename_existing: M900.1
+gcode:
+    M118 wrapped M900
+```
+
+Expected fixture checks:
+
+- `TEST_SIMPLE` emits `hello`;
+- `TEST_VARS` default uses numeric `0`, not string `"0"`;
+- `SET_GCODE_VARIABLE MACRO=TEST_VARS VARIABLE=count VALUE=2` changes subsequent output;
+- macro recursion produces a command error;
+- object list contains exactly `gcode_macro test_simple`, etc., not a generic macro object.
+
+### C.3 Scripted smoke scenario for minimal fixture
+
+After startup:
+
+```text
+G21
+G90
+G28 X Y
+G1 X10 Y10 F6000
+M114
+G92 X0 Y0
+M114
+M104 S200
+TEMPERATURE_WAIT HEATER=extruder MINIMUM=10
+M400
+GET_POSITION
+```
+
+Expected checks:
+
+- commands are accepted/rejected exactly as upstream for the same homed state;
+- positions use logical/base semantics correctly;
+- no motion occurs before required homing;
+- `M400` waits for queue completion;
+- object subscription notifications include changed positions/status.
+
+---
+
+## Appendix D — actionable ticket breakdown
+
+Use these as implementation tickets. Each ticket should produce reviewed code plus tests.
+
+### Foundation tickets
+
+1. `KLIPPY-001` Add pinned upstream reference and parity-matrix document skeleton. **DONE**
+2. `KLIPPY-002` Integrate Jinja2Cpp privately into `tether_klipper` build and prove a hello-world template test. **DONE**
+3. `KLIPPY-003` Implement reactor timers/post/completions. **DONE**
+4. `KLIPPY-004` Implement coroutine task type and cooperative mutex. **DONE**
+5. `KLIPPY-005` Implement printer object registry/events/lifecycle. **DONE**
+6. `KLIPPY-006` Implement config parser core. **DONE**
+7. `KLIPPY-007` Implement include/autosave handling. **DONE** (delivered with KLIPPY-006)
+8. `KLIPPY-008` Implement typed config access and unused validation. **DONE** (delivered with KLIPPY-006)
+9. `KLIPPY-009` Implement G-code lexical parsing and `GcodeCommand` typed getters. **DONE**
+10. `KLIPPY-010` Implement command registry/mux/dispatch/error output. **DONE**
+11. `KLIPPY-011` Implement Python literal parser. **DONE**
+12. `KLIPPY-012` Implement Jinja macro object and context/actions. **DONE**
+
+### MCU/motion tickets
+
+13. `KLIPPY-020` Implement pin parsing/aliases. **DONE**
+14. `KLIPPY-021` Refactor low-level protocol into host MCU objects. **DONE**
+15. `KLIPPY-022` Implement clock sync conversions. **DONE**
+16. `KLIPPY-023` Implement MCU command/query wrappers. **DONE**
+17. `KLIPPY-024` Implement endstop/trsync state machine. **DONE**
+18. `KLIPPY-025` Implement trapq/history. **DONE**
+19. `KLIPPY-026` Implement itersolve for Cartesian first. **DONE**
+20. `KLIPPY-027` Implement stepcompress and queue_step output. **DONE**
+21. `KLIPPY-028` Implement steppersync/motion queue flushing. **DONE**
+22. `KLIPPY-029` Implement Move algebra. **DONE**
+23. `KLIPPY-030` Implement lookahead queue. **DONE**
+24. `KLIPPY-031` Implement Cartesian/None kinematics and rails. **DONE**
+25. `KLIPPY-032` Implement Toolhead core. **DONE**
+26. `KLIPPY-033` Implement extruder kinematics/checks. **DONE**
+27. `KLIPPY-034` Implement `gcode_move`. **DONE**
+28. `KLIPPY-035` Implement homing.
+29. `KLIPPY-036` Implement probe/manual probe.
+30. `KLIPPY-037` Implement `aio_executor`, virtual SD, pause/resume, and print stats. `aio_executor` is a prerequisite of virtual SD in current upstream, not a long-tail utility.
+
+### Core module tickets
+
+31. `KLIPPY-040` heaters/thermistors/PID/temperature wait.
+32. `KLIPPY-041` fan/heater fan/controller fan/temperature fan.
+33. `KLIPPY-042` bed mesh.
+34. `KLIPPY-043` bed tilt/screws/Z tilt/QGL.
+35. `KLIPPY-044` safe Z home/homing override/endstop phase.
+36. `KLIPPY-045` output pin/servo/pwm/static pins.
+37. `KLIPPY-046` firmware retraction.
+38. `KLIPPY-047` gcode arcs.
+39. `KLIPPY-048` force move/manual stepper/stepper enable/extruder stepper.
+40. `KLIPPY-049` input shaper core.
+41. `KLIPPY-050` query endstops/motion report/statistics.
+
+### Remaining parity tickets
+
+42. `KLIPPY-060` all remaining kinematics.
+43. `KLIPPY-061` accelerometers/resonance testing.
+44. `KLIPPY-062` TMC framework and all drivers.
+45. `KLIPPY-063` temperature/environment ADC sensors.
+46. `KLIPPY-064` filament sensors.
+47. `KLIPPY-065` advanced probes/load cells/angle sensors.
+48. `KLIPPY-066` LEDs/display/menu stack.
+49. `KLIPPY-067` save variables/delayed gcode/sdcard loop/exclude object.
+50. `KLIPPY-068` CAN/bus/error MCU/misc support modules.
+51. `KLIPPY-069` native UDS conformance.
+52. `KLIPPY-070` Moonraker adapter separation.
+53. `KLIPPY-071` differential fixture corpus completion.
+54. `KLIPPY-072` legacy facade removal.
+55. `KLIPPY-073` final docs/generated command matrix.
+56. `KLIPPY-074` final hardware validation campaign.
+
+Each module ticket from `KLIPPY-060` onward can be split per module. Do not combine unrelated hardware families into one review.
+
+---
+
+## Appendix E — implementation traps that previously caused false compatibility
+
+These are specifically prohibited in host2 code review:
+
+- registering a command because documentation mentions it, before behavior exists;
+- registering printer objects unconditionally;
+- storing a numeric state field without using it in behavior;
+- formatting “would be displayed here” or equivalent output;
+- treating loopback success as proof of physical behavior;
+- using current commanded position as if it were real-time machine position;
+- running timers on endpoint threads;
+- mutating printer state from UDS/HTTP worker threads;
+- treating wall-clock completion as MCU print-time completion;
+- hiding unsupported features behind defaults;
+- implementing a superset command in a way that changes native behavior for native inputs;
+- accepting config silently and failing only when a feature is used.
+
+A code reviewer should reject any host2 merge that violates one of these rules.

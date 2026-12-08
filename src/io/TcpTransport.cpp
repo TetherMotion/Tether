@@ -69,6 +69,30 @@ size_t TcpTransport::receive(uint8_t* buf, size_t maxLen, uint32_t timeoutMs) {
     return static_cast<size_t>(r);
 }
 
+size_t TcpTransport::receiveUs(uint8_t* buf, size_t maxLen, uint32_t timeoutUs) {
+    if (fd_ < 0) return 0;
+
+    // select() is microsecond-resolution; unlike receive() no millisecond
+    // quantization is applied, so streaming cadences below 1 ms are exact.
+    {
+        fd_set readfds;
+        FD_ZERO(&readfds);
+        FD_SET(fd_, &readfds);
+        struct timeval tv;
+        tv.tv_sec = timeoutUs / 1000000;
+        tv.tv_usec = timeoutUs % 1000000;
+        int n = ::select(fd_ + 1, &readfds, nullptr, nullptr, &tv);
+        if (n <= 0) return 0;
+    }
+
+    ssize_t r = ::recv(fd_, buf, maxLen, 0);
+    if (r <= 0) {
+        connected_ = false;
+        return 0;
+    }
+    return static_cast<size_t>(r);
+}
+
 void TcpTransport::close() {
     if (fd_ >= 0) {
         ::shutdown(fd_, SHUT_RDWR);

@@ -192,7 +192,7 @@ struct ProxyForwardConfig {
      * Inclusive band end.  Only meaningful when idx_count >= 1 — config
      * validation enforces that before the band is ever used.
      */
-    uint8_t end() const {
+    constexpr uint8_t end() const {
         return static_cast<uint8_t>(
             (static_cast<unsigned>(idx_base) + idx_count - 1u) & 0xFFu);
     }
