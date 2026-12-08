@@ -76,6 +76,7 @@ inline constexpr uint16_t kIdxPosActual    = 0x6064;
 inline constexpr uint16_t kIdxFollowWin    = 0x6065;
 inline constexpr uint16_t kIdxVelActual    = 0x606C;
 inline constexpr uint16_t kIdxTorqueTarget = 0x6071;
+inline constexpr uint16_t kIdxMaxTorque    = 0x6072;
 inline constexpr uint16_t kIdxTorqueActual = 0x6077;
 inline constexpr uint16_t kIdxPosTarget    = 0x607A;
 inline constexpr uint16_t kIdxHomeOffset   = 0x607C;
@@ -133,6 +134,19 @@ struct Axis {
     bool moveActive = false, targetReached = false, homingDone = false;
     uint64_t lastUs = 0;
     bool started = false;
+
+    // --- Servo dynamics (Servo Magician) ---
+    // When servoDynamics is true, CSP targets are tracked by a PD position
+    // loop with torque saturation + optional Coulomb friction instead of
+    // teleporting. This makes ideal-vs-actual error, torque readings (6077)
+    // and stall detection meaningful. When false, CSP keeps the legacy
+    // instant-jump behaviour so existing consumers are unaffected.
+    bool servoDynamics = false;
+    int32_t maxTorque = 1000;          ///< 0x6072 torque ceiling (torque units)
+    double servoKp = 40.0;             ///< accel per count of position error [1/s^2]
+    double servoKd = 12.0;             ///< accel per count/s of velocity [1/s]
+    double servoAccelPerTorque = 5000.0; ///< counts/s^2 produced per torque unit
+    double servoFriction = 0.0;        ///< Coulomb friction [torque units]
 };
 
 inline uint16_t statuswordOf(const Axis& a) {
@@ -198,6 +212,48 @@ inline void profileStep(Axis& a, double goal, double dt) {
         if (a.pos < double(a.posMin)) { a.pos = double(a.posMin); if (a.vel < 0) a.vel = 0; }
         else if (a.pos > double(a.posMax)) { a.pos = double(a.posMax); if (a.vel > 0) a.vel = 0; }
     }
+}
+
+inline void clampAxisPos(Axis& a);
+
+/**
+ * CSP position-servo step (servoDynamics mode): PD accel demand saturated
+ * by the 0x6072 torque ceiling, Coulomb friction, velocity/position clamps.
+ * Reports motor torque on a.torque (6077). Stalls naturally when the torque
+ * ceiling cannot overcome friction or a position limit — the axis keeps
+ * reporting saturated torque with ~zero velocity, which is exactly what a
+ * stall detector keys on.
+ */
+inline void cspServoStep(Axis& a, double dt) {
+    const double err = double(a.targetPos) - a.pos;
+    double motorAccel = a.servoKp * err - a.servoKd * a.vel;
+    const double accelMax =
+        std::max(0.0, double(a.maxTorque)) * a.servoAccelPerTorque;
+    motorAccel = std::clamp(motorAccel, -accelMax, accelMax);
+
+    const double frictionAccel = a.servoFriction * a.servoAccelPerTorque;
+    double netAccel;
+    if (std::fabs(a.vel) < kVelEps) {
+        // Static friction: holds the axis until the motor torque demand
+        // exceeds it; otherwise contributes nothing.
+        netAccel = std::fabs(motorAccel) <= frictionAccel
+                       ? 0.0
+                       : motorAccel - std::copysign(frictionAccel, motorAccel);
+    } else {
+        netAccel = motorAccel - std::copysign(frictionAccel, a.vel);
+    }
+
+    a.vel += netAccel * dt;
+    const double vmax = double(a.maxVelocity);
+    if (a.vel > vmax) a.vel = vmax;
+    else if (a.vel < -vmax) a.vel = -vmax;
+    a.pos += a.vel * dt;
+    clampAxisPos(a);
+
+    a.torque = motorAccel / a.servoAccelPerTorque;
+    const double window = a.followWindowCur > 0
+                              ? double(a.followWindowCur) : 1.0;
+    a.targetReached = std::fabs(err) <= window && std::fabs(a.vel) < 1.0;
 }
 
 /**Enforce configured position limits on velocity-integrating modes.*/
@@ -274,7 +330,11 @@ inline void stepAxis(Axis& a, double dt) {
             a.targetReached = true;
             break;
         case kModeCSP:
-            a.pos = double(a.targetPos); a.vel = 0.0; a.targetReached = true;
+            if (a.servoDynamics) {
+                cspServoStep(a, dt);
+            } else {
+                a.pos = double(a.targetPos); a.vel = 0.0; a.targetReached = true;
+            }
             break;
         case kModeCSV:
             a.vel = double(a.targetVel);
@@ -393,6 +453,7 @@ public:
             case kIdxFollowWin:    value = int32_t(a.followWindowCur); size = 4; break;
             case kIdxVelActual:    value = int32_t(std::lrint(a.vel)); size = 4; break;
             case kIdxTorqueTarget: value = a.targetTorque; size = 2; break;
+            case kIdxMaxTorque:    value = a.maxTorque; size = 2; break;
             case kIdxTorqueActual: value = int32_t(std::lrint(a.torque)); size = 2; break;
             case kIdxPosTarget:    value = a.targetPos; size = 4; break;
             case kIdxHomeOffset:   value = a.homeOffset; size = 4; break;
@@ -460,6 +521,7 @@ public:
             case kIdxPosTarget: a.targetPos = int32_t(value); break;
             case kIdxVelTarget: a.targetVel = int32_t(value); break;
             case kIdxTorqueTarget: a.targetTorque = int32_t(value & 0xFFFF); break;
+            case kIdxMaxTorque:    a.maxTorque = int32_t(value & 0xFFFF); break;
             case kIdxFollowWin: a.followWindowCur = uint32_t(value < 0 ? 0 : value); break;
             case kIdxHomeOffset: a.homeOffset = int32_t(value); break;
             case kIdxProbeAbort: a.probeAbort = int32_t(value); break;
@@ -501,6 +563,7 @@ public:
             {kIdxFollowWin, 0, 0x0007, 3, "Following error window"},
             {kIdxVelActual, 0, 0x0004, 1, "Velocity actual value"},
             {kIdxTorqueTarget, 0, 0x0003, 3, "Target torque"},
+            {kIdxMaxTorque, 0, 0x0003, 3, "Max torque"},
             {kIdxTorqueActual, 0, 0x0003, 1, "Torque actual value"},
             {kIdxPosTarget, 0, 0x0004, 3, "Target position"},
             {kIdxHomeOffset, 0, 0x0004, 3, "Home offset"},
