@@ -35,18 +35,30 @@
  *
  * Usage:
  *   web_dashboard_example [--port PORT] [--web-root PATH]
+ *                         [--axes N] [--servo-data-dir PATH]
  *
  * Then open http://127.0.0.1:8080/ in a browser.
+ *
+ * Servo Magician: with --servo-test (default) the example also runs a
+ * simulated 1-3 axis CiA 402 testbench with recorded-run persistence and
+ * exposes the machine.servo.* function surface to the dashboard.
  */
 
 #include "TetherIOWebSocketController.hpp"
 #include <tether/io/EventJournal.hpp>
 #include <tether/io/MachineAuth.hpp>
+#include <tether/io/ServoProfile.hpp>
+#include <tether/io/ServoTestService.hpp>
+#include <tether/io/SimulatedCiA402Drive.hpp>
 #include <tether/io/SimulatedCiA402Fleet.hpp>
 #include <tether/io/SimulatedMachineService.hpp>
+#include <tether/motion/AxisScaling.hpp>
+#include <tether/servo/RunStore.hpp>
+#include <tether/servo/SimRig.hpp>
 
 #include <drogon/drogon.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -113,6 +125,9 @@ int main(int argc, char** argv) {
     std::string webRoot = WEB_DASHBOARD_DIST_DIR;
     std::string authFile;
     std::string auditLogPath;
+    int servoAxes = 3;
+    bool servoTest = true;
+    std::string servoDataDir = "./servo-data";
 
     // Parse simple command-line flags
     for (int i = 1; i < argc; ++i) {
@@ -125,6 +140,14 @@ int main(int argc, char** argv) {
             authFile = argv[++i];
         } else if (arg == "--audit-log" && i + 1 < argc) {
             auditLogPath = argv[++i];
+        } else if (arg == "--axes" && i + 1 < argc) {
+            servoAxes = std::stoi(argv[++i]);
+        } else if (arg == "--servo-test") {
+            servoTest = true;
+        } else if (arg == "--no-servo-test") {
+            servoTest = false;
+        } else if (arg == "--servo-data-dir" && i + 1 < argc) {
+            servoDataDir = argv[++i];
         } else if (arg == "--verbose") {
             g_verbose = true;
         } else if (arg == "--help" || arg == "-h") {
@@ -140,6 +163,11 @@ int main(int argc, char** argv) {
                 "                             authentication on the WebSocket upgrade\n"
                 "  --audit-log <PATH>       Append the machine event/audit journal to\n"
                 "                             this TSV file (durable, one line per record)\n"
+                "  --axes <N>               Servo Magician axis count 0-3 (default 3)\n"
+                "  --servo-test             Enable the servo testbench (default)\n"
+                "  --no-servo-test          Disable the servo testbench\n"
+                "  --servo-data-dir <PATH>  Run persistence directory\n"
+                "                             (default ./servo-data; runs in <dir>/servo-runs/)\n"
                 "  --verbose                Enable verbose protocol logging\n"
                 "  --help, -h               Show this help\n\n"
                 "Open http://127.0.0.1:<port>/ in a browser to view the dashboard.\n";
@@ -264,9 +292,35 @@ int main(int argc, char** argv) {
     // top of the read-only fleet. Commands are validated by the fail-closed
     // MachineCommandGate; the dispatcher only mutates simulator state.
     // This is a simulator fixture only; it is not connected to EtherCAT.
+#ifdef TETHER_EXAMPLE_HAS_SERVO
+    servoAxes = std::clamp(servoAxes, 0,
+                           static_cast<int>(tether::servo::kMaxServoAxes));
+#endif
+    const bool servoEnabled =
+#ifdef TETHER_EXAMPLE_HAS_SERVO
+        servoTest && servoAxes > 0;
+#else
+        false;
+#endif
+
     auto machineSchemaGraph = cia402::machineProfileSchemaGraph();
     SchemaCatalog machineSchemaCatalog;
-    if (!cia402::SimulatedCiA402Fleet::installSchemas(machineSchemaGraph, machineSchemaCatalog)) {
+    if (servoEnabled) {
+        // One catalog install covers machine + servo schemas: append the
+        // servo nodes, re-resolve digests, then install the merged manifest
+        // (SchemaCatalog::install replaces the slot table — it is not
+        // additive, so both manifests must go in a single call).
+        servo::appendServoSchemas(machineSchemaGraph);
+        resolveSchemaDigests(machineSchemaGraph);
+        auto manifest = cia402::machineProfileManifest(machineSchemaGraph);
+        auto servoManifest = servo::servoProfileManifest(machineSchemaGraph);
+        manifest.insert(manifest.end(), servoManifest.begin(), servoManifest.end());
+        if (!machineSchemaCatalog.install(machineSchemaGraph, manifest)) {
+            std::cerr << "Failed to install machine+servo profile schemas" << std::endl;
+            return 1;
+        }
+    } else if (!cia402::SimulatedCiA402Fleet::installSchemas(
+                   machineSchemaGraph, machineSchemaCatalog)) {
         std::cerr << "Failed to install simulated machine profile schemas" << std::endl;
         return 1;
     }
@@ -279,6 +333,65 @@ int main(int argc, char** argv) {
         std::cerr << "Failed to register simulated machine service" << std::endl;
         return 1;
     }
+
+    // -----------------------------------------------------------------------
+    // Servo Magician testbench (ServoMagigianPlan §2.10)
+    //
+    // A dedicated SimulatedCiA402Drive fleet with the opt-in servo dynamics
+    // (PD CSP loop + torque saturation + friction) backs the SimRig. Axes
+    // are enabled up-front so machine.servo.* arm/start can drive them; the
+    // executor owns CSP setpoints while armed. RunStore persists every run
+    // under --servo-data-dir and recovers interrupted runs at startup.
+    // The WebSocket transport has no ring-source binding, so clients use the
+    // polled machine.servo.trace signal; traceRingSource() stays available
+    // for io::Server hosts.
+    // -----------------------------------------------------------------------
+#ifdef TETHER_EXAMPLE_HAS_SERVO
+    std::optional<machine::sim402::SimulatedCiA402Drive> servoDrive;
+    std::optional<tether::servo::SimRig> servoRig;
+    std::optional<tether::servo::RunStore> servoStore;
+    std::optional<servo::ServoTestService> servoService;
+    if (servoEnabled) {
+        servoDrive.emplace([]() -> uint64_t {
+            return static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count());
+        });
+        std::vector<tether::motion::AxisScalingConfig> scaling(servoAxes);
+        for (int axis = 0; axis < servoAxes; ++axis) {
+            auto& simAxis = servoDrive->configure(
+                static_cast<uint16_t>(axis + 1));
+            simAxis.servoDynamics = true;
+            simAxis.controlword = 0x000F;  // Switch on + enable operation
+        }
+        servoRig.emplace(*servoDrive, static_cast<size_t>(servoAxes), scaling);
+        servoStore.emplace(servoDataDir);
+
+        tether::motion::MachineEnvelope envelope;
+        envelope.scaling = std::move(scaling);
+        envelope.limits.assign(static_cast<size_t>(servoAxes),
+                               tether::motion::AxisLimits{});
+        for (auto& limit : envelope.limits) {
+            limit.minPositionMm = -200.0;
+            limit.maxPositionMm = 200.0;
+            limit.maxVelocityMmPerSec = 250.0;
+            limit.maxAccelerationMmPerSec2 = 4000.0;
+        }
+        servoService.emplace(*servoRig, *servoStore, envelope, 0.001);
+        servoService->setAuthority(&machineStack.authority);
+        servoService->setOperations(&machineStack.operations);
+        servoService->setAuditJournal(&machineStack.fleet.eventJournal());
+        servoService->setTickerHz(1000.0);
+        if (!servoService->install(registry, machineSchemaCatalog)) {
+            std::cerr << "Failed to register servo test service" << std::endl;
+            return 1;
+        }
+        std::cerr << "Servo Magician testbench enabled (" << servoAxes
+                  << " axes, runs -> " << servoDataDir << ")" << std::endl;
+    }
+#else
+    (void)servoAxes; (void)servoTest; (void)servoDataDir;
+#endif
 
     // External alarm notification hook (plan item 90): a deployment would
     // implement IAlarmNotifier against a pager/webhook; this example logs to
@@ -387,6 +500,12 @@ int main(int argc, char** argv) {
         "║  Static:     " << webRoot << "\n"
         "╠══════════════════════════════════════════════════════════╣\n"
         "║  Profile:    simulated 4-axis CiA 402 fleet             ║\n"
+#ifdef TETHER_EXAMPLE_HAS_SERVO
+        "║  Servo:      " << servoAxes << "-axis testbench, runs -> "
+        << servoDataDir << "\n"
+#else
+        "║  Servo:      disabled (build without tether_servo)      ║\n"
+#endif
         "║  Authority:  ws://...?role=operator (dev only)           ║\n"
         "║  Signals:    machine + drives + sine/cosine waves        ║\n"
         "║  Params:     amplitude, frequency, sample_rate,          ║\n"

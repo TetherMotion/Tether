@@ -49,6 +49,11 @@ if(Drogon_FOUND AND TARGET tether_io_protocol AND TARGET Drogon::Drogon)
         web_dashboard_example.cpp
         TetherIOWebSocketController.cpp)
     list(APPEND TETHER_EXAMPLE_TARGETS web_dashboard_example)
+    if(TARGET tether_servo)
+        target_link_libraries(web_dashboard_example PRIVATE tether_servo)
+        target_compile_definitions(web_dashboard_example PRIVATE
+            TETHER_EXAMPLE_HAS_SERVO=1)
+    endif()
     target_link_libraries(web_dashboard_example PRIVATE
         tether_io_protocol Drogon::Drogon)
     target_include_directories(web_dashboard_example PRIVATE
