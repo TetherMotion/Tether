@@ -378,6 +378,7 @@ set(LIVETUNE_MACHINE_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/livetune/test_MachineTester.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/livetune/test_MachineTesterTrajectories.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/livetune/test_AnalyticTrajectories.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/livetune/test_ServoTestCatalog.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/livetune/test_GCodeGenerator.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/livetune/test_GCodePatterns_coverage.cpp"
 )

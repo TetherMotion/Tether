@@ -506,6 +506,45 @@ std::unique_ptr<AnalyticTrajectory> makeDiagonalBox(const MultiAxisTestConfig& c
 
 } // namespace
 
+TrajectoryPeaks AnalyticTrajectory::estimatePeaks(int samples) const {
+    TrajectoryPeaks peaks;
+    if (samples < 8) samples = 8;
+    const double duration = durationSec();
+    if (duration <= 0.0) return peaks;
+
+    std::array<double, 9> pos{}, vel{};
+    std::array<std::array<double, 9>, 3> ring{};
+    int ringIdx = 0, ringCount = 0;
+    const double dtTau = 1.0 / static_cast<double>(samples);
+
+    for (int i = 0; i <= samples; ++i) {
+        evaluate(static_cast<double>(i) / samples, pos, vel);
+        // Accel via centered difference needs prev/current/next; keep a
+        // 3-sample ring of velocities.
+        if (ringCount == 3) {
+            const auto& vPrev = ring[(ringIdx + 2) % 3];
+            const auto& vCur = ring[ringIdx];
+            const auto& vNext = ring[(ringIdx + 1) % 3];
+            const double dtSec = 2.0 * dtTau * duration;
+            if (dtSec > 0.0) {
+                for (int a = 0; a < 9; ++a) {
+                    const double acc = (vNext[a] - vPrev[a]) / dtSec;
+                    if (std::abs(acc) > peaks.peakAccelMmPerSec2[a])
+                        peaks.peakAccelMmPerSec2[a] = std::abs(acc);
+                }
+            }
+            for (int a = 0; a < 9; ++a) {
+                if (std::abs(vCur[a]) > peaks.peakVelMmPerSec[a])
+                    peaks.peakVelMmPerSec[a] = std::abs(vCur[a]);
+            }
+        }
+        ring[ringIdx] = vel;
+        ringIdx = (ringIdx + 1) % 3;
+        if (ringCount < 3) ++ringCount;
+    }
+    return peaks;
+}
+
 std::unique_ptr<AnalyticTrajectory> makeAnalyticTrajectory(
     const SingleAxisTestConfig& config) {
     switch (config.type) {

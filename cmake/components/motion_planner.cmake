@@ -28,6 +28,7 @@ set(TETHER_MOTION_PLANNER_SOURCES
     ${TETHER_ROOT}/src/livetune/MachineTesterTrajectory.cpp
     ${TETHER_ROOT}/src/livetune/MachineTesterAnalysis.cpp
     ${TETHER_ROOT}/src/livetune/AnalyticTrajectories.cpp
+    ${TETHER_ROOT}/src/livetune/ServoTestCatalog.cpp
     ${TETHER_ROOT}/src/livetune/PerformanceHeatmap.cpp
     ${TETHER_ROOT}/src/livetune/SystemIdentifierCore.cpp
     ${TETHER_ROOT}/src/livetune/SystemIdentifierAnalysis.cpp

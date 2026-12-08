@@ -26,6 +26,14 @@
 
 namespace LiveTune {
 
+/// Peak velocity/acceleration estimates over the whole trajectory,
+/// computed by dense tau-sampling at validation/arm time (not per tick).
+/// Indexed by machine axis (0..8), matching evaluate() output.
+struct TrajectoryPeaks {
+    std::array<double, 9> peakVelMmPerSec{};
+    std::array<double, 9> peakAccelMmPerSec2{};
+};
+
 class AnalyticTrajectory {
 public:
     virtual ~AnalyticTrajectory() = default;
@@ -45,6 +53,13 @@ public:
     virtual void evaluate(double tau,
                           std::array<double, 9>& posMm,
                           std::array<double, 9>& velMmPerSec) const = 0;
+
+    /**
+     * @brief Estimate peak velocity and acceleration per axis by sampling.
+     * Acceleration is a centered finite difference of the analytic velocity.
+     * Call once at validation/arm time — O(samples) evaluations.
+     */
+    TrajectoryPeaks estimatePeaks(int samples = 4096) const;
 };
 
 /**
