@@ -1,6 +1,6 @@
 # Tether klippy parity remediation plan
 
-**Status:** implementation plan, not yet implemented  
+**Status:** audit-corrected remediation plan; implementation is partial
 **Audience:** a junior developer implementing the work without needing to rediscover the architecture  
 **Scope:** the `tether_klipper` host-side klippy compatibility layer, its interaction with the Klipper MCU wire-protocol layer, and the boundary to the optional Moonraker-compatible facade
 
@@ -18,10 +18,14 @@
 10. [Appendix A: complete upstream module file index](#appendix-a--complete-upstream-module-file-index)
 11. [Appendix B: detailed core implementation notes](#appendix-b--detailed-core-implementation-notes)
 12. [Appendix C: initial parity fixtures](#appendix-c--initial-concrete-parity-fixtures)
-13. [Appendix D: actionable ticket breakdown](#appendix-d--actionable-ticket-breakdown)
+13. [Appendix D: audited remediation backlog](#appendix-d--audited-remediation-backlog)
 14. [Appendix E: false-compatibility traps](#appendix-e--implementation-traps-that-previously-caused-false-compatibility)
 
 ---
+
+## 0. Audit correction
+
+This document was originally written as a forward implementation plan. A subsequent audit found substantial host2 code, but also found that the junior developer's `DONE` annotations in the old ticket appendix were unreliable. The authoritative remaining-work list is now Appendix D. Earlier sections are retained as architectural/behavioral guidance, not as evidence that their phases are complete. Do not remove an item from Appendix D unless it has production integration, targeted regression tests, and parity-fixture evidence.
 
 ## 1. Purpose and hard requirements
 
@@ -2504,81 +2508,203 @@ Expected checks:
 
 ---
 
-## Appendix D — actionable ticket breakdown
+## Appendix D — audited remediation backlog
 
-Use these as implementation tickets. Each ticket should produce reviewed code plus tests.
+This appendix is the authoritative work list. It replaces the junior developer's earlier self-assessment. “Substrate complete” below means only that a standalone unit exists and its unit tests pass; it does **not** mean the feature is reachable from a real printer configuration or conforms to upstream end-to-end behavior.
 
-### Foundation tickets
+Audit evidence used here: `19495de9` source inspection, direct comparison against pinned upstream `ce7002bed`, and targeted runs of `tether_klipper_tests` (186 of 187 foundational tests passed, with the duplicate-pin failure described below; 128/128 motion-substrate tests passed; 151/151 homing/heater/virtual-SD/input-shaper unit tests passed). Those passing tests are necessary evidence, but most were written by the same implementation author and are not upstream differential fixtures. `docs/KlipperParityMatrix.md` still contains only `PENDING` rows, so no module may be treated as accepted parity yet.
 
-1. `KLIPPY-001` Add pinned upstream reference and parity-matrix document skeleton. **DONE**
-2. `KLIPPY-002` Integrate Jinja2Cpp privately into `tether_klipper` build and prove a hello-world template test. **DONE**
-3. `KLIPPY-003` Implement reactor timers/post/completions. **DONE**
-4. `KLIPPY-004` Implement coroutine task type and cooperative mutex. **DONE**
-5. `KLIPPY-005` Implement printer object registry/events/lifecycle. **DONE**
-6. `KLIPPY-006` Implement config parser core. **DONE**
-7. `KLIPPY-007` Implement include/autosave handling. **DONE** (delivered with KLIPPY-006)
-8. `KLIPPY-008` Implement typed config access and unused validation. **DONE** (delivered with KLIPPY-006)
-9. `KLIPPY-009` Implement G-code lexical parsing and `GcodeCommand` typed getters. **DONE**
-10. `KLIPPY-010` Implement command registry/mux/dispatch/error output. **DONE**
-11. `KLIPPY-011` Implement Python literal parser. **DONE**
-12. `KLIPPY-012` Implement Jinja macro object and context/actions. **DONE**
+### Verified fixes landed since the audit
 
-### MCU/motion tickets
+The following audit findings now have implementation plus regression tests. They are removed from the open bullets below where noted; they still do not by themselves close the parent ticket.
 
-13. `KLIPPY-020` Implement pin parsing/aliases. **DONE**
-14. `KLIPPY-021` Refactor low-level protocol into host MCU objects. **DONE**
-15. `KLIPPY-022` Implement clock sync conversions. **DONE**
-16. `KLIPPY-023` Implement MCU command/query wrappers. **DONE**
-17. `KLIPPY-024` Implement endstop/trsync state machine. **DONE**
-18. `KLIPPY-025` Implement trapq/history. **DONE**
-19. `KLIPPY-026` Implement itersolve for Cartesian first. **DONE**
-20. `KLIPPY-027` Implement stepcompress and queue_step output. **DONE**
-21. `KLIPPY-028` Implement steppersync/motion queue flushing. **DONE**
-22. `KLIPPY-029` Implement Move algebra. **DONE**
-23. `KLIPPY-030` Implement lookahead queue. **DONE**
-24. `KLIPPY-031` Implement Cartesian/None kinematics and rails. **DONE**
-25. `KLIPPY-032` Implement Toolhead core. **DONE**
-26. `KLIPPY-033` Implement extruder kinematics/checks. **DONE**
-27. `KLIPPY-034` Implement `gcode_move`. **DONE**
-28. `KLIPPY-035` Implement homing.
-29. `KLIPPY-036` Implement probe/manual probe.
-30. `KLIPPY-037` Implement `aio_executor`, virtual SD, pause/resume, and print stats. `aio_executor` is a prerequisite of virtual SD in current upstream, not a long-tail utility.
+- Reactor completions/callbacks now support multiple independent waiters: `Completion<T>`/`Completion<void>` copies share result state, each `co_await` owns a frame-scoped waiter slot, waiters resume through `reactor.post`, `await_suspend` respects `pausePrevented`, and destroyed waiters/tasks are skipped. Covered by `ReactorHost2Test.CompletionMultipleWaitersAllResume`, `CompletionWaiterDestroyedBeforeResumeIsSkipped`, `CallbackCompletionMultipleWaitersAllResume`, and `DestroyingSuspendedTaskReleasesHeldMutex` (partial R1).
+- G-code dispatch now has coroutine handlers (`registerAsyncCommand`/`registerAsyncMuxCommand`) and `processCommands()` returns a `Completion<void>` while preserving synchronous completion for non-suspending commands; `GCodeIO` holds the gcode mutex across the pending-command drain. Covered by `GcodeDispatch.AsyncCommandSuspendsRemainderOfBatch` (supports R3/R8 but does not close them).
+- Config autosave now follows upstream `configfile.py`: header-to-EOF autosave extraction with corruption rules, duplicate/continuation stripping, `*AUTOSAVE*` append, include-conflict rejection, upstream backup/temp naming, and `SAVE_CONFIG` command registration with the upstream restart request. Covered by `PrinterConfig.*` autosave tests including `SaveConfigCommandWritesFileAndRequestsRestart` (R2 core deviations fixed).
+- `TEMPERATURE_WAIT`, `M109`, and `M190` now use cooperative async handlers that block until the sensor threshold and emit upstream-style temperature reports. Covered by `PrinterHeatersTemperatureWait.*` and `PrinterExtruder.M109BlocksUntilSensorReachesTarget` (R9 `KLIPPY-040` temperature-wait bullet fixed).
+- The duplicate-pin fixture failure is fixed by registering a fake `mcu` pin chip in the test fixture; `DuplicatePinOverride.RequiresPinsAndPinList` passes (R5 first bullet fixed).
+- Three LED tests were corrected to upstream semantics: `need_ack=False` rethrows after the `!!` response, and neopixel `send_data` emits only changed framebuffer bytes. These are test-expectation fixes, not new LED parity evidence.
 
-### Core module tickets
+### Completed and removed from the implementation backlog
 
-31. `KLIPPY-040` heaters/thermistors/PID/temperature wait.
-32. `KLIPPY-041` fan/heater fan/controller fan/temperature fan.
-33. `KLIPPY-042` bed mesh.
-34. `KLIPPY-043` bed tilt/screws/Z tilt/QGL.
-35. `KLIPPY-044` safe Z home/homing override/endstop phase.
-36. `KLIPPY-045` output pin/servo/pwm/static pins.
-37. `KLIPPY-046` firmware retraction.
-38. `KLIPPY-047` gcode arcs.
-39. `KLIPPY-048` force move/manual stepper/stepper enable/extruder stepper.
-40. `KLIPPY-049` input shaper core.
-41. `KLIPPY-050` query endstops/motion report/statistics.
+The following narrow tickets are complete enough that they no longer need implementation tickets. Their behavior still participates in the integration and fixture-acceptance tickets below.
 
-### Remaining parity tickets
+- `KLIPPY-001` — pinned upstream reference/version metadata exists.
+- `KLIPPY-002` — Jinja2Cpp is privately integrated and basic/extended rendering paths compile and run.
+- `KLIPPY-011` — Python literal parsing/JSON conversion exists with broad scalar/container/error tests.
+- `KLIPPY-025` through `KLIPPY-031` — standalone motion substrate exists and passes targeted tests: trapq/history, Cartesian itersolve, stepcompress, steppersync/motion-queue flushing, Move algebra, lookahead queue, Cartesian/None rails and kinematics. Do not reimplement these files. The remaining work is integration, upstream differential validation, and hardware validation, not another copy of the same algorithms.
 
-42. `KLIPPY-060` all remaining kinematics.
-43. `KLIPPY-061` accelerometers/resonance testing.
-44. `KLIPPY-062` TMC framework and all drivers.
-45. `KLIPPY-063` temperature/environment ADC sensors.
-46. `KLIPPY-064` filament sensors.
-47. `KLIPPY-065` advanced probes/load cells/angle sensors.
-48. `KLIPPY-066` LEDs/display/menu stack.
-49. `KLIPPY-067` save variables/delayed gcode/sdcard loop/exclude object.
-50. `KLIPPY-068` CAN/bus/error MCU/misc support modules.
-51. `KLIPPY-069` native UDS conformance.
-52. `KLIPPY-070` Moonraker adapter separation.
-53. `KLIPPY-071` differential fixture corpus completion.
-54. `KLIPPY-072` legacy facade removal.
-55. `KLIPPY-073` final docs/generated command matrix.
-56. `KLIPPY-074` final hardware validation campaign.
+Everything not explicitly listed above remains open, including items the old appendix marked `DONE`.
 
-Each module ticket from `KLIPPY-060` onward can be split per module. Do not combine unrelated hardware families into one review.
+### R0. Create the missing host2 composition root before accepting any module ticket
 
----
+There is no `include/tether/klipper/host/HostInstance.hpp` or equivalent production composition root. The host2 objects exist as unit-test islands, while the live server remains centered on the legacy `KlippyInstance` facade. This blocks practically every downstream claim.
+
+Implement `host::HostInstance` with the upstream `klippy.py` lifecycle as the contract:
+
+1. construct `Reactor`, `Printer`, config objects, pins, MCU objects, `GcodeDispatch`, `PrinterGCodeMacro`, toolhead, motion queue, webhooks object, and default modules in upstream order;
+2. run `klippy:mcu_identify`, `klippy:connect`, `klippy:start`, `klippy:ready`, shutdown, restart, and exit transitions with correct no-pause rules;
+3. translate reactor fatal errors and module exceptions into `Printer::invokeShutdown()` with upstream-style state messages;
+4. expose a narrow, thread-safe API to the UDS/HTTP server instead of letting endpoint threads mutate printer state;
+5. add integration tests that instantiate a real minimal cartesian config and prove object creation order, ready commands, shutdown/restart behavior, and autonomous virtual-SD streaming.
+
+Acceptance example: starting `examples/klipper_http.cpp` (or the native UDS server) with Appendix C `minimal_cartesian.cfg` must create `toolhead`, `gcode_move`, `virtual_sdcard`, `pause_resume`, `display_status`, and configured MCU objects through host2, not through `KlippyInstance` fallbacks.
+
+### R1. Finish reactor/coroutine conformance (`KLIPPY-003`, `KLIPPY-004`, `KLIPPY-005`)
+
+The reactor is substantial, but do not mark it done yet.
+
+- Add timeout/waketime-result equivalents or document and test the deliberate C++ mapping. Do not silently omit `Completion.wait(waketime, waketime_result)` behavior needed by pause/resume, heater waits, and MCU query timeouts.
+- Compare timer dispatch ordering directly with pinned `reactor.py` when several timers are due in one poll iteration. Encode the result in tests rather than assuming registration order or waketime order.
+- Prove fatal reactor errors become printer shutdowns through the production `HostInstance`, not merely a stopped reactor in unit tests.
+- Audit destruction/cancellation of suspended tasks and exceptions escaping tasks. Add tests for destroying a task while it owns a mutex, completion waiters racing destruction, and exception propagation into printer shutdown.
+- Expand printer lifecycle tests to upstream startup ordering, default module creation, connect/ready no-pause assertions, restart-required config state, and MCU error reporting.
+
+### R2. Finish config/autosave production validation (`KLIPPY-006` through `KLIPPY-008`)
+
+The concrete autosave deviations are fixed and covered by `PrinterConfig.*` tests: upstream header-to-EOF extraction and corruption rules, duplicate/continuation stripping, `*AUTOSAVE*` append, include-conflict rejection, upstream backup/temp naming, `SAVE_CONFIG` registration, and the restart request. Remaining work is production/differential validation, not another rewrite of `ConfigFile.cpp`.
+
+- Keep unused-section/option validation strict in the production composition root. A config that host2 does not understand must fail at startup, not only when a feature is exercised.
+- Add upstream differential fixtures for `DEFAULT` interaction, duplicate `[include ...]` behavior, section removal via `remove_section`, and `save_config_pending_items` status once `HostInstance` exists (R0/R13).
+- Verify failure cleanup for `SAVE_CONFIG` (temp file left behind, backup not created, original config untouched) against upstream filesystem behavior; current tests cover the success and include-conflict paths.
+
+### R3. Close G-code lexer/dispatch edge behavior (`KLIPPY-009`, `KLIPPY-010`)
+
+The broad lexer/dispatch tests pass, but the exact upstream edge surface still needs differential verification.
+
+- Compare `cmdDefault` line by line with pinned `gcode.py`: unavailable `M105`/`M21`, heater-off and fan-off compatibility cases, and special re-dispatch of `M117`, `M118`, and `M23`. Add one test per upstream branch.
+- Add golden tests for `getRawCommandParameters()` with line numbers, checksums, mixed case, repeated whitespace, `M117 123`, empty commands, and macro `rawparams`.
+- Verify command registration/unregistration return values and `rename_existing` behavior exactly, including attempts to unregister a renamed original and duplicate mux registration.
+- Prove `HELP` output ordering and exact command sorting against upstream.
+- Reevaluate the omitted cooperative G-code mutex. The current implementation argues synchronous dispatch cannot interleave, but virtual-SD coroutines, pause/resume, macro scripts, and delayed G-code can yield. Either implement the upstream mutex semantics or write a rigorous reentrancy test proving the C++ execution model cannot violate them.
+- Replace the `GcodeIO` EOF/debuginput self-rescheduling timer with a tested equivalent of upstream's pause/exit behavior.
+- Differentially test shlex POSIX edge cases against Python, especially backslashes inside double quotes, comment characters, empty quoted strings, and incomplete quotes. Do not treat the existing author-written expected strings as authoritative.
+
+### R4. Validate macro/Jinja semantic parity (`KLIPPY-012`)
+
+The macro subsystem is substantial, but it is not yet accepted.
+
+- Build a differential matrix for upstream `gcode_macro.py` + Jinja behavior. Include `elif`, loop variables (`loop.index`, `loop.first`, `loop.last`, nested loops), slicing, whitespace control, numeric filters, `round`, `int`, `float`, `join`, `default`, `is defined`, attribute versus item lookup, and macro variables of every literal type.
+- Pin exact `GetStatusWrapper` semantics: one fixed event time per render, lazy lookup and caching, deep-copy isolation, iteration/`in` behavior, missing object behavior, and objects without `get_status`. Resolve the current ambiguity where `printer.no_such_object is defined` renders false while the plan requires template-visible key errors for some access forms; compare both `printer.foo` and `printer['foo']` upstream.
+- Verify `action_call_remote_method` once a real webhooks object exists. It must call remote methods with kwargs and propagate/consume errors exactly as upstream, not merely fail with “object missing”.
+- Verify syntax-error diagnostics contain upstream-style template name, line number, source line, and message.
+- Audit every consumer of `PrinterGCodeMacro`: virtual SD, homing override, buttons, filament sensors, probe templates, delayed G-code, idle timeout, display/menu templates, and output-pin templates. Registration of a module is not evidence that it uses the real macro evaluator.
+
+### R5. Finish pins/MCU/clock/endstop integration (`KLIPPY-020` through `KLIPPY-024`)
+
+The unit substrate exists, but integration and hardware behavior are incomplete.
+
+- Implement CAN bus MCU support or fail unsupported configs exactly like upstream until support exists. `Mcu.cpp` currently throws `CAN bus MCU ... is not yet supported by host2`; this is an explicit parity gap, including `canbus_ids` and `canbus_stats`.
+- Implement the missing reset paths: stk500v2 serial toggle, Cheetah RTS/DTR toggle, and rpi-usb power control (`Mcu.cpp` contains TODOs for all three).
+- Validate clock synchronization against upstream scenarios: multi-MCU clock drift, clock64 overflow, inverted `printTimeToClock`/`clockToPrintTime` round trips, restart clocks, and step generation near overflow boundaries.
+- Verify MCU command/query wrappers for negative response matching, timeout shutdown, command-queue allocation limits, command encoding errors, and exact wire bytes against recorded upstream transcripts.
+- Audit endstop/trsync behavior with MCU timestamps rather than wall clock: multi-stepper homing, shared endstops, trigger completion ordering, timeout/retrigger errors, and exact `QUERY_ENDSTOPS` state.
+- Pin strings on the MCU wire must be alias-expanded exactly once. Add a regression test for board aliases feeding stepper/endstop/fan config commands.
+
+### R6. Integrate and differentially validate ToolHead/extruder/gcode_move (`KLIPPY-032` through `KLIPPY-034`)
+
+Move algebra, lookahead, trapq, step compression, Cartesian/None kinematics, and rails are substrate-complete and were removed above. The production motion system is still open.
+
+- Wire `ToolHead`, `MotionQueuing`, kinematics, extruders, MCU steppers, and `gcode_move` into `HostInstance`. Unit tests constructing pieces manually do not prove the configured printer uses them.
+- Audit ToolHead pause/priming/stall behavior against upstream constants and state transitions: `PRIMING_CMD_TIME`, buffer-time low/high watermarks, runout stall counting, pause-idle transitions, and recovery after shutdown. The fact that unit tests now exist does not remove the need to compare exact timing constants and event ordering.
+- Test lookahead flushes driven by real command streams, including lazy lookahead, junction propagation across reversals, extrude-only moves, extra axes, pressure advance, and M204/velocity-limit changes.
+- Verify commanded position, machine position, kinematic position, and MCU stepper position use print time correctly. Never treat wall-clock completion or commanded position as live machine position.
+- Compare `gcode_move` exactly with upstream: G90/G91/M82/M83 interactions, G92 offsets, RESTORE semantics, speed/feedrate units, extrusion factor, axis letters, arc/move interaction, status keys, and error text. Build transcript fixtures for Appendix C rather than relying only on unit-level expectations.
+- Prove `M400` waits for MCU print-time completion through the step-generation queue in loopback and hardware mock scenarios.
+
+### R7. Homing/probing (`KLIPPY-035`, `KLIPPY-036`)
+
+Homing/probe tests pass in isolation, but acceptance remains open because physical behavior must come from MCU endstop trigger state machines.
+
+- Run end-to-end homing transcripts through a mock MCU that varies trigger clocks, retracts, second-homing speed, backlash/overshoot, shared endstops, and multi-MCU rails.
+- Verify error cases: endstop already triggered, no trigger within range, timeout during retract/second pass, endstop still triggered after retract, and incorrect positive/negative homing direction.
+- Implement and test exact probe session semantics: multi-probe sampling, median/average modes, lift/retract, sample tolerance, sample-retract distances, probe offsets, triggered state, startup/ready state, and `QUERY_PROBE`/`PROBE_ACCURACY` behavior.
+- Finish manual probe interaction with reactor yielding: ACCEPT/NEXT/ABORT ordering, asynchronous completion, errors when no probe/manual-probe object exists, and template/display status behavior.
+- Add at least one fixture proving no software position shortcut is used: the final Z position must be derived from the reported MCU trigger time/stepper position, not the pre-commanded target.
+
+### R8. Virtual SD, print lifecycle, pause/resume, and print stats (`KLIPPY-037`)
+
+The module is real, but its comments document semantic compromises that must be resolved or consciously accepted with tests.
+
+- Replace fire-and-forget/pause-flag approximations with upstream-equivalent cooperative semantics where observable. In particular `do_pause()`/`do_cancel()` must not report a completed lifecycle transition before the streaming coroutine has actually stopped dispatching.
+- Remove any remaining manual virtual-SD pumping from examples/server integration. Loading a file must autonomously feed the dispatcher.
+- Verify pause/resume/cancel during macros, M400, heater waits, probing, and motion queue saturation. Add tests that pause while a coroutine is yielded, not just between files/commands.
+- Match upstream file handling: path validation, directory listing and metadata, `sdcard_loop`, partial reads, CRLF/comments, checksum handling, error recovery, `SET_SD_POSITION`, file positions, and duplicate start/stop behavior.
+- Implement complete print statistics transitions (`printing`, `paused`, `complete`, `cancelled`, `error`, `standby`) and durations/filament totals with exactly-once accounting. Test reset/restart ordering and object subscription updates.
+- Implement `aio_executor` behavior or document a measurable bounded-read mapping. Long blocking file I/O must not stall the reactor on large files/network filesystems.
+
+### R9. Core bed leveling and printer operation modules (`KLIPPY-040` through `KLIPPY-050`)
+
+Tests exist for many of these modules, but several explicit deviations and missing integrations remain. Treat all of these tickets as open until parity fixtures pass.
+
+- `KLIPPY-040`: finish MCU-side ADC diagnostics, `query_adc`, `error_mcu`, default sensor modules, and exact M105 formatting/error behavior. Compare PID/bang-bang control decisions and safety shutdown windows against upstream.
+- `KLIPPY-041`: validate all fan types in motion-queue time. Fan and template-controlled pin changes must use `GCodeRequestQueue` print-time semantics, tachometer states, kickstart, off-below/shutdown values, and cycle-time behavior.
+- `KLIPPY-042`/`043`/`044`: bed mesh, tilt/screws/Z tilt/QGL, safe Z homing, homing override, and endstop phase must execute real probe moves and state transitions. Port the missing `bed_mesh/dump_mesh` behavior once webhooks mux endpoints exist. Add examples for adaptive mesh/relative reference index/zero-reference positions and horizontal-move-Z interactions.
+- `KLIPPY-045`: implement the actual `[output_pin]` module, not only shared support machinery. Validate static/digital/PWM pins, queued template updates, shutdown/start values, max-duration safety, `SET_PIN`, cycle time, and multi-MCU ordering.
+- `KLIPPY-046`: firmware retraction needs exact state/status/command interactions with pressure advance, extruder switching, G10/G11, unretract speed/extra length, and filament change behavior.
+- `KLIPPY-047`: arc generation must match upstream segmentation length/angle decisions and clockwise/counterclockwise planes. The current implementation intentionally approximates arcs with generated G1 segments; quantify and fixture-test equivalence or implement native `planArc` behavior.
+- `KLIPPY-048`: force move/manual stepper/stepper enable/extruder stepper need real trapq/manual step generation, enable-line semantics, synchronized extruder motion, and correct errors while homed/unhomed or moving.
+- `KLIPPY-049`: input shaping is incomplete where it depends on resonance tester; `InputShaper.cpp` explicitly skips the enabled check because the module does not exist. Implement exact shaper update timing, per-stepper kinematic updates, smooth/zv/mzv/ei/2hump/3hump behavior, status, and interaction with PA.
+- `KLIPPY-050`: `motion_report` explicitly says bulk endpoints are stubbed until bulk sensor support lands. Implement real bulk sensor/webhooks mux endpoints and validate trapq/stepper dump records, batch timing, history expiration, shutdown dumps, and `motion_report` status keys.
+
+### R10. Long-tail modules (`KLIPPY-060` through `KLIPPY-068`)
+
+Do not accept these tickets based on file count or module registration. `AllModules.cpp` registering a name proves only that a factory exists. Split each ticket into per-module review items and use the universal module recipe.
+
+Required cross-cutting fixes already visible in source:
+
+- Implement host2 webhooks mux endpoints. Source comments explicitly omit `bed_mesh/dump_mesh`, `angle/dump_angle`, `ldc1612/dump_ldc1612`, load-cell dump/client endpoints, TMC bulk endpoints, accelerometer bulk endpoints, and `pause_resume/{pause,resume,cancel}` because the host2 webhooks object does not exist. This is a large behavioral hole across `KLIPPY-061` through `KLIPPY-067` and blocks native UDS parity.
+- Implement all remaining kinematics, not just registration: CoreXY/CoreXZ, delta, rotary delta, deltesian, polar, winch, hybrid corexy/corexz, generic cartesian, IDEX modes, and their C-style itersolve equivalents. Each needs forward/inverse kinematics, limits, homing, stepper ratio, and step-generation fixtures.
+- TMC drivers: validate UART/SPI transactions, field encoding, current/microstep/interpolation/stealthchop/stallguard/coolstep/homing behavior, dump/error handling, and multi-device chains. A fields table alone is not parity.
+- Environmental/ADC sensors: several comments still say families are unported or deferred; finish all documented sensor types, calibration equations, min/max validation, sampling/reporting, and fault behavior.
+- Filament sensors: prove motion-aware switch/encoder behavior at print time, runout/pause insertion, insert/remove detection, event debounce, negative/positive movement, and interaction with virtual SD.
+- LEDs/display/menu: display groups currently parse but `DisplayGroup::show()` is deferred, and earlier code referenced fake surfaces. Implement real display objects/chips, backlight/brightness, glyphs, menus/templates, encoder/button input, timed rendering, and physical pin output. No “would be displayed here” output is acceptable.
+- Utility modules (`save_variables`, delayed G-code, sdcard loop, exclude object, tuning tower, idle timeout, statistics, buttons, duplicate pin override, multi-pin, verify heater, PID calibrate) need per-command/status fixtures. `ExcludeObject.cpp` already notes tuning tower is not ported.
+- CAN/error MCU/misc support: implement or explicitly reject with upstream-native config errors. Hidden defaults and silent omissions are prohibited.
+
+### R11. Native UDS and webhooks conformance (`KLIPPY-069`)
+
+Current tests exercise UDS-shaped endpoint plumbing, but they do not prove a native host object graph.
+
+- Implement the real `webhooks` printer object and lifecycle (`state`, `state_message`, subscriptions, endpoint registration, remote methods, mux endpoints) in host2.
+- Route all endpoint mutations through the reactor/HostInstance thread. Endpoint worker threads must never mutate printer state directly.
+- Match upstream methods and error envelopes for `objects/list`, `objects/query`, `objects/subscribe`, `gcode/script`, `gcode/help`, `gcode/subscribe_output`, `emergency_stop`, `register_remote_method`, connection close behavior, partial frames, malformed JSON, ids including null/string, and notification ordering.
+- Add concurrency tests with multiple clients, subscriptions, disconnects, large frames, fragmented/coalesced messages, shutdown during a request, and remote method callbacks.
+- Only after native klippy endpoints pass, maintain Moonraker-prefixed aliases as an adapter layer rather than confusing them with klippy parity.
+
+### R12. Moonraker separation (`KLIPPY-070`)
+
+Create the planned `src/klipper/moonraker/` adapter boundary. Native klippy objects/endpoints must not depend on Moonraker-specific machine/power/history behavior. Move or namespace Moonraker-only endpoints and document which API surface is native klippy, which is Moonraker compatibility, and which is Tether extension.
+
+### R13. Populate and enforce the executable parity matrix (`KLIPPY-071`)
+
+This is mandatory acceptance work, not documentation polish.
+
+- Every fixture row in `docs/KlipperParityMatrix.md` is currently `PENDING`. Populate it with executable fixtures under `tests/klipper/parity/fixtures/` and extend `tools/klipper_parity/generate_inventory.cpp` or a proper runner.
+- Each fixture must record config, input transcript, expected upstream object set, command acceptance/errors/output, status keys/types, macro output, virtual-SD lifecycle events, and relevant MCU command bytes/timing.
+- Start with Appendix C fixtures, then add one fixture per upstream module family. A fixture that only checks “server did not crash” is not acceptable.
+- Gate completion of each module ticket on its rows changing from `PENDING` to passing, with failures linked to exact upstream evidence.
+
+### R14. Replace and remove the legacy facade (`KLIPPY-072`)
+
+- Migrate production endpoints/examples to `HostInstance`.
+- Delete or quarantine legacy fallback behavior only after feature migration. Do not leave two object models answering the same command differently.
+- Remove legacy registrations that are not backed by host2 modules. Unknown commands/configs must fail, not be accepted by facade compatibility code.
+- Audit `examples/klipper_http.cpp` for manual virtual-SD pumping and remove it.
+- Add a test that no `KlippyInstance` objects are constructed in native parity startup.
+
+### R15. Documentation and generated matrices (`KLIPPY-073`)
+
+Generate the supported config/command/status matrix from the actual host2 registry and parity fixtures. Do not manually mark support. Document intentional deviations and Tether extensions separately from native parity. Update build/API docs only after behavior is true.
+
+### R16. Hardware validation campaign (`KLIPPY-074`)
+
+`tests/klipper/hardware/` currently contains scaffolding, not evidence of a successful campaign.
+
+- Record exact hardware, firmware build, wiring, host transport, config, commit, upstream reference result, host2 result, and artifacts in `LAST_RUN` for each campaign.
+- Validate at minimum: cartesian homing, probing, mesh/tilt, extrusion/pressure advance, input shaping, heaters/PID safety, fans/output pins, TMC UART/SPI drivers, filament runout, virtual-SD print/pause/resume/cancel, multi-MCU sync, and shutdown/restart recovery.
+- Loopback success is not physical validation. A hardware row cannot pass without oscilloscope/log/telemetry or a completed physical print demonstrating the claimed behavior.
+
 
 ## Appendix E — implementation traps that previously caused false compatibility
 
