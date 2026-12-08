@@ -825,12 +825,13 @@ bool ServoTestService::install(Registry& registry, const SchemaCatalog& catalog)
         return true;
     };
 
-    SchemaRef capabilitiesRef, testSpecArrRef, axesResultRef,
+    SchemaRef capabilitiesRef, testSpecArrRef, sequenceArrRef, axesResultRef,
         axesConfigureReqRef, axesConfigureResRef, validationRef,
         execStatusRef, controlResultRef, runListRef, runInfoRef,
         runExportRef, storageStatusRef, compareRequestRef,
         compareResultRef;
-    SchemaSlot capabilitiesSlot = 0, testSpecArrSlot = 0, axesResultSlot = 0,
+    SchemaSlot capabilitiesSlot = 0, testSpecArrSlot = 0, sequenceArrSlot = 0,
+        axesResultSlot = 0,
         axesConfigureReqSlot = 0, axesConfigureResSlot = 0,
         validationSlot = 0, execStatusSlot = 0, controlResultSlot = 0,
         runListSlot = 0, runInfoSlot = 0, runExportSlot = 0,
@@ -840,6 +841,7 @@ bool ServoTestService::install(Registry& registry, const SchemaCatalog& catalog)
     const bool schemasOk =
         refFor(ServoSchemaId::Capabilities, capabilitiesRef, capabilitiesSlot) &&
         refFor(ServoSchemaId::TestSpecArray, testSpecArrRef, testSpecArrSlot) &&
+        refFor(ServoSchemaId::SequenceArray, sequenceArrRef, sequenceArrSlot) &&
         refFor(ServoSchemaId::AxesResult, axesResultRef, axesResultSlot) &&
         refFor(ServoSchemaId::AxesConfigureRequest, axesConfigureReqRef, axesConfigureReqSlot) &&
         refFor(ServoSchemaId::AxesConfigureResult, axesConfigureResRef, axesConfigureResSlot) &&
@@ -901,6 +903,20 @@ bool ServoTestService::install(Registry& registry, const SchemaCatalog& catalog)
         fn.metadata = {{"access.role", "observer"},
                        {"schema.name", "tether.servo.TestSpecArrayV1"}};
         fn.contextualCallback = bind(this, &ServoTestService::handleTestsList);
+        if (!addFn(std::move(fn))) return false;
+    }
+    // -- machine.servo.sequences.list --------------------------------------
+    {
+        io::FunctionEntry fn;
+        fn.id = nextId();
+        fn.name = "machine.servo.sequences.list";
+        fn.description = "Preset test sequences (ordered TestConfig steps)";
+        fn.group = "machine.servo";
+        fn.returnValue = arrayReturn("sequences", "SequenceArrayV1",
+                                     sequenceArrRef, sequenceArrSlot);
+        fn.metadata = {{"access.role", "observer"},
+                       {"schema.name", "tether.servo.SequenceArrayV1"}};
+        fn.contextualCallback = bind(this, &ServoTestService::handleSequencesList);
         if (!addFn(std::move(fn))) return false;
     }
     // -- machine.servo.axes.get ------------------------------------------
@@ -1301,6 +1317,47 @@ io::FunctionCallResult ServoTestService::handleTestsList(
             {8,  encodeArray(paramElems)},
             {9,  encodeStringArray(spec.recommendedPlots)},
             {10, encodeStringArray(spec.recommendedMetrics)},
+        }));
+    }
+    r.returnValue = encodeArray(elems);
+    r.success = true;
+    r.error = io::ErrorCode::None;
+    return r;
+}
+
+io::FunctionCallResult ServoTestService::handleSequencesList(
+    const std::vector<io::FunctionArgument>&, const io::FunctionInvokeContext&) {
+    io::FunctionCallResult r;
+    // name → kind lookup for sequence steps (they reference catalog names).
+    std::map<std::string, LiveTune::TestKind> kindByName;
+    for (const auto& spec : LiveTune::servoTestCatalog())
+        kindByName[spec.name] = spec.kind;
+
+    const size_t axisCount = rig_.axisCount();
+    std::vector<std::vector<uint8_t>> elems;
+    for (const auto& seq : LiveTune::servoSequences()) {
+        std::vector<std::vector<uint8_t>> stepElems;
+        for (const auto& s : seq.steps) {
+            const auto kit = kindByName.find(s.kind);
+            if (kit == kindByName.end()) continue;
+            bool axesFit = true;
+            for (uint8_t a : s.axes)
+                if (a >= axisCount) axesFit = false;
+            if (!axesFit) continue;  // e.g. helix/{0,2} on a 2-axis rig
+
+            LiveTune::TestConfig cfg;
+            cfg.kind = kit->second;
+            cfg.axes.assign(s.axes.begin(), s.axes.end());
+            cfg.params = s.params;
+            cfg.durationSec = s.durationSec;
+            cfg.centerMm = s.centerMm;
+            stepElems.push_back(encodeTestConfig(cfg));
+        }
+        if (stepElems.empty()) continue;
+        elems.push_back(encodeTagged({
+            {1, strBytes(seq.name, 120)},
+            {2, strBytes(seq.description, 500)},
+            {3, encodeArray(stepElems)},
         }));
     }
     r.returnValue = encodeArray(elems);

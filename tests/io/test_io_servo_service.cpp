@@ -475,6 +475,29 @@ TEST(ServoServiceE2E, DiscoveryFunctionsAndSignals) {
     }
     EXPECT_TRUE(sawStep);
 
+    // sequences.list returns a bare DynamicArray of SequenceV1 structs;
+    // each step is a TestConfigV1 tagged struct. The fixture rig has 3
+    // axes so every preset step must survive the axis-count filter.
+    const auto seqs = f.call("machine.servo.sequences.list");
+    ASSERT_TRUE(seqs.success) << seqs.errorMessage;
+    const auto seqElems = ServoFixture::parseArray(seqs.returnValue);
+    ASSERT_FALSE(seqElems.empty());
+    size_t totalSteps = 0;
+    for (const auto& seqBytes : seqElems) {
+        std::map<uint32_t, std::vector<uint8_t>> seq;
+        ASSERT_TRUE(parseTagged(seqBytes, seq));
+        EXPECT_FALSE(ServoFixture::fieldStr(seq, 1).empty());
+        const auto steps = ServoFixture::parseArray(seq.at(3));
+        EXPECT_FALSE(steps.empty());
+        totalSteps += steps.size();
+        for (const auto& stepBytes : steps) {
+            std::map<uint32_t, std::vector<uint8_t>> step;
+            ASSERT_TRUE(parseTagged(stepBytes, step));
+            EXPECT_FALSE(ServoFixture::fieldStr(step, 1).empty());  // kind name
+        }
+    }
+    EXPECT_GT(totalSteps, 10u);
+
     EXPECT_TRUE(f.call("machine.servo.axes.get").success);
     EXPECT_TRUE(f.call("machine.servo.storage.get").success);
 

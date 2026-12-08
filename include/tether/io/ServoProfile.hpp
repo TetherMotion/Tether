@@ -52,6 +52,8 @@ enum class ServoSchemaId : uint8_t {
     RunExport,
     RunInfo,
     TraceSample, TraceSampleArray,
+    TestConfigArray,
+    Sequence, SequenceArray,
 };
 
 constexpr SchemaKey servoSchemaKey(ServoSchemaId id) {
@@ -225,6 +227,23 @@ inline void appendServoSchemas(SchemaGraph& graph) {
     graph.nodes.push_back(testSpecArr);
     graph.nodes.push_back(testConfig);
     const auto testSpecArrR = ref(testSpecArr);
+
+    // ---- preset sequences ---------------------------------------------------
+    SchemaNode testConfigArr = dynArray(
+        ServoSchemaId::TestConfigArray, "tether.servo.TestConfigArrayV1",
+        ref(testConfig), 0, 32);
+    SchemaNode sequence = structure(
+        ServoSchemaId::Sequence, "tether.servo.SequenceV1",
+        "Preset test sequence: ordered TestConfig steps the UI enqueues",
+        {field(1, s128R, "name",        "Stable sequence identifier"),
+         field(2, s512R, "description", "What the sequence covers"),
+         field(3, ref(testConfigArr), "steps", "Ordered test configs")});
+    SchemaNode sequenceArr = dynArray(
+        ServoSchemaId::SequenceArray, "tether.servo.SequenceArrayV1",
+        ref(sequence), 0, 16);
+    graph.nodes.push_back(testConfigArr);
+    graph.nodes.push_back(sequence);
+    graph.nodes.push_back(sequenceArr);
 
     // ---- capabilities -------------------------------------------------------
     SchemaNode capabilities = structure(

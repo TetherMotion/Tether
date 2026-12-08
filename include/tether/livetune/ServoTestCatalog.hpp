@@ -101,4 +101,33 @@ std::unique_ptr<AnalyticTrajectory> makeServoTrajectory(
  */
 const std::set<std::string>& consumedParamKeys(TestKind kind);
 
+//=============================================================================
+// Preset test sequences (Servo Magician §3.5.5)
+//=============================================================================
+
+/// One step in a preset sequence — a complete TestConfig minus the fields
+/// the UI fills in (axes may be overridden per machine axis count).
+struct ServoSequenceStep {
+    std::string kind;                    ///< catalog `name`, e.g. "sinusoid"
+    std::vector<uint8_t> axes;           ///< commanded axis indices
+    std::map<std::string, double> params;
+    double durationSec = 10.0;
+    double sampleRateHz = 1000.0;
+    std::array<double, 3> centerMm{0.0, 0.0, 0.0};
+};
+
+/// A named, ordered preset the UI can enqueue one test at a time.
+struct ServoSequence {
+    std::string name;
+    std::string description;
+    std::vector<ServoSequenceStep> steps;
+};
+
+/**
+ * @brief Preset sequences modeled on MachineTester::create*Calibration.
+ * Steps reference catalog kinds by name; consumers should skip steps
+ * whose axes exceed the configured axis count.
+ */
+const std::vector<ServoSequence>& servoSequences();
+
 } // namespace LiveTune

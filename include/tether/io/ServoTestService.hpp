@@ -141,6 +141,9 @@ private:
     io::FunctionCallResult handleTestsList(
         const std::vector<io::FunctionArgument>& args,
         const io::FunctionInvokeContext& ctx);
+    io::FunctionCallResult handleSequencesList(
+        const std::vector<io::FunctionArgument>& args,
+        const io::FunctionInvokeContext& ctx);
     io::FunctionCallResult handleAxesGet(
         const std::vector<io::FunctionArgument>& args,
         const io::FunctionInvokeContext& ctx);

@@ -524,4 +524,151 @@ std::unique_ptr<AnalyticTrajectory> makeServoTrajectory(
     return traj;
 }
 
+//-----------------------------------------------------------------------------
+// Preset sequences — modeled on MachineTester::create*Calibration but
+// expressed as catalog-native steps so the UI needs no per-sequence code.
+// Steps whose axes exceed the configured axis count are skipped by the
+// consumer (ServoTestService filters by rig axis count before encoding).
+//-----------------------------------------------------------------------------
+
+namespace {
+
+ServoSequenceStep step(std::string kind, std::vector<uint8_t> axes,
+                       std::map<std::string, double> params = {},
+                       double durationSec = 10.0,
+                       std::array<double, 3> center = {0.0, 0.0, 0.0}) {
+    ServoSequenceStep s;
+    s.kind = std::move(kind);
+    s.axes = std::move(axes);
+    s.params = std::move(params);
+    s.durationSec = durationSec;
+    s.centerMm = center;
+    return s;
+}
+
+/// Sinusoid on every configured axis slot (consumer drops missing axes).
+std::vector<ServoSequenceStep> perAxisSinusoids(double amplitudeMm,
+                                              double frequencyHz,
+                                              double cycles) {
+    std::vector<ServoSequenceStep> out;
+    for (uint8_t a = 0; a < 3; ++a) {
+        out.push_back(step("sinusoid", {a},
+                           {{"amplitudeMm", amplitudeMm},
+                            {"frequencyHz", frequencyHz},
+                            {"cycles", cycles}}));
+    }
+    return out;
+}
+
+} // namespace
+
+const std::vector<ServoSequence>& servoSequences() {
+    static const std::vector<ServoSequence> kSequences = {
+        {"quick-calibration",
+         "Quick calibration for basic machine limits: per-axis step + "
+         "sinusoid, velocity ramp, XY circle, and a reversal/backlash probe.",
+         [] {
+             std::vector<ServoSequenceStep> steps;
+             steps.push_back(step("step", {0},
+                                  {{"amplitudeMm", 10.0}, {"cycles", 3.0}}));
+             auto sins = perAxisSinusoids(20.0, 1.0, 5.0);
+             steps.insert(steps.end(), sins.begin(), sins.end());
+             steps.push_back(step("ramp", {0},
+                                  {{"amplitudeMm", 50.0},
+                                   {"velocityMmMin", 3000.0}}));
+             steps.push_back(step("circle", {0, 1},
+                                  {{"radiusMm", 25.0},
+                                   {"feedMmMin", 1000.0},
+                                   {"revolutions", 3.0}}));
+             steps.push_back(step("reversal", {0},
+                                  {{"amplitudeMm", 10.0},
+                                   {"velocityMmMin", 3000.0},
+                                   {"cycles", 5.0},
+                                   {"settleSec", 0.2}}));
+             return steps;
+         }()},
+        {"full-calibration",
+         "Comprehensive characterization: per-axis sinusoid/ramp/S-curve, "
+         "chirp identification, friction sweep, reversal, and the full "
+         "coordinated-motion set (circle, ellipse, square, helix).",
+         [] {
+             std::vector<ServoSequenceStep> steps;
+             for (uint8_t a = 0; a < 3; ++a) {
+                 steps.push_back(step("sinusoid", {a},
+                                      {{"amplitudeMm", 20.0},
+                                       {"frequencyHz", 1.0},
+                                       {"cycles", 5.0}}));
+                 steps.push_back(step("ramp", {a},
+                                      {{"amplitudeMm", 50.0},
+                                       {"velocityMmMin", 3000.0}}));
+                 steps.push_back(step("scurve", {a},
+                                      {{"amplitudeMm", 50.0},
+                                       {"velocityMmMin", 3000.0},
+                                       {"accelerationMmSec2", 1000.0},
+                                       {"jerkMmSec3", 10000.0}}));
+             }
+             steps.push_back(step("chirp", {0},
+                                  {{"amplitudeMm", 5.0},
+                                   {"startFreqHz", 0.5},
+                                   {"endFreqHz", 50.0}},
+                                  15.0));
+             steps.push_back(step("friction-sweep", {0},
+                                  {{"velocityMinMmMin", 60.0},
+                                   {"velocityMaxMmMin", 6000.0},
+                                   {"levels", 10.0},
+                                   {"distanceMm", 50.0},
+                                   {"settleSec", 0.5}}));
+             steps.push_back(step("reversal", {0},
+                                  {{"amplitudeMm", 10.0},
+                                   {"velocityMmMin", 3000.0},
+                                   {"cycles", 10.0},
+                                   {"settleSec", 0.2}}));
+             steps.push_back(step("circle", {0, 1},
+                                  {{"radiusMm", 25.0},
+                                   {"feedMmMin", 1000.0},
+                                   {"revolutions", 3.0}}));
+             steps.push_back(step("ellipse", {0, 1},
+                                  {{"radiusUMm", 30.0},
+                                   {"radiusVMm", 20.0},
+                                   {"rotationDeg", 0.0},
+                                   {"feedMmMin", 1000.0},
+                                   {"revolutions", 3.0}}));
+             steps.push_back(step("square", {0, 1},
+                                  {{"halfSizeMm", 25.0},
+                                   {"feedMmMin", 1000.0},
+                                   {"revolutions", 2.0}}));
+             steps.push_back(step("helix", {0, 1, 2},
+                                  {{"radiusMm", 25.0},
+                                   {"pitchMm", 2.0},
+                                   {"feedMmMin", 1000.0},
+                                   {"revolutions", 2.0}}));
+             // XZ-plane circle — only meaningful on ≥3-axis machines.
+             steps.push_back(step("circle", {0, 2},
+                                  {{"radiusMm", 25.0},
+                                   {"feedMmMin", 1000.0},
+                                   {"revolutions", 3.0}}));
+             return steps;
+         }()},
+        {"workspace-mapping",
+         "Workspace mapping: circles at several XY center offsets to "
+         "probe position-dependent accuracy across the usable envelope.",
+         [] {
+             std::vector<ServoSequenceStep> steps;
+             const std::array<std::array<double, 3>, 6> centers{{
+                 {0.0, 0.0, 0.0}, {20.0, 0.0, 0.0}, {-20.0, 0.0, 0.0},
+                 {0.0, 20.0, 0.0}, {0.0, -20.0, 0.0}, {20.0, 20.0, 0.0},
+             }};
+             for (const auto& c : centers) {
+                 steps.push_back(step("circle", {0, 1},
+                                      {{"radiusMm", 15.0},
+                                       {"feedMmMin", 800.0},
+                                       {"revolutions", 2.0}},
+                                      10.0, c));
+             }
+             return steps;
+         }()},
+    };
+    return kSequences;
+}
+
 } // namespace LiveTune
