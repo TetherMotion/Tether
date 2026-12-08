@@ -257,6 +257,7 @@ std::optional<std::string> TestExecutor::arm(const livetune::TestConfig& config)
                      " participants=" + std::to_string(participants_.size()),
            wallUs());
 
+    trace_.clear();
     state_ = ExecState::Armed;
     return std::nullopt;
 }
@@ -356,6 +357,16 @@ void TestExecutor::abortLocked(AbortReason reason, const std::string& detail) {
 //-----------------------------------------------------------------------------
 // Status
 //-----------------------------------------------------------------------------
+
+void TestExecutor::updateEnvelope(tether::motion::MachineEnvelope envelope) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    envelope_ = std::move(envelope);
+}
+
+std::vector<RunSample> TestExecutor::traceSamples() const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    return {trace_.begin(), trace_.end()};
+}
 
 ExecStatus TestExecutor::status() const {
     std::lock_guard<std::mutex> lk(mtx_);
@@ -536,6 +547,8 @@ void TestExecutor::recordSample(uint64_t nowUs) {
         s.torquePercent[a] = fb.torquePercent;
     }
     store_.appendSample(runId_, s);
+    trace_.push_back(s);
+    if (trace_.size() > kTraceCapacity) trace_.pop_front();
 }
 
 void TestExecutor::journal(const char* kind, const std::string& detail,

@@ -21,6 +21,7 @@
 #include "tether/io/MachineControl.hpp"
 #include "tether/io/Registry.hpp"
 #include "tether/io/SchemaCatalog.hpp"
+#include "tether/io/detail/TaggedWire.hpp"
 
 #include <algorithm>
 #include <array>
@@ -46,153 +47,6 @@
 
 namespace tether::io::machine {
 
-// ---------------------------------------------------------------------------
-// Wire helpers for tagged schema values
-// ---------------------------------------------------------------------------
-
-namespace detail {
-
-inline uint64_t nowUs() {
-    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count());
-}
-
-inline void putVarint(std::vector<uint8_t>& bytes, uint64_t value) {
-    while (value >= 0x80) {
-        bytes.push_back(static_cast<uint8_t>(value) | 0x80U);
-        value >>= 7;
-    }
-    bytes.push_back(static_cast<uint8_t>(value));
-}
-
-using FieldList = std::vector<std::pair<uint32_t, std::vector<uint8_t>>>;
-
-template <typename T>
-inline std::vector<uint8_t> fieldScalar(T value) {
-    using Unsigned = std::make_unsigned_t<T>;
-    const Unsigned bits = static_cast<Unsigned>(value);
-    std::vector<uint8_t> bytes(sizeof(T));
-    for (size_t index = 0; index < sizeof(T); ++index)
-        bytes[index] = static_cast<uint8_t>(bits >> (index * 8U));
-    return bytes;
-}
-
-inline std::vector<uint8_t> fieldScalar(bool value) {
-    return {static_cast<uint8_t>(value ? 1 : 0)};
-}
-
-inline std::vector<uint8_t> fieldScalar(double value) {
-    const uint64_t bits = std::bit_cast<uint64_t>(value);
-    return fieldScalar(bits);
-}
-
-inline std::vector<uint8_t> fieldString(std::string_view value) {
-    std::vector<uint8_t> bytes(value.begin(), value.end());
-    bytes.push_back(0);
-    return bytes;
-}
-
-inline std::vector<uint8_t> fieldBytes(const std::vector<uint8_t>& value) {
-    std::vector<uint8_t> bytes;
-    putVarint(bytes, value.size());
-    bytes.insert(bytes.end(), value.begin(), value.end());
-    return bytes;
-}
-
-/**
- * Encode a tagged struct: field-count varint then [key varint][len varint][bytes].
- * @param fields Key/value byte fields in emission order.
- * @return Wire encoding of the tagged struct.
- */
-inline std::vector<uint8_t> encodeTagged(const FieldList& fields) {
-    std::vector<uint8_t> encoded;
-    putVarint(encoded, fields.size());
-    for (const auto& [key, value] : fields) {
-        putVarint(encoded, key);
-        putVarint(encoded, value.size());
-        encoded.insert(encoded.end(), value.begin(), value.end());
-    }
-    return encoded;
-}
-
-/**
- * Encode a dynamic array of already-encoded elements.
- * @param elements Pre-encoded element payloads.
- * @return Length-prefixed array encoding.
- */
-inline std::vector<uint8_t> encodeArray(const std::vector<std::vector<uint8_t>>& elements) {
-    std::vector<uint8_t> encoded;
-    putVarint(encoded, elements.size());
-    for (const auto& element : elements) {
-        putVarint(encoded, element.size());
-        encoded.insert(encoded.end(), element.begin(), element.end());
-    }
-    return encoded;
-}
-
-/**
- * Parse a tagged struct into key → bytes. Returns false on malformed input.
- * @param bytes Wire bytes to decode.
- * @param fields Receives the decoded key/value pairs.
- * @return false when the input is truncated or malformed.
- */
-inline bool parseTagged(const std::vector<uint8_t>& bytes,
-                        std::map<uint32_t, std::vector<uint8_t>>& fields) {
-    size_t position = 0;
-    const auto varint = [&bytes, &position](uint64_t& value) {
-        value = 0;
-        for (unsigned index = 0; index < 10; ++index) {
-            if (position >= bytes.size()) return false;
-            const uint8_t byte = bytes[position++];
-            if (index == 9 && byte > 1) return false;
-            value |= static_cast<uint64_t>(byte & 0x7F) << (index * 7U);
-            if ((byte & 0x80) == 0) return true;
-        }
-        return false;
-    };
-    uint64_t count = 0;
-    if (!varint(count) || count > 1024) return false;
-    uint64_t previous = 0;
-    for (uint64_t index = 0; index < count; ++index) {
-        uint64_t key = 0, length = 0;
-        if (!varint(key) || !varint(length) || key <= previous || key > UINT32_MAX ||
-            length > bytes.size() - position) return false;
-        previous = key;
-        fields.emplace(static_cast<uint32_t>(key),
-            std::vector<uint8_t>(bytes.begin() + static_cast<ptrdiff_t>(position),
-                                 bytes.begin() + static_cast<ptrdiff_t>(position + length)));
-        position += static_cast<size_t>(length);
-    }
-    return position == bytes.size();
-}
-
-template <typename T>
-inline bool getScalar(const std::vector<uint8_t>& bytes, T& value) {
-    if (bytes.size() != sizeof(T)) return false;
-    using Unsigned = std::make_unsigned_t<T>;
-    Unsigned bits = 0;
-    for (size_t index = 0; index < sizeof(T); ++index)
-        bits |= static_cast<Unsigned>(bytes[index]) << (index * 8U);
-    value = static_cast<T>(bits);
-    return true;
-}
-
-inline bool getBool(const std::vector<uint8_t>& bytes, bool& value) {
-    if (bytes.size() != 1 || bytes[0] > 1) return false;
-    value = bytes[0] != 0;
-    return true;
-}
-
-inline bool getString(const std::vector<uint8_t>& bytes, std::string& value,
-                      size_t maxLength = 512) {
-    if (bytes.empty() || bytes.back() != 0) return false;
-    const size_t length = bytes.size() - 1;
-    if (length > maxLength) return false;
-    value.assign(reinterpret_cast<const char*>(bytes.data()), length);
-    return value.find('\0') == std::string::npos;
-}
-
-} // namespace detail
 
 // ---------------------------------------------------------------------------
 // Alarms
@@ -280,7 +134,7 @@ public:
      *
      * @param nowUs Current time in microseconds (injectable for tests).
      */
-    void tick(uint64_t nowUs = detail::nowUs()) {
+    void tick(uint64_t nowUs = io::detail::nowUs()) {
         std::vector<std::pair<AlarmRecordV1, AlarmNotification>> pending;
         {
             std::lock_guard lock(mutex_);
@@ -307,7 +161,7 @@ public:
     }
 
     uint64_t raise(EventSeverity severity, uint32_t code, std::string sourceId,
-                   std::string description, uint64_t nowUs = detail::nowUs()) {
+                   std::string description, uint64_t nowUs = io::detail::nowUs()) {
         std::optional<AlarmRecordV1> raised;
         uint64_t id;
         {
@@ -343,7 +197,7 @@ public:
      * @return 0 on success, 1 when absent/already terminal, 2 when denied.
      */
     uint8_t acknowledge(uint64_t alarmId, const SessionIdentity& identity,
-                        uint64_t nowUs = detail::nowUs()) {
+                        uint64_t nowUs = io::detail::nowUs()) {
         if (!identity.authenticated || identity.role == Role::Observer) return 2;
         std::optional<AlarmRecordV1> acked;
         {
@@ -360,7 +214,7 @@ public:
     }
 
     uint8_t clear(uint64_t alarmId, const SessionIdentity& identity,
-                  uint64_t nowUs = detail::nowUs()) {
+                  uint64_t nowUs = io::detail::nowUs()) {
         if (!identity.authenticated || identity.role == Role::Observer) return 2;
         std::optional<AlarmRecordV1> cleared;
         {
@@ -434,7 +288,7 @@ private:
                     : alarm.description;
             try {
                 auditJournal_->append(
-                    {0, detail::nowUs(), 0,
+                    {0, io::detail::nowUs(), 0,
                      std::string("alarm.notify.") + kinds[static_cast<uint8_t>(kind)],
                      alarm.sourceId, alarm.severity, alarm.code, description});
             } catch (...) {}
@@ -499,7 +353,7 @@ public:
         record.action = action;
         record.target = std::move(target);
         record.state = OperationState::Running;
-        record.startedUs = detail::nowUs();
+        record.startedUs = io::detail::nowUs();
         const std::string id = record.operationId;
         order_.push_back(id);
         operations_[id] = std::move(record);
@@ -520,7 +374,7 @@ public:
         it->second.progress = terminal == OperationState::Completed ? 100 : it->second.progress;
         it->second.message = std::move(message);
         it->second.resultCode = resultCode;
-        it->second.finishedUs = detail::nowUs();
+        it->second.finishedUs = io::detail::nowUs();
         return true;
     }
 
@@ -554,7 +408,7 @@ public:
             return false;
         it->second.state = OperationState::Cancelled;
         it->second.message = "Cancelled by " + identity.actor;
-        it->second.finishedUs = detail::nowUs();
+        it->second.finishedUs = io::detail::nowUs();
         return true;
     }
 
@@ -571,7 +425,7 @@ public:
             if (operation.ownerSession == sessionId && !isTerminal(operation.state)) {
                 operation.state = OperationState::Cancelled;
                 operation.message = std::string(reason);
-                operation.finishedUs = detail::nowUs();
+                operation.finishedUs = io::detail::nowUs();
                 ++count;
             }
         }
@@ -753,7 +607,7 @@ public:
         auto sink = [this](const uint8_t* record, size_t size) {
             this->sinkRecord(record, size);
         };
-        recorder_.configure(config, readFn, detail::nowUs, sink);
+        recorder_.configure(config, readFn, io::detail::nowUs, sink);
         if (enabled) recorder_.start(); else recorder_.stop();
         return true;
     }
@@ -1180,28 +1034,28 @@ public:
     std::vector<uint8_t> encodeList(uint16_t slave) const {
         std::vector<std::vector<uint8_t>> entries;
         for (const auto& info : access_.listObjects(slave)) {
-            entries.push_back(detail::encodeTagged({
-                {1, detail::fieldScalar(info.index)},
-                {2, detail::fieldScalar(info.subindex)},
-                {3, detail::fieldScalar(info.dataType)},
-                {4, detail::fieldScalar(info.access)},
-                {5, detail::fieldString(info.name)},
-                {6, detail::fieldString(info.description)},
-                {7, detail::fieldScalar(info.minValue)},
-                {8, detail::fieldScalar(info.maxValue)},
+            entries.push_back(io::detail::encodeTagged({
+                {1, io::detail::fieldScalar(info.index)},
+                {2, io::detail::fieldScalar(info.subindex)},
+                {3, io::detail::fieldScalar(info.dataType)},
+                {4, io::detail::fieldScalar(info.access)},
+                {5, io::detail::fieldString(info.name)},
+                {6, io::detail::fieldString(info.description)},
+                {7, io::detail::fieldScalar(info.minValue)},
+                {8, io::detail::fieldScalar(info.maxValue)},
             }));
         }
-        return detail::encodeArray(entries);
+        return io::detail::encodeArray(entries);
     }
 
     static std::vector<uint8_t> encodeResult(const SdoTransferResult& result) {
-        return detail::encodeTagged({
-            {1, detail::fieldScalar(result.ok)},
-            {2, detail::fieldScalar(result.abortCode)},
-            {3, detail::fieldBytes(result.data)},
-            {4, detail::fieldString(result.error)},
-            {5, detail::fieldString(sdoAbortName(result.abortCode))},
-            {6, detail::fieldBytes(result.readback)},
+        return io::detail::encodeTagged({
+            {1, io::detail::fieldScalar(result.ok)},
+            {2, io::detail::fieldScalar(result.abortCode)},
+            {3, io::detail::fieldBytes(result.data)},
+            {4, io::detail::fieldString(result.error)},
+            {5, io::detail::fieldString(sdoAbortName(result.abortCode))},
+            {6, io::detail::fieldBytes(result.readback)},
         });
     }
 
@@ -1242,11 +1096,11 @@ public:
         std::map<uint32_t, std::vector<uint8_t>> fields;
         uint16_t slave = 0, index = 0, maxBytes = 0;
         uint8_t subindex = 0;
-        if (!detail::parseTagged(request, fields) ||
-            !detail::getScalar(fields[1], slave) ||
-            !detail::getScalar(fields[2], index) ||
-            !detail::getScalar(fields[3], subindex) ||
-            !detail::getScalar(fields[4], maxBytes) || maxBytes == 0 ||
+        if (!io::detail::parseTagged(request, fields) ||
+            !io::detail::getScalar(fields[1], slave) ||
+            !io::detail::getScalar(fields[2], index) ||
+            !io::detail::getScalar(fields[3], subindex) ||
+            !io::detail::getScalar(fields[4], maxBytes) || maxBytes == 0 ||
             maxBytes > kMaxTransferBytes) {
             result.errorMessage =
                 "machine.sdo.read requires slave/index/subindex/max_bytes (<= 512)";
@@ -1276,10 +1130,10 @@ public:
         std::map<uint32_t, std::vector<uint8_t>> fields;
         uint16_t slave = 0, index = 0;
         uint8_t subindex = 0;
-        if (!detail::parseTagged(request, fields) ||
-            !detail::getScalar(fields[1], slave) ||
-            !detail::getScalar(fields[2], index) ||
-            !detail::getScalar(fields[3], subindex) ||
+        if (!io::detail::parseTagged(request, fields) ||
+            !io::detail::getScalar(fields[1], slave) ||
+            !io::detail::getScalar(fields[2], index) ||
+            !io::detail::getScalar(fields[3], subindex) ||
             fields[4].empty() || fields[4].size() > kMaxTransferBytes + 9) {
             result.errorMessage =
                 "machine.sdo.write requires slave/index/subindex plus 1-512 data bytes";
@@ -1302,7 +1156,7 @@ public:
         }
         const std::vector<uint8_t> payload(blob.begin() + static_cast<ptrdiff_t>(varintBytes),
                                            blob.end());
-        const uint64_t now = detail::nowUs();
+        const uint64_t now = io::detail::nowUs();
         const uint64_t last = lastWriteUs_.load(std::memory_order_relaxed);
         if (now < last + kWriteMinIntervalUs) {
             result.errorMessage =
@@ -1325,7 +1179,7 @@ public:
         }
         if (auditJournal_) {
             EventRecordV1 record;
-            record.timestampUs = detail::nowUs();
+            record.timestampUs = io::detail::nowUs();
             record.eventType = "audit.sdo.write";
             record.sourceId = std::to_string(slave);
             record.severity = transfer.ok ? EventSeverity::Info : EventSeverity::Warning;
@@ -1391,27 +1245,27 @@ public:
 };
 
 inline std::vector<uint8_t> encodeDiagnostics(const MachineDiagnosticsV1& d) {
-    return detail::encodeTagged({
-        {1, detail::fieldScalar(d.timestampUs)},
-        {2, detail::fieldScalar(d.cycleCount)},
-        {3, detail::fieldScalar(d.missedDeadlines)},
-        {4, detail::fieldScalar(d.maxCycleWorkUs)},
-        {5, detail::fieldScalar(d.jitterMaxUs)},
-        {6, detail::fieldScalar(d.jitterAvgUs)},
-        {7, detail::fieldScalar(d.dcSyncCount)},
-        {8, detail::fieldScalar(d.dcSyncErrors)},
-        {9, detail::fieldScalar(d.dcJitterMaxUs)},
-        {10, detail::fieldScalar(d.mbxSends)},
-        {11, detail::fieldScalar(d.mbxSendErrors)},
-        {12, detail::fieldScalar(d.mbxCollects)},
-        {13, detail::fieldScalar(d.mbxCollectErrors)},
-        {14, detail::fieldScalar(d.maxSendLatencyNs)},
-        {15, detail::fieldScalar(d.txRetries)},
-        {16, detail::fieldScalar(d.txFailures)},
-        {17, detail::fieldScalar(d.rxFrames)},
-        {18, detail::fieldScalar(d.slavesDetected)},
-        {19, detail::fieldScalar(d.slavesOperational)},
-        {20, detail::fieldScalar(d.lastWkc)},
+    return io::detail::encodeTagged({
+        {1, io::detail::fieldScalar(d.timestampUs)},
+        {2, io::detail::fieldScalar(d.cycleCount)},
+        {3, io::detail::fieldScalar(d.missedDeadlines)},
+        {4, io::detail::fieldScalar(d.maxCycleWorkUs)},
+        {5, io::detail::fieldScalar(d.jitterMaxUs)},
+        {6, io::detail::fieldScalar(d.jitterAvgUs)},
+        {7, io::detail::fieldScalar(d.dcSyncCount)},
+        {8, io::detail::fieldScalar(d.dcSyncErrors)},
+        {9, io::detail::fieldScalar(d.dcJitterMaxUs)},
+        {10, io::detail::fieldScalar(d.mbxSends)},
+        {11, io::detail::fieldScalar(d.mbxSendErrors)},
+        {12, io::detail::fieldScalar(d.mbxCollects)},
+        {13, io::detail::fieldScalar(d.mbxCollectErrors)},
+        {14, io::detail::fieldScalar(d.maxSendLatencyNs)},
+        {15, io::detail::fieldScalar(d.txRetries)},
+        {16, io::detail::fieldScalar(d.txFailures)},
+        {17, io::detail::fieldScalar(d.rxFrames)},
+        {18, io::detail::fieldScalar(d.slavesDetected)},
+        {19, io::detail::fieldScalar(d.slavesOperational)},
+        {20, io::detail::fieldScalar(d.lastWkc)},
     });
 }
 
@@ -1538,15 +1392,15 @@ public:
     std::vector<uint8_t> encodeStatus() const {
         std::vector<std::vector<uint8_t>> entries;
         for (const auto& entry : access_.slaves()) {
-            entries.push_back(detail::encodeTagged({
-                {1, detail::fieldScalar(entry.slaveIndex)},
-                {2, detail::fieldScalar(entry.state)},
-                {3, detail::fieldScalar(entry.suspended)},
-                {4, detail::fieldScalar(entry.recovering)},
-                {5, detail::fieldScalar(entry.attemptCount)},
+            entries.push_back(io::detail::encodeTagged({
+                {1, io::detail::fieldScalar(entry.slaveIndex)},
+                {2, io::detail::fieldScalar(entry.state)},
+                {3, io::detail::fieldScalar(entry.suspended)},
+                {4, io::detail::fieldScalar(entry.recovering)},
+                {5, io::detail::fieldScalar(entry.attemptCount)},
             }));
         }
-        return detail::encodeArray(entries);
+        return io::detail::encodeArray(entries);
     }
 
     /**
@@ -1563,7 +1417,7 @@ public:
                 "machine.supervisor.retry requires technician role or above";
             return result;
         }
-        const uint64_t now = detail::nowUs();
+        const uint64_t now = io::detail::nowUs();
         const uint64_t last = lastRetryUs_.load(std::memory_order_relaxed);
         if (now < last + kRetryMinIntervalUs) {
             result.errorMessage =
@@ -1583,10 +1437,10 @@ public:
                 std::to_string(slave) + (ok ? " accepted" : " rejected: " + error);
             auditJournal_->append(std::move(record));
         }
-        result.returnValue = detail::encodeTagged({
-            {1, detail::fieldScalar(ok)},
-            {2, detail::fieldScalar(uint8_t{0})},
-            {3, detail::fieldString(error)},
+        result.returnValue = io::detail::encodeTagged({
+            {1, io::detail::fieldScalar(ok)},
+            {2, io::detail::fieldScalar(uint8_t{0})},
+            {3, io::detail::fieldString(error)},
         });
         result.success = true;
         result.error = ErrorCode::None;
@@ -1860,7 +1714,7 @@ public:
                     FunctionCallResult result;
                     std::string operationId;
                     if (arguments.size() != 1 ||
-                        !detail::getString(arguments[0].value, operationId, 127)) {
+                        !io::detail::getString(arguments[0].value, operationId, 127)) {
                         result.errorMessage = "machine.command.cancel requires an operation id";
                         return result;
                     }
@@ -1923,16 +1777,16 @@ private:
         for (const auto& lease : authority_.leases(now)) {
             const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
                 lease.expiresAt - now).count();
-            leases.push_back(detail::encodeTagged({
-                {1, detail::fieldString(lease.scope)},
-                {2, detail::fieldString(lease.ownerActor)},
-                {3, detail::fieldScalar(lease.token)},
-                {4, detail::fieldScalar(static_cast<uint32_t>(std::max<int64_t>(remaining, 0)))},
+            leases.push_back(io::detail::encodeTagged({
+                {1, io::detail::fieldString(lease.scope)},
+                {2, io::detail::fieldString(lease.ownerActor)},
+                {3, io::detail::fieldScalar(lease.token)},
+                {4, io::detail::fieldScalar(static_cast<uint32_t>(std::max<int64_t>(remaining, 0)))},
             }));
         }
-        return detail::encodeTagged({
-            {1, detail::fieldScalar(detail::nowUs())},
-            {2, detail::encodeArray(leases)},
+        return io::detail::encodeTagged({
+            {1, io::detail::fieldScalar(io::detail::nowUs())},
+            {2, io::detail::encodeArray(leases)},
         });
     }
 
@@ -1940,42 +1794,42 @@ private:
                                              uint64_t token, uint32_t remainingMs,
                                              std::string_view owner,
                                              std::string_view blocker) const {
-        return detail::encodeTagged({
-            {1, detail::fieldScalar(granted)},
-            {2, detail::fieldString(scope)},
-            {3, detail::fieldScalar(token)},
-            {4, detail::fieldScalar(remainingMs)},
-            {5, detail::fieldString(owner)},
-            {6, detail::fieldString(blocker)},
+        return io::detail::encodeTagged({
+            {1, io::detail::fieldScalar(granted)},
+            {2, io::detail::fieldString(scope)},
+            {3, io::detail::fieldScalar(token)},
+            {4, io::detail::fieldScalar(remainingMs)},
+            {5, io::detail::fieldString(owner)},
+            {6, io::detail::fieldString(blocker)},
         });
     }
 
     static std::vector<uint8_t> encodeOperation(const OperationRecord& operation) {
-        return detail::encodeTagged({
-            {1, detail::fieldString(operation.operationId)},
-            {2, detail::fieldString(operation.requestUuid)},
-            {3, detail::fieldScalar(static_cast<uint8_t>(operation.state))},
-            {4, detail::fieldScalar(operation.progress)},
-            {5, detail::fieldScalar(static_cast<uint8_t>(operation.action))},
-            {6, detail::fieldString(operation.target)},
-            {7, detail::fieldString(operation.message)},
-            {8, detail::fieldScalar(operation.startedUs)},
-            {9, detail::fieldScalar(operation.finishedUs)},
-            {10, detail::fieldScalar(operation.resultCode)},
+        return io::detail::encodeTagged({
+            {1, io::detail::fieldString(operation.operationId)},
+            {2, io::detail::fieldString(operation.requestUuid)},
+            {3, io::detail::fieldScalar(static_cast<uint8_t>(operation.state))},
+            {4, io::detail::fieldScalar(operation.progress)},
+            {5, io::detail::fieldScalar(static_cast<uint8_t>(operation.action))},
+            {6, io::detail::fieldString(operation.target)},
+            {7, io::detail::fieldString(operation.message)},
+            {8, io::detail::fieldScalar(operation.startedUs)},
+            {9, io::detail::fieldScalar(operation.finishedUs)},
+            {10, io::detail::fieldScalar(operation.resultCode)},
         });
     }
 
     std::vector<uint8_t> encodeAlarm(const AlarmRecordV1& alarm) const {
-        return detail::encodeTagged({
-            {1, detail::fieldScalar(alarm.alarmId)},
-            {2, detail::fieldScalar(alarm.raisedUs)},
-            {3, detail::fieldScalar(alarm.updatedUs)},
-            {4, detail::fieldScalar(static_cast<uint8_t>(alarm.state))},
-            {5, detail::fieldScalar(static_cast<uint8_t>(alarm.severity))},
-            {6, detail::fieldScalar(alarm.code)},
-            {7, detail::fieldString(alarm.sourceId)},
-            {8, detail::fieldString(alarm.description)},
-            {9, detail::fieldString(alarm.actor)},
+        return io::detail::encodeTagged({
+            {1, io::detail::fieldScalar(alarm.alarmId)},
+            {2, io::detail::fieldScalar(alarm.raisedUs)},
+            {3, io::detail::fieldScalar(alarm.updatedUs)},
+            {4, io::detail::fieldScalar(static_cast<uint8_t>(alarm.state))},
+            {5, io::detail::fieldScalar(static_cast<uint8_t>(alarm.severity))},
+            {6, io::detail::fieldScalar(alarm.code)},
+            {7, io::detail::fieldString(alarm.sourceId)},
+            {8, io::detail::fieldString(alarm.description)},
+            {9, io::detail::fieldString(alarm.actor)},
         });
     }
 
@@ -1983,12 +1837,12 @@ private:
         std::vector<std::vector<uint8_t>> alarms;
         alarms.reserve(page.alarms.size());
         for (const auto& alarm : page.alarms) alarms.push_back(encodeAlarm(alarm));
-        return detail::encodeTagged({
-            {1, detail::fieldScalar(page.oldestCursor)},
-            {2, detail::fieldScalar(page.latestCursor)},
-            {3, detail::fieldScalar(page.nextCursor)},
-            {4, detail::fieldScalar(page.gap)},
-            {5, detail::encodeArray(alarms)},
+        return io::detail::encodeTagged({
+            {1, io::detail::fieldScalar(page.oldestCursor)},
+            {2, io::detail::fieldScalar(page.latestCursor)},
+            {3, io::detail::fieldScalar(page.nextCursor)},
+            {4, io::detail::fieldScalar(page.gap)},
+            {5, io::detail::encodeArray(alarms)},
         });
     }
 
@@ -2061,8 +1915,8 @@ private:
                     std::string scope;
                     uint32_t leaseMs = 0;
                     if (arguments.size() != 2 ||
-                        !detail::getString(arguments[0].value, scope, 127) ||
-                        !detail::getScalar(arguments[1].value, leaseMs)) {
+                        !io::detail::getString(arguments[0].value, scope, 127) ||
+                        !io::detail::getScalar(arguments[1].value, leaseMs)) {
                         result.errorMessage = "acquire requires scope and lease_ms";
                         return result;
                     }
@@ -2077,9 +1931,9 @@ private:
                     std::string scope;
                     uint32_t leaseMs = 0;
                     if (arguments.size() != 3 ||
-                        !detail::getScalar(arguments[0].value, token) ||
-                        !detail::getString(arguments[1].value, scope, 127) ||
-                        !detail::getScalar(arguments[2].value, leaseMs)) {
+                        !io::detail::getScalar(arguments[0].value, token) ||
+                        !io::detail::getString(arguments[1].value, scope, 127) ||
+                        !io::detail::getScalar(arguments[2].value, leaseMs)) {
                         result.errorMessage = "renew requires token, scope, and lease_ms";
                         return result;
                     }
@@ -2089,8 +1943,8 @@ private:
                     uint64_t token = 0;
                     std::string scope;
                     if (arguments.size() != 2 ||
-                        !detail::getScalar(arguments[0].value, token) ||
-                        !detail::getString(arguments[1].value, scope, 127)) {
+                        !io::detail::getScalar(arguments[0].value, token) ||
+                        !io::detail::getString(arguments[1].value, scope, 127)) {
                         result.errorMessage = "release requires token and scope";
                         return result;
                     }
@@ -2130,7 +1984,7 @@ private:
                     FunctionCallResult result;
                     uint32_t limit = 0;
                     if (arguments.size() != 1 ||
-                        !detail::getScalar(arguments[0].value, limit) ||
+                        !io::detail::getScalar(arguments[0].value, limit) ||
                         limit == 0 || limit > 64) {
                         result.errorMessage = "operations.list requires a limit between 1 and 64";
                         return result;
@@ -2140,7 +1994,7 @@ private:
                     const size_t start = all.size() > limit ? all.size() - limit : 0;
                     for (size_t index = start; index < all.size(); ++index)
                         encoded.push_back(encodeOperation(all[index]));
-                    result.returnValue = detail::encodeArray(encoded);
+                    result.returnValue = io::detail::encodeArray(encoded);
                     result.success = true;
                     result.error = ErrorCode::None;
                     return result;
@@ -2159,7 +2013,7 @@ private:
                     FunctionCallResult result;
                     std::string operationId;
                     if (arguments.size() != 1 ||
-                        !detail::getString(arguments[0].value, operationId, 127)) {
+                        !io::detail::getString(arguments[0].value, operationId, 127)) {
                         result.errorMessage = "operation.read requires an operation id";
                         return result;
                     }
@@ -2210,8 +2064,8 @@ private:
                 uint64_t cursor = 0;
                 uint32_t limit = 0;
                 if (arguments.size() != 2 ||
-                    !detail::getScalar(arguments[0].value, cursor) ||
-                    !detail::getScalar(arguments[1].value, limit) ||
+                    !io::detail::getScalar(arguments[0].value, cursor) ||
+                    !io::detail::getScalar(arguments[1].value, limit) ||
                     limit == 0 || limit > 100) {
                     result.errorMessage = "alarms.read requires cursor and a limit of 1-100";
                     return result;
@@ -2245,7 +2099,7 @@ private:
                     FunctionCallResult result;
                     uint64_t alarmId = 0;
                     if (arguments.size() != 1 ||
-                        !detail::getScalar(arguments[0].value, alarmId)) {
+                        !io::detail::getScalar(arguments[0].value, alarmId)) {
                         result.errorMessage = "alarm id argument required";
                         return result;
                     }
@@ -2257,7 +2111,7 @@ private:
                             "Alarm acknowledgement requires an authenticated operator role";
                         return result;
                     }
-                    result.returnValue = detail::fieldScalar(status);
+                    result.returnValue = io::detail::fieldScalar(status);
                     result.success = true;
                     result.error = ErrorCode::None;
                     return result;
@@ -2276,26 +2130,26 @@ private:
 
     std::vector<uint8_t> encodeCaptureStatus() const {
         const DatalogStatus status = capture_->status();
-        return detail::encodeTagged({
-            {1, detail::fieldScalar(detail::nowUs())},
-            {2, detail::fieldScalar(static_cast<uint8_t>(status.state))},
-            {3, detail::fieldScalar(status.recordsWritten)},
-            {4, detail::fieldScalar(status.bytesWritten)},
-            {5, detail::fieldString(status.metadata.logName)},
-            {6, detail::fieldScalar(status.metadata.sampleRateHz)},
-            {7, detail::fieldScalar(static_cast<uint32_t>(status.metadata.fields.size()))},
-            {8, detail::fieldScalar(status.state != DatalogState::Idle)},
-            {9, detail::fieldScalar(static_cast<uint8_t>(capture_->triggerState()))},
-            {10, detail::fieldScalar(capture_->recordsAvailable())},
-            {11, detail::fieldScalar(capture_->recordsDropped())},
-            {12, detail::encodeArray([&] {
+        return io::detail::encodeTagged({
+            {1, io::detail::fieldScalar(io::detail::nowUs())},
+            {2, io::detail::fieldScalar(static_cast<uint8_t>(status.state))},
+            {3, io::detail::fieldScalar(status.recordsWritten)},
+            {4, io::detail::fieldScalar(status.bytesWritten)},
+            {5, io::detail::fieldString(status.metadata.logName)},
+            {6, io::detail::fieldScalar(status.metadata.sampleRateHz)},
+            {7, io::detail::fieldScalar(static_cast<uint32_t>(status.metadata.fields.size()))},
+            {8, io::detail::fieldScalar(status.state != DatalogState::Idle)},
+            {9, io::detail::fieldScalar(static_cast<uint8_t>(capture_->triggerState()))},
+            {10, io::detail::fieldScalar(capture_->recordsAvailable())},
+            {11, io::detail::fieldScalar(capture_->recordsDropped())},
+            {12, io::detail::encodeArray([&] {
                  std::vector<std::vector<uint8_t>> fields;
                  fields.reserve(status.metadata.fields.size());
                  for (const auto& field : status.metadata.fields) {
-                     fields.push_back(detail::encodeTagged({
-                         {1, detail::fieldScalar(field.entryId)},
-                         {2, detail::fieldScalar(static_cast<uint32_t>(field.offset))},
-                         {3, detail::fieldScalar(static_cast<uint32_t>(field.size))},
+                     fields.push_back(io::detail::encodeTagged({
+                         {1, io::detail::fieldScalar(field.entryId)},
+                         {2, io::detail::fieldScalar(static_cast<uint32_t>(field.offset))},
+                         {3, io::detail::fieldScalar(static_cast<uint32_t>(field.size))},
                      }));
                  }
                  return fields;
@@ -2353,23 +2207,23 @@ private:
             };
             function.parameters.push_back(optParam(5, "trigger_entry_id",
                 "Signal evaluated per record (0 = no trigger)", ValueType::U64,
-                detail::fieldScalar<uint64_t>(0)));
+                io::detail::fieldScalar<uint64_t>(0)));
             function.parameters.push_back(optParam(6, "trigger_op",
                 "0 above, 1 below, 2 |value| above", ValueType::U8,
-                detail::fieldScalar<uint8_t>(0)));
+                io::detail::fieldScalar<uint8_t>(0)));
             function.parameters.push_back(optParam(7, "trigger_level",
                 "Trigger threshold", ValueType::F64, std::vector<uint8_t>(8, 0)));
             function.parameters.push_back(optParam(8, "pre_records",
                 "Ring depth kept before the trigger", ValueType::U32,
-                detail::fieldScalar<uint32_t>(0)));
+                io::detail::fieldScalar<uint32_t>(0)));
             function.parameters.push_back(optParam(9, "post_records",
                 "Records collected after the trigger", ValueType::U32,
-                detail::fieldScalar<uint32_t>(0)));
+                io::detail::fieldScalar<uint32_t>(0)));
             // Optional template preset (key 10): 1 = "service" — the server
             // picks every fixed-size signal when entry_ids is empty.
             function.parameters.push_back(optParam(10, "template",
                 "0 custom, 1 service preset (all fixed-size signals)",
-                ValueType::U8, detail::fieldScalar<uint8_t>(0)));
+                ValueType::U8, io::detail::fieldScalar<uint8_t>(0)));
             function.returnValue.present = true;
             function.returnValue.name = "status";
             function.returnValue.type = ValueType::Struct;
@@ -2389,9 +2243,9 @@ private:
                     uint32_t rate = 0;
                     bool enabled = false;
                     uint8_t enabledByte = 0;
-                    if (!detail::getString(arguments[0].value, name, 127) ||
-                        !detail::getScalar(arguments[1].value, rate) ||
-                        !detail::getScalar(arguments[2].value, enabledByte)) {
+                    if (!io::detail::getString(arguments[0].value, name, 127) ||
+                        !io::detail::getScalar(arguments[1].value, rate) ||
+                        !io::detail::getScalar(arguments[2].value, enabledByte)) {
                         result.errorMessage = "capture.configure arguments are malformed";
                         return result;
                     }
@@ -2408,7 +2262,7 @@ private:
                     std::vector<uint64_t> selected = *ids;
                     if (arguments.size() >= 10) {
                         uint8_t preset = 0;
-                        if (!detail::getScalar(arguments[9].value, preset)) {
+                        if (!io::detail::getScalar(arguments[9].value, preset)) {
                             result.errorMessage = "capture.configure template is malformed";
                             return result;
                         }
@@ -2436,11 +2290,11 @@ private:
                         uint64_t levelBits = 0;
                         double level = 0;
                         uint32_t pre = 0, post = 0;
-                        if (!detail::getScalar(arguments[4].value, triggerId) ||
-                            !detail::getScalar(arguments[5].value, op) ||
-                            !detail::getScalar(arguments[6].value, levelBits) ||
-                            !detail::getScalar(arguments[7].value, pre) ||
-                            !detail::getScalar(arguments[8].value, post)) {
+                        if (!io::detail::getScalar(arguments[4].value, triggerId) ||
+                            !io::detail::getScalar(arguments[5].value, op) ||
+                            !io::detail::getScalar(arguments[6].value, levelBits) ||
+                            !io::detail::getScalar(arguments[7].value, pre) ||
+                            !io::detail::getScalar(arguments[8].value, post)) {
                             result.errorMessage = "capture.configure trigger fields are malformed";
                             return result;
                         }
@@ -2544,18 +2398,18 @@ private:
                     uint64_t offset = 0;
                     uint32_t maxBytes = 0;
                     if (arguments.size() != 2 ||
-                        !detail::getScalar(arguments[0].value, offset) ||
-                        !detail::getScalar(arguments[1].value, maxBytes)) {
+                        !io::detail::getScalar(arguments[0].value, offset) ||
+                        !io::detail::getScalar(arguments[1].value, maxBytes)) {
                         result.errorMessage = "capture.export requires offset and max_bytes";
                         return result;
                     }
                     const auto chunk = capture_->exportChunk(offset, maxBytes);
-                    result.returnValue = detail::encodeTagged({
-                        {1, detail::fieldScalar(chunk.offset)},
-                        {2, detail::fieldScalar(chunk.totalRecords)},
-                        {3, detail::fieldScalar(chunk.droppedRecords)},
-                        {4, detail::fieldScalar(chunk.recordSize)},
-                        {5, detail::fieldBytes(chunk.payload)},
+                    result.returnValue = io::detail::encodeTagged({
+                        {1, io::detail::fieldScalar(chunk.offset)},
+                        {2, io::detail::fieldScalar(chunk.totalRecords)},
+                        {3, io::detail::fieldScalar(chunk.droppedRecords)},
+                        {4, io::detail::fieldScalar(chunk.recordSize)},
+                        {5, io::detail::fieldBytes(chunk.payload)},
                     });
                     result.success = true;
                     result.error = ErrorCode::None;
@@ -2574,18 +2428,18 @@ private:
         std::vector<std::vector<uint8_t>> staged;
         staged.reserve(status.staged.size());
         for (const auto& write : status.staged) {
-            staged.push_back(detail::encodeTagged({
-                {1, detail::fieldScalar(write.entryId)},
-                {2, detail::fieldBytes(write.value)},
+            staged.push_back(io::detail::encodeTagged({
+                {1, io::detail::fieldScalar(write.entryId)},
+                {2, io::detail::fieldBytes(write.value)},
             }));
         }
-        return detail::encodeTagged({
-            {1, detail::fieldScalar(status.transactionId)},
-            {2, detail::fieldScalar(static_cast<uint8_t>(status.state))},
-            {3, detail::fieldScalar(status.revision)},
-            {4, detail::fieldScalar(static_cast<uint32_t>(status.staged.size()))},
-            {5, detail::fieldString(status.message)},
-            {6, detail::encodeArray(staged)},
+        return io::detail::encodeTagged({
+            {1, io::detail::fieldScalar(status.transactionId)},
+            {2, io::detail::fieldScalar(static_cast<uint8_t>(status.state))},
+            {3, io::detail::fieldScalar(status.revision)},
+            {4, io::detail::fieldScalar(static_cast<uint32_t>(status.staged.size()))},
+            {5, io::detail::fieldString(status.message)},
+            {6, io::detail::encodeArray(staged)},
         });
     }
 
@@ -2621,14 +2475,14 @@ private:
             out.reserve(elements->size());
             for (const auto& element : *elements) {
                 std::map<uint32_t, std::vector<uint8_t>> fields;
-                if (!detail::parseTagged(element, fields)) {
+                if (!io::detail::parseTagged(element, fields)) {
                     error = "entry is not a tagged struct"; return false;
                 }
                 ConfigWrite write;
                 const auto idField = fields.find(1);
                 const auto valueField = fields.find(2);
                 if (idField == fields.end() || valueField == fields.end() ||
-                    !detail::getScalar(idField->second, write.entryId)) {
+                    !io::detail::getScalar(idField->second, write.entryId)) {
                     error = "entry requires entry_id and value"; return false;
                 }
                 const auto decoded = decodeLengthPrefixed(valueField->second);
@@ -2692,16 +2546,16 @@ private:
                                 value.resize(entry.valueSize());
                                 entry.read(value.data());
                             }
-                            entries.push_back(detail::encodeTagged({
-                                {1, detail::fieldScalar(entry.id())},
-                                {2, detail::fieldBytes(value)},
+                            entries.push_back(io::detail::encodeTagged({
+                                {1, io::detail::fieldScalar(entry.id())},
+                                {2, io::detail::fieldBytes(value)},
                             }));
                         }
                     }
                     const auto status = config_->status();
-                    result.returnValue = detail::encodeTagged({
-                        {1, detail::fieldScalar(status.revision)},
-                        {2, detail::encodeArray(entries)},
+                    result.returnValue = io::detail::encodeTagged({
+                        {1, io::detail::fieldScalar(status.revision)},
+                        {2, io::detail::encodeArray(entries)},
                     });
                     result.success = true;
                     result.error = ErrorCode::None;
@@ -2764,18 +2618,18 @@ private:
                             }
                         }
                         if (actual != want.value) {
-                            diffs.push_back(detail::encodeTagged({
-                                {1, detail::fieldScalar(want.entryId)},
-                                {2, detail::fieldBytes(want.value)},
-                                {3, detail::fieldBytes(actual)},
+                            diffs.push_back(io::detail::encodeTagged({
+                                {1, io::detail::fieldScalar(want.entryId)},
+                                {2, io::detail::fieldBytes(want.value)},
+                                {3, io::detail::fieldBytes(actual)},
                             }));
                         }
                     }
                     const auto status = config_->status();
-                    result.returnValue = detail::encodeTagged({
-                        {1, detail::fieldScalar(status.revision)},
-                        {2, detail::fieldScalar(static_cast<uint32_t>(diffs.size()))},
-                        {3, detail::encodeArray(diffs)},
+                    result.returnValue = io::detail::encodeTagged({
+                        {1, io::detail::fieldScalar(status.revision)},
+                        {2, io::detail::fieldScalar(static_cast<uint32_t>(diffs.size()))},
+                        {3, io::detail::encodeArray(diffs)},
                     });
                     result.success = true;
                     result.error = ErrorCode::None;
@@ -2864,7 +2718,7 @@ private:
                     writes.reserve(elements->size());
                     for (const auto& element : *elements) {
                         std::map<uint32_t, std::vector<uint8_t>> fields;
-                        if (!detail::parseTagged(element, fields)) {
+                        if (!io::detail::parseTagged(element, fields)) {
                             FunctionCallResult result;
                             result.errorMessage = "config.stage entry is not a tagged struct";
                             return result;
@@ -2873,7 +2727,7 @@ private:
                         const auto idField = fields.find(1);
                         const auto valueField = fields.find(2);
                         if (idField == fields.end() || valueField == fields.end() ||
-                            !detail::getScalar(idField->second, write.entryId)) {
+                            !io::detail::getScalar(idField->second, write.entryId)) {
                             FunctionCallResult result;
                             result.errorMessage = "config.stage entry requires entry_id and value";
                             return result;
@@ -2955,15 +2809,15 @@ private:
             std::vector<std::vector<uint8_t>> encoded;
             encoded.reserve(items.size());
             for (const auto& item : items) {
-                encoded.push_back(detail::encodeTagged({
-                    {1, detail::fieldScalar(item.itemId)},
-                    {2, detail::fieldString(item.label)},
-                    {3, detail::fieldScalar(static_cast<uint8_t>(item.required ? 1 : 0))},
-                    {4, detail::fieldScalar(static_cast<uint8_t>(item.passed ? 1 : 0))},
-                    {5, detail::fieldString(item.evidence)},
+                encoded.push_back(io::detail::encodeTagged({
+                    {1, io::detail::fieldScalar(item.itemId)},
+                    {2, io::detail::fieldString(item.label)},
+                    {3, io::detail::fieldScalar(static_cast<uint8_t>(item.required ? 1 : 0))},
+                    {4, io::detail::fieldScalar(static_cast<uint8_t>(item.passed ? 1 : 0))},
+                    {5, io::detail::fieldString(item.evidence)},
                 }));
             }
-            return detail::encodeArray(encoded);
+            return io::detail::encodeArray(encoded);
         };
 
         {
@@ -3023,10 +2877,10 @@ private:
                     }
                     const uint64_t revision =
                         config_ ? config_->status().revision : 0;
-                    result.returnValue = detail::encodeTagged({
-                        {1, detail::fieldScalar(detail::nowUs())},
-                        {2, detail::fieldScalar(revision)},
-                        {3, detail::fieldScalar(static_cast<uint8_t>(1))},
+                    result.returnValue = io::detail::encodeTagged({
+                        {1, io::detail::fieldScalar(io::detail::nowUs())},
+                        {2, io::detail::fieldScalar(revision)},
+                        {3, io::detail::fieldScalar(static_cast<uint8_t>(1))},
                         {4, encodeItems(items)},
                     });
                     result.success = true;
@@ -3064,11 +2918,11 @@ private:
                            {"schema.name", "tether.machine.cia402.AppProfileV1"}};
         signal.varReadFn = [this](void* destination, size_t capacity) {
             const MachineAppProfile& profile = appProfile_->profile();
-            const auto bytes = detail::encodeTagged({
-                {1, detail::fieldString(profile.name)},
-                {2, detail::fieldString(profile.version)},
-                {3, detail::fieldBytes(profile.document)},
-                {4, detail::fieldBytes(std::vector<uint8_t>(
+            const auto bytes = io::detail::encodeTagged({
+                {1, io::detail::fieldString(profile.name)},
+                {2, io::detail::fieldString(profile.version)},
+                {3, io::detail::fieldBytes(profile.document)},
+                {4, io::detail::fieldBytes(std::vector<uint8_t>(
                         profile.mac.begin(), profile.mac.end()))},
             });
             if (bytes.size() > capacity) return size_t{0};
@@ -3109,13 +2963,13 @@ private:
                     FunctionCallResult result;
                     std::vector<std::vector<uint8_t>> encoded;
                     for (const auto& recipe : recipes_->list()) {
-                        encoded.push_back(detail::encodeTagged({
-                            {1, detail::fieldString(recipe.name)},
-                            {2, detail::fieldString(recipe.description)},
-                            {3, detail::fieldScalar(recipe.entryCount)},
+                        encoded.push_back(io::detail::encodeTagged({
+                            {1, io::detail::fieldString(recipe.name)},
+                            {2, io::detail::fieldString(recipe.description)},
+                            {3, io::detail::fieldScalar(recipe.entryCount)},
                         }));
                     }
-                    result.returnValue = detail::encodeArray(encoded);
+                    result.returnValue = io::detail::encodeArray(encoded);
                     result.success = true;
                     result.error = ErrorCode::None;
                     return result;
@@ -3157,7 +3011,7 @@ private:
                     }
                     std::string recipeName;
                     if (arguments.empty() ||
-                        !detail::getString(arguments[0].value, recipeName)) {
+                        !io::detail::getString(arguments[0].value, recipeName)) {
                         result.errorMessage =
                             "machine.recipe.apply requires a recipe name";
                         return result;
@@ -3213,13 +3067,13 @@ private:
             [this](const std::vector<FunctionArgument>&,
                    const FunctionInvokeContext&) {
                 FunctionCallResult result;
-                result.returnValue = detail::encodeTagged({
-                    {1, detail::fieldScalar(metrics_.commandsReceived.load())},
-                    {2, detail::fieldScalar(metrics_.commandsDenied.load())},
-                    {3, detail::fieldScalar(metrics_.commandsDispatched.load())},
-                    {4, detail::fieldScalar(metrics_.auditsWritten.load())},
-                    {5, detail::fieldScalar(metrics_.configCommits.load())},
-                    {6, detail::fieldScalar(metrics_.recipesApplied.load())},
+                result.returnValue = io::detail::encodeTagged({
+                    {1, io::detail::fieldScalar(metrics_.commandsReceived.load())},
+                    {2, io::detail::fieldScalar(metrics_.commandsDenied.load())},
+                    {3, io::detail::fieldScalar(metrics_.commandsDispatched.load())},
+                    {4, io::detail::fieldScalar(metrics_.auditsWritten.load())},
+                    {5, io::detail::fieldScalar(metrics_.configCommits.load())},
+                    {6, io::detail::fieldScalar(metrics_.recipesApplied.load())},
                 });
                 result.success = true;
                 result.error = ErrorCode::None;
@@ -3350,7 +3204,7 @@ private:
                     FunctionCallResult result;
                     uint16_t slave = 0;
                     if (arguments.size() != 1 ||
-                        !detail::getScalar(arguments[0].value, slave)) {
+                        !io::detail::getScalar(arguments[0].value, slave)) {
                         result.errorMessage = "machine.sdo.list requires a slave index";
                         return result;
                     }
@@ -3445,7 +3299,7 @@ private:
             return result;
         }
         std::map<uint32_t, std::vector<uint8_t>> fields;
-        if (!detail::parseTagged(arguments[0].value, fields)) {
+        if (!io::detail::parseTagged(arguments[0].value, fields)) {
             result.errorMessage = "CommandRequestV1 payload is malformed";
             return result;
         }
@@ -3462,25 +3316,25 @@ private:
             return result;
         };
         if (const auto* value = required(1); !value ||
-            !detail::getString(*value, request.requestUuid, 127))
+            !io::detail::getString(*value, request.requestUuid, 127))
             return fail("request_uuid is missing or invalid");
         if (const auto* value = required(2); !value ||
-            !detail::getString(*value, request.scope, 127))
+            !io::detail::getString(*value, request.scope, 127))
             return fail("scope is missing or invalid");
         if (const auto* value = required(3); !value ||
-            !detail::getScalar(*value, request.authorityToken))
+            !io::detail::getScalar(*value, request.authorityToken))
             return fail("authority_token is missing or invalid");
         if (const auto* value = required(4); !value ||
-            !detail::getScalar(*value, action))
+            !io::detail::getScalar(*value, action))
             return fail("action is missing or invalid");
         if (const auto* value = required(5)) targetsBytes = *value; else
             return fail("targets are missing");
         if (const auto* value = required(6)) generationsBytes = *value;
         if (const auto* value = required(7); !value ||
-            !detail::getScalar(*value, deadlineUs))
+            !io::detail::getScalar(*value, deadlineUs))
             return fail("deadline_us is missing or invalid");
         if (const auto* value = required(8)) {
-            if (!detail::getScalar(*value, revision))
+            if (!io::detail::getScalar(*value, revision))
                 return fail("configuration_revision is invalid");
         }
         if (const auto* value = required(9)) {
@@ -3531,17 +3385,17 @@ private:
             // before the tracker entry for legacy dispatchers — nothing to do
             // here besides surfacing the receipt.
         }
-        result.returnValue = detail::encodeTagged({
-            {1, detail::fieldString(receipt.requestUuid)},
-            {2, detail::fieldScalar(static_cast<uint8_t>(receipt.state))},
-            {3, detail::fieldString(receipt.message)},
-            {4, detail::fieldString(receipt.operationId)},
-            {5, detail::fieldString(receipt.auditId)},
-            {6, detail::encodeArray([&] {
+        result.returnValue = io::detail::encodeTagged({
+            {1, io::detail::fieldString(receipt.requestUuid)},
+            {2, io::detail::fieldScalar(static_cast<uint8_t>(receipt.state))},
+            {3, io::detail::fieldString(receipt.message)},
+            {4, io::detail::fieldString(receipt.operationId)},
+            {5, io::detail::fieldString(receipt.auditId)},
+            {6, io::detail::encodeArray([&] {
                 std::vector<std::vector<uint8_t>> blockers;
                 blockers.reserve(receipt.blockers.size());
                 for (const auto& blocker : receipt.blockers)
-                    blockers.push_back(detail::fieldString(blocker));
+                    blockers.push_back(io::detail::fieldString(blocker));
                 return blockers;
             }())},
         });
@@ -3575,7 +3429,7 @@ private:
                 bytes.begin() + static_cast<ptrdiff_t>(position),
                 bytes.begin() + static_cast<ptrdiff_t>(position + *length));
             position += static_cast<size_t>(*length);
-            if (!detail::getString(element, value, 127)) return std::nullopt;
+            if (!io::detail::getString(element, value, 127)) return std::nullopt;
             out.push_back(std::move(value));
         }
         if (position != bytes.size()) return std::nullopt;
@@ -3604,7 +3458,7 @@ private:
             if (!length || *length != 8 || *length > bytes.size() - position)
                 return std::nullopt;
             uint64_t value = 0;
-            if (!detail::getScalar(std::vector<uint8_t>(
+            if (!io::detail::getScalar(std::vector<uint8_t>(
                     bytes.begin() + static_cast<ptrdiff_t>(position),
                     bytes.begin() + static_cast<ptrdiff_t>(position + 8)), value))
                 return std::nullopt;
@@ -3622,7 +3476,7 @@ private:
     void audit(const SessionIdentity& identity, std::string_view eventType,
                std::string_view description) {
         if (!auditJournal_) return;
-        auditJournal_->append({0, detail::nowUs(), 0, std::string(eventType),
+        auditJournal_->append({0, io::detail::nowUs(), 0, std::string(eventType),
             std::string(identity.actor), EventSeverity::Info, 0,
             std::string(description)});
         ++metrics_.auditsWritten;
@@ -3631,7 +3485,7 @@ private:
     void auditAuthority(const SessionIdentity& identity, std::string_view verb,
                         std::string_view scope) {
         if (!auditJournal_) return;
-        auditJournal_->append({0, detail::nowUs(), 0, "audit.authority",
+        auditJournal_->append({0, io::detail::nowUs(), 0, "audit.authority",
             std::string(scope), EventSeverity::Info, 0,
             std::string(identity.actor) + " " + std::string(verb) +
                 " authority on " + std::string(scope)});
@@ -3673,16 +3527,16 @@ private:
                 }
                 std::vector<std::vector<uint8_t>> entries;
                 for (const auto& entry : pdo_->entries()) {
-                    entries.push_back(detail::encodeTagged({
-                        {1, detail::fieldScalar(entry.slaveIndex)},
-                        {2, detail::fieldScalar(entry.pdoIndex)},
-                        {3, detail::fieldScalar(entry.direction)},
-                        {4, detail::fieldScalar(entry.offset)},
-                        {5, detail::fieldScalar(entry.length)},
-                        {6, detail::fieldScalar(entry.entryIndex)},
+                    entries.push_back(io::detail::encodeTagged({
+                        {1, io::detail::fieldScalar(entry.slaveIndex)},
+                        {2, io::detail::fieldScalar(entry.pdoIndex)},
+                        {3, io::detail::fieldScalar(entry.direction)},
+                        {4, io::detail::fieldScalar(entry.offset)},
+                        {5, io::detail::fieldScalar(entry.length)},
+                        {6, io::detail::fieldScalar(entry.entryIndex)},
                     }));
                 }
-                result.returnValue = detail::encodeArray(entries);
+                result.returnValue = io::detail::encodeArray(entries);
                 result.success = true;
                 result.error = ErrorCode::None;
                 return result;
@@ -3766,7 +3620,7 @@ private:
                     FunctionCallResult result;
                     uint16_t slave = 0;
                     if (arguments.size() != 1 ||
-                        !detail::getScalar(arguments[0].value, slave)) {
+                        !io::detail::getScalar(arguments[0].value, slave)) {
                         result.errorMessage =
                             "machine.supervisor.retry requires a slave index";
                         return result;

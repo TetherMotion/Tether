@@ -21,7 +21,7 @@
 
 using namespace tether::io;
 using namespace tether::io::machine;
-using namespace tether::io::machine::detail;
+using namespace tether::io::detail;
 
 namespace {
 

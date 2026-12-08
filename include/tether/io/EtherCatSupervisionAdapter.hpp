@@ -125,7 +125,7 @@ private:
 
         void onRecoveryEvent(const EtherCAT::RecoveryEvent& event) override {
             EventRecordV1 record;
-            record.timestampUs = detail::nowUs();
+            record.timestampUs = io::detail::nowUs();
             record.eventType =
                 std::string("recovery.") + EtherCAT::recoveryEventTypeName(event.type);
             record.sourceId = std::to_string(event.slave_index);

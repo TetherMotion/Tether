@@ -290,7 +290,7 @@ private:
                                       EtherCAT::DS402Master& master) const {
         cia402::DriveSnapshotV1 snapshot;
         snapshot.slaveIndex = axis.slaveIndex;
-        snapshot.timestampUs = detail::nowUs();
+        snapshot.timestampUs = io::detail::nowUs();
         snapshot.stateGeneration = generation_.load(std::memory_order_acquire);
 
         auto& slave = master.ethercatMaster().slave(axis.slaveIndex);

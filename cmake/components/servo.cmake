@@ -13,6 +13,12 @@ set(TETHER_SERVO_SOURCES
     ${TETHER_ROOT}/src/servo/RunMetrics.cpp
 )
 
+# machine.servo.* IO surface — only when the IO protocol library exists
+# (servo.cmake is included after io_protocol.cmake in CMakeLists.txt).
+if(TARGET tether_io_protocol)
+    list(APPEND TETHER_SERVO_SOURCES ${TETHER_ROOT}/src/io/ServoTestService.cpp)
+endif()
+
 set(TETHER_SERVO_SOURCES_FILTERED "")
 foreach(src ${TETHER_SERVO_SOURCES})
     if(EXISTS ${src})
@@ -49,6 +55,9 @@ foreach(_tgt IN LISTS _variants)
         tether_motion_control
         Threads::Threads
     )
+    if(TARGET tether_io_protocol)
+        target_link_libraries(${_tgt} PUBLIC tether_io_protocol)
+    endif()
 
     set_target_properties(${_tgt} PROPERTIES
         POSITION_INDEPENDENT_CODE ON

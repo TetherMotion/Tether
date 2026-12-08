@@ -751,12 +751,6 @@ if(TETHER_BUILD_MOTION_CONTROL)
     include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/components/motion_control.cmake)
 endif()
 
-# Servo testbench (Servo Magician): executor, rigs, run persistence.
-# Requires motion_planner (LiveTune trajectories) + motion_control.
-if(TETHER_BUILD_SERVO AND TETHER_BUILD_MOTION_PLANNER AND TETHER_BUILD_MOTION_CONTROL)
-    include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/components/servo.cmake)
-endif()
-
 # EtherCAT Common
 if(TETHER_BUILD_ETHERCAT_COMMON)
     include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/components/ethercat_common.cmake)
@@ -878,6 +872,13 @@ endif()
 # IO Protocol (SLIP-based parameter/signal streaming)
 if(TETHER_BUILD_IO_PROTOCOL)
     include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/components/io_protocol.cmake)
+endif()
+
+# Servo testbench (Servo Magician): executor, rigs, run persistence, and the
+# machine.servo.* IO surface. Requires motion_planner (LiveTune trajectories)
+# + motion_control; the IO surface additionally links io_protocol when built.
+if(TETHER_BUILD_SERVO AND TETHER_BUILD_MOTION_PLANNER AND TETHER_BUILD_MOTION_CONTROL)
+    include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/components/servo.cmake)
 endif()
 
 # G-code / motion path analysis components (always built)

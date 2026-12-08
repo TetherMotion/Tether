@@ -23,6 +23,7 @@
 
 #include <array>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -105,6 +106,18 @@ public:
     /** Live per-axis torque limit %, clamped by AxisLimits::maxTorquePercent. */
     void setTorqueLimitPercent(uint8_t axis, double percent);
 
+    /**
+     * Replace the machine envelope used by future validate()/arm() calls.
+     * Does not disturb a run in progress (limits are snapshotted at arm).
+     */
+    void updateEnvelope(tether::motion::MachineEnvelope envelope);
+
+    /**
+     * Recent recorded samples, oldest → newest (bounded ring, ~256 rows).
+     * IO-thread safe; returns a copy. Empty when no run is/was active.
+     */
+    std::vector<RunSample> traceSamples() const;
+
     ExecStatus status() const;
 
     // ---------------- cyclic context ----------------
@@ -164,6 +177,10 @@ private:
     ExecState state_ = ExecState::Idle;
     std::string endReason_;
     ValidationReport lastValidation_;
+
+    /// Bounded live-trace ring fed by recordSample (machine.servo.trace).
+    static constexpr size_t kTraceCapacity = 256;
+    std::deque<RunSample> trace_;
 };
 
 } // namespace tether::servo

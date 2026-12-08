@@ -194,6 +194,7 @@ static_assert(sizeof(BinHeader) == kBinHeaderBytes);
 namespace tether::servo {
 
 struct RunStore::Impl {
+    fs::path dataDir;
     fs::path dir;
     tether::servo::StoragePolicy policy;
     int writerIntervalMs = 500;
@@ -522,6 +523,7 @@ bool appendRows(const fs::path& path, const RunSample* rows, size_t count,
 
 RunStore::RunStore(fs::path dataDir, StoragePolicy policy)
     : impl_(std::make_unique<Impl>()) {
+    impl_->dataDir = dataDir;
     impl_->dir = dataDir / "servo-runs";
     impl_->policy = policy;
     std::error_code ec;
@@ -565,6 +567,8 @@ void RunStore::setPolicy(const StoragePolicy& p) {
 }
 
 const StoragePolicy& RunStore::policy() const { return impl_->policy; }
+
+const fs::path& RunStore::dataDir() const { return impl_->dataDir; }
 
 // ---- internal flush (caller holds mtx) ----
 void RunStore::flushPendingLocked() {

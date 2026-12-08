@@ -62,6 +62,8 @@ public:
 
     const StoragePolicy& policy() const;
     void setPolicy(const StoragePolicy& policy);
+    /// Storage root directory (the parent of servo-runs/).
+    const std::filesystem::path& dataDir() const;
     /// Writer flush interval (default 500 ms); tests may shorten it.
     void setWriterIntervalMs(int ms);
 
