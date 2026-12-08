@@ -626,6 +626,12 @@ if(PCAP_TEST_SOURCES)
     )
 endif()
 
+if(TETHER_BUILD_AUTOMATION)
+    file(GLOB AUTOMATION_TEST_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/automation/*.cpp")
+    create_module_test(automation "${AUTOMATION_TEST_SOURCES}"
+        "tether_common;tether_automation" "")
+endif()
+
 if(TETHER_BUILD_IO_PROTOCOL)
     create_module_test(io_protocol "${IO_PROTOCOL_SOURCES}" "tether_common;tether_io_protocol" "")
     create_module_test_timeout(io_transport "${IO_TRANSPORT_SOURCES}" "tether_common;tether_io_protocol" "" 60)

@@ -60,6 +60,10 @@ foreach(_tgt IN LISTS _variants)
         target_link_libraries(${_tgt} PUBLIC tether_common_shared)
     endif()
 
+    if(TARGET tether_automation)
+        target_link_libraries(${_tgt} PUBLIC tether_automation)
+    endif()
+
     # ---- à-la-carte robust-strategy feature flags --------------------------
     # Optional tether::io bridge: enabled only when the IO protocol
     # component is actually being built (component include order puts

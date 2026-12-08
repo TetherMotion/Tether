@@ -151,7 +151,7 @@ endforeach()
 # Pthreads for Server/Session threading
 find_package(Threads REQUIRED)
 foreach(_tgt IN LISTS _variants)
-    target_link_libraries(${_tgt} PUBLIC Threads::Threads)
+    target_link_libraries(${_tgt} PUBLIC Threads::Threads tether_automation)
     set_target_properties(${_tgt} PROPERTIES
         POSITION_INDEPENDENT_CODE ON
         CXX_STANDARD 23

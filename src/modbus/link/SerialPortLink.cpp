@@ -1,4 +1,5 @@
 #include "tether/modbus/link/SerialPortLink.hpp"
+#include "tether/automation/PosixSerial.hpp"
 
 #if !defined(ESP_PLATFORM)
 
@@ -17,62 +18,6 @@
 namespace tether::modbus {
 namespace {
 
-speed_t baudToSpeed(uint32_t baud) {
-    switch (baud) {
-        case 50: return B50; case 75: return B75; case 110: return B110;
-        case 134: return B134; case 150: return B150; case 200: return B200;
-        case 300: return B300; case 600: return B600; case 1200: return B1200;
-        case 1800: return B1800; case 2400: return B2400; case 4800: return B4800;
-        case 9600: return B9600; case 19200: return B19200; case 38400: return B38400;
-#ifdef B57600
-        case 57600: return B57600;
-#endif
-#ifdef B115200
-        case 115200: return B115200;
-#endif
-#ifdef B230400
-        case 230400: return B230400;
-#endif
-#ifdef B460800
-        case 460800: return B460800;
-#endif
-#ifdef B500000
-        case 500000: return B500000;
-#endif
-#ifdef B576000
-        case 576000: return B576000;
-#endif
-#ifdef B921600
-        case 921600: return B921600;
-#endif
-#ifdef B1000000
-        case 1000000: return B1000000;
-#endif
-#ifdef B1152000
-        case 1152000: return B1152000;
-#endif
-#ifdef B1500000
-        case 1500000: return B1500000;
-#endif
-#ifdef B2000000
-        case 2000000: return B2000000;
-#endif
-#ifdef B2500000
-        case 2500000: return B2500000;
-#endif
-#ifdef B3000000
-        case 3000000: return B3000000;
-#endif
-#ifdef B3500000
-        case 3500000: return B3500000;
-#endif
-#ifdef B4000000
-        case 4000000: return B4000000;
-#endif
-        default: return B0;
-    }
-}
-
 ModbusError sysErr(std::string what, int e) {
     return ModbusError::transport(what + ": " + std::strerror(e), e);
 }
@@ -86,78 +31,29 @@ SerialPortLink::~SerialPortLink() { close(); }
 
 Expected<void> SerialPortLink::applyTermios(int fd, const SerialConfig& c,
                                             const OpenOpts& o) {
-    termios tio{};
-    if (::tcgetattr(fd, &tio) != 0)
-        return err(sysErr("tcgetattr", errno));
+    tether::automation::PosixSerialConfig pc;
+    pc.baud = c.baud;
+    pc.data_bits = c.dataBits;
+    pc.parity = c.parity == Parity::Even ? tether::automation::SerialParity::Even
+              : c.parity == Parity::Odd  ? tether::automation::SerialParity::Odd
+                                         : tether::automation::SerialParity::None;
+    pc.stop_bits = c.stopBits == StopBits::Two
+                       ? tether::automation::SerialStopBits::Two
+                       : tether::automation::SerialStopBits::One;
+    pc.rts_cts = c.flow == FlowControl::RtsCts;
+    pc.xon_xoff = c.flow == FlowControl::XonXoff;
+    pc.parity_check =
+        o.parityCheck == ParityCheck::Drop ? tether::automation::SerialParityCheck::Drop :
+        o.parityCheck == ParityCheck::Mark ? tether::automation::SerialParityCheck::Mark :
+                                             tether::automation::SerialParityCheck::Passthrough;
+    /* Historical behavior: virtual serial ports that cannot generate parity
+       still provide a byte stream, with parityApplied() reporting the
+       fallback after read-back. */
+    pc.allow_parity_fallback = true;
 
-    ::cfmakeraw(&tio);
-    const speed_t spd = baudToSpeed(c.baud);
-    if (spd == B0)
-        return err(ModbusError::config(
-            "unsupported baud: " + std::to_string(c.baud)));
-    ::cfsetispeed(&tio, spd);
-    ::cfsetospeed(&tio, spd);
-
-    tio.c_cflag &= ~CSIZE;
-    switch (c.dataBits) {
-        case 5: tio.c_cflag |= CS5; break;
-        case 6: tio.c_cflag |= CS6; break;
-        case 7: tio.c_cflag |= CS7; break;
-        default: tio.c_cflag |= CS8; break;
-    }
-    switch (c.parity) {
-        case Parity::None: tio.c_cflag &= ~(PARENB | PARODD); break;
-        case Parity::Even: tio.c_cflag |= PARENB; tio.c_cflag &= ~PARODD; break;
-        case Parity::Odd:  tio.c_cflag |= PARENB | PARODD; break;
-    }
-    if (c.stopBits == StopBits::Two) tio.c_cflag |= CSTOPB;
-    else                            tio.c_cflag &= ~CSTOPB;
-
-    // Hardware parity/framing error checking (only meaningful when the
-    // UART actually generates a parity bit). Clear first — cfmakeraw
-    // leaves INPCK/IGNPAR alone so bits from an earlier configure leak.
-    tio.c_iflag &= ~(INPCK | IGNPAR | PARMRK);
-    if (c.parity != Parity::None) {
-        switch (o.parityCheck) {
-            case ParityCheck::Passthrough: break;
-            case ParityCheck::Drop:
-                tio.c_iflag |= INPCK | IGNPAR;
-                break;
-            case ParityCheck::Mark:
-                tio.c_iflag |= INPCK | PARMRK;
-                break;
-        }
-    }
-
-    tio.c_cflag |= CLOCAL | CREAD;
-    switch (c.flow) {
-        case FlowControl::RtsCts:
-#ifdef CRTSCTS
-            tio.c_cflag |= CRTSCTS;
-            break;
-#else
-            return err(ModbusError::config("rtscts unsupported"));
-#endif
-        case FlowControl::XonXoff:
-            tio.c_iflag |= IXON | IXOFF;
-            break;
-        default: break;
-    }
-    tio.c_cc[VMIN] = 0;
-    tio.c_cc[VTIME] = 0;
-
-    if (::tcsetattr(fd, TCSANOW, &tio) != 0) {
-        // Drivers without hardware parity (ptys, virtual ports) silently
-        // drop PARENB/PARODD; glibc detects the read-back mismatch and
-        // reports EINVAL. Retry without the parity bits — the link still
-        // works (INPCK/PARMRK stay set so injected mark sequences are
-        // still un-marked) and parityApplied() reports the fallback.
-        if (errno != EINVAL || c.parity == Parity::None)
-            return err(sysErr("tcsetattr", errno));
-        tio.c_cflag &= ~(PARENB | PARODD);
-        if (::tcsetattr(fd, TCSANOW, &tio) != 0)
-            return err(sysErr("tcsetattr", errno));
-    }
+    std::string error;
+    if (!tether::automation::configurePosixSerial(fd, pc, &error))
+        return err(ModbusError::config(error));
     return {};
 }
 
@@ -241,26 +137,12 @@ Expected<void> SerialPortLink::write(std::span<const uint8_t> bytes,
         if (opts_.rs485DelayUs > 0)
             ::usleep(uint32_t(opts_.rs485DelayUs));
     }
-    size_t off = 0;
-    const auto deadline = std::chrono::steady_clock::now() +
-                          std::chrono::milliseconds(timeoutMs);
-    while (off < bytes.size()) {
-        const ssize_t n = ::write(fd_, bytes.data() + off, bytes.size() - off);
-        if (n > 0) { off += size_t(n); continue; }
-        if (n < 0 && errno == EAGAIN) {
-            auto remain = std::chrono::duration_cast<std::chrono::milliseconds>(
-                deadline - std::chrono::steady_clock::now()).count();
-            if (remain <= 0) {
-                if (opts_.rtsBefore) (void)setRts(false);
-                return err(ModbusError::timedOut("serial write timeout"));
-            }
-            pollfd pfd{fd_, POLLOUT, 0};
-            ::poll(&pfd, 1, int(remain));
-            continue;
-        }
-        const int e = errno;
+    int writeErr = 0;
+    if (!tether::automation::posixWriteAll(fd_, bytes, timeoutMs, &writeErr)) {
         if (opts_.rtsBefore) (void)setRts(false);
-        return err(sysErr("serial write", e));
+        if (writeErr == ETIMEDOUT)
+            return err(ModbusError::timedOut("serial write timeout"));
+        return err(sysErr("serial write", writeErr));
     }
     ::tcdrain(fd_);
     if (opts_.rtsBefore) {
@@ -274,12 +156,11 @@ Expected<void> SerialPortLink::write(std::span<const uint8_t> bytes,
 
 Expected<size_t> SerialPortLink::read(std::span<uint8_t> buf, int timeoutMs) {
     if (fd_ < 0) return err<size_t>(ModbusError::transport("not open"));
-    pollfd pfd{fd_, POLLIN, 0};
-    const int rc = ::poll(&pfd, 1, timeoutMs);
-    if (rc < 0) return err<size_t>(sysErr("poll", errno));
-    if (rc == 0) return size_t{0};
-    if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))
-        return err<size_t>(sysErr("serial hangup", EIO));
+    const auto wr = tether::automation::posixPollFd(fd_, POLLIN, timeoutMs);
+    if (wr == tether::automation::PosixWaitResult::Error)
+        return err<size_t>(sysErr("poll", errno));
+    if (wr == tether::automation::PosixWaitResult::Timeout)
+        return size_t{0};
     const ssize_t n = ::read(fd_, buf.data(), buf.size());
     if (n < 0) {
         if (errno == EAGAIN || errno == EWOULDBLOCK) return size_t{0};

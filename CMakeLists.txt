@@ -365,6 +365,7 @@ option(TETHER_DRIVER_BECKHOFF         "Build Beckhoff terminal drivers (EL200x, 
 option(TETHER_DRIVE_PBLR81FGF        "Build PBLR81FGF drive helper"             ON)
 option(TETHER_DRIVE_SYNAPTICON       "Build Synapticon SOMANET drive helper"    ON)
 option(TETHER_BUILD_MODBUS "Build Modbus master/slave protocol stack" ON)
+option(TETHER_BUILD_AUTOMATION "Build reusable automation protocol/infrastructure stack" ON)
 # À-la-carte robust-strategy + protocol feature flags for tether_modbus
 # (independent; see include/tether/modbus/robust/Strategy.hpp). Each flag
 # compiles its strategy in/out; disabled strategies fail loudly.
@@ -536,7 +537,8 @@ if(DEFINED TETHER_COMPONENTS)
     set(_tether_component_deps_export          "common")
     set(_tether_component_deps_motion_planner  "common")
     set(_tether_component_deps_simulation      "common")
-    set(_tether_component_deps_io_protocol     "common")
+    set(_tether_component_deps_io_protocol     "automation;common")
+    set(_tether_component_deps_automation      "common")
     set(_tether_component_deps_destabilizer    "simulation;common")
     set(_tether_component_deps_klipper         "kinematics;motion_planner;gcode;export;common")
 
@@ -545,7 +547,7 @@ if(DEFINED TETHER_COMPONENTS)
         common hal pcap controls autotuning gcode export motion_planner
         kinematics mesh motion_control identification ethercat_common
         ethercat_master cia_profiles device_drivers fsoe ethercat_slave
-        simulation destabilizer io_protocol terminal_ui klipper)
+        simulation destabilizer automation io_protocol terminal_ui klipper)
 
     # Resolve transitive closure of requested components
     set(_tether_enabled ${TETHER_COMPONENTS})
@@ -571,7 +573,7 @@ if(DEFINED TETHER_COMPONENTS)
         COMMON HAL PCAP CONTROLS AUTOTUNING GCODE EXPORT MOTION_PLANNER
         KINEMATICS MESH MOTION_CONTROL IDENTIFICATION ETHERCAT_COMMON
         ETHERCAT_MASTER CIA_PROFILES DEVICE_DRIVERS FSOE ETHERCAT_SLAVE
-        SIMULATION DESTABILIZER IO_PROTOCOL TERMINAL_UI KLIPPER)
+        SIMULATION DESTABILIZER AUTOMATION IO_PROTOCOL TERMINAL_UI KLIPPER)
     foreach(_var ${_tether_build_vars})
         set(TETHER_BUILD_${_var} OFF CACHE BOOL "" FORCE)
     endforeach()
@@ -868,6 +870,11 @@ if(TETHER_BUILD_DESTABILIZER AND TETHER_BUILD_SIMULATION)
     include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/components/destabilizer.cmake)
 endif()
 
+# Reusable automation protocol/infrastructure stack
+if(TETHER_BUILD_AUTOMATION)
+    include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/components/automation.cmake)
+endif()
+
 # IO Protocol (SLIP-based parameter/signal streaming)
 if(TETHER_BUILD_IO_PROTOCOL)
     include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/components/io_protocol.cmake)
@@ -931,6 +938,7 @@ tether_collect_targets(TETHER_ETHERCAT_SLAVE)
 tether_collect_targets(TETHER_SIMULATION)
 tether_collect_targets(TETHER_DESTABILIZER)
 tether_collect_targets(TETHER_IO_PROTOCOL)
+tether_collect_targets(TETHER_AUTOMATION)
 tether_collect_targets(TETHER_ANALYSIS)
 tether_collect_targets(TETHER_KLIPPER)
 tether_collect_targets(TETHER_KLIPPER_HTTP)
@@ -1003,6 +1011,9 @@ if(TARGET tether_io_protocol)
 endif()
 if(TARGET tether_analysis)
     list(APPEND TETHER_ALL_COMPONENTS tether_analysis)
+endif()
+if(TARGET tether_automation)
+    list(APPEND TETHER_ALL_COMPONENTS tether_automation)
 endif()
 if(TARGET tether_klipper)
     list(APPEND TETHER_ALL_COMPONENTS tether_klipper)
