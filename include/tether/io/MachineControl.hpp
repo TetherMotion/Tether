@@ -4,13 +4,17 @@
 // This module is deliberately fail-closed: transport/session code must supply a
 // trusted identity and state provider before any command can be accepted.
 
+#include "tether/io/detail/TaggedWire.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -578,6 +582,158 @@ private:
     CommandPolicy policy_;
     std::mutex mutex_;
     std::unordered_map<std::string, Cached> idempotency_;
+};
+
+// ---------------------------------------------------------------------------
+// Operations
+// ---------------------------------------------------------------------------
+
+enum class OperationState : uint8_t {
+    Queued = 0, Running = 1, Completed = 2, Failed = 3, Cancelled = 4,
+};
+
+struct OperationRecord {
+    std::string operationId;
+    std::string requestUuid;
+    std::string ownerSession;
+    OperationState state = OperationState::Queued;
+    uint8_t progress = 0;
+    Action action = Action::Enable;
+    std::string target;
+    std::string message;
+    uint64_t startedUs = 0;
+    uint64_t finishedUs = 0;
+    uint32_t resultCode = 0;
+};
+
+inline bool isTerminal(OperationState state) {
+    return state == OperationState::Completed || state == OperationState::Failed ||
+           state == OperationState::Cancelled;
+}
+
+/**
+ * Bounded operation ledger. Dispatchers create a record on acceptance and
+ * drive it to a terminal state; clients read progress through
+ * machine.operation.* functions. Shared by MachineService and
+ * ServoTestService so all long-running work appears in one Operations
+ * table.
+ */
+class OperationTracker final {
+public:
+    explicit OperationTracker(size_t capacity = 256) : capacity_(capacity) {}
+
+    std::string begin(std::string requestUuid, std::string ownerSession,
+                      Action action, std::string target) {
+        std::lock_guard lock(mutex_);
+        OperationRecord record;
+        record.operationId = "op-" + std::to_string(nextId_++);
+        record.requestUuid = std::move(requestUuid);
+        record.ownerSession = std::move(ownerSession);
+        record.action = action;
+        record.target = std::move(target);
+        record.state = OperationState::Running;
+        record.startedUs = io::detail::nowUs();
+        const std::string id = record.operationId;
+        order_.push_back(id);
+        operations_[id] = std::move(record);
+        if (order_.size() > capacity_) {
+            operations_.erase(order_.front());
+            order_.pop_front();
+        }
+        return id;
+    }
+
+    bool finish(const std::string& id, OperationState terminal,
+                std::string message, uint32_t resultCode = 0) {
+        if (!isTerminal(terminal)) return false;
+        std::lock_guard lock(mutex_);
+        const auto it = operations_.find(id);
+        if (it == operations_.end() || isTerminal(it->second.state)) return false;
+        it->second.state = terminal;
+        it->second.progress = terminal == OperationState::Completed ? 100 : it->second.progress;
+        it->second.message = std::move(message);
+        it->second.resultCode = resultCode;
+        it->second.finishedUs = io::detail::nowUs();
+        return true;
+    }
+
+    bool update(const std::string& id, uint8_t progress, std::string message) {
+        std::lock_guard lock(mutex_);
+        const auto it = operations_.find(id);
+        if (it == operations_.end() || isTerminal(it->second.state)) return false;
+        it->second.progress = std::min<uint8_t>(progress, 99);
+        it->second.message = std::move(message);
+        return true;
+    }
+
+    /**
+     * Cancel a non-terminal operation. Dispatchers that cannot abort return
+     * false via `tryCancel`; this only marks the record.
+     * @param id Operation identifier.
+     * @param identity Session requesting the cancel (owner or privileged).
+     * @param allowOwnerOrPrivileged false to require a privileged role.
+     * @return true when the record was marked cancelled.
+     */
+    bool tryCancel(const std::string& id, const SessionIdentity& identity,
+                   bool allowOwnerOrPrivileged = true) {
+        std::lock_guard lock(mutex_);
+        const auto it = operations_.find(id);
+        if (it == operations_.end() || isTerminal(it->second.state)) return false;
+        const bool owner = it->second.ownerSession == identity.sessionId;
+        const bool privileged = identity.role == Role::Technician ||
+                                identity.role == Role::ControlsEngineer ||
+                                identity.role == Role::Administrator;
+        if (!identity.authenticated || (allowOwnerOrPrivileged && !owner && !privileged))
+            return false;
+        it->second.state = OperationState::Cancelled;
+        it->second.message = "Cancelled by " + identity.actor;
+        it->second.finishedUs = io::detail::nowUs();
+        return true;
+    }
+
+    /**
+     * Cancel every non-terminal operation owned by a disconnecting session.
+     * @param sessionId Session whose operations are cancelled.
+     * @param reason Message stored on each cancelled record.
+     * @return Number of operations cancelled.
+     */
+    size_t cancelAllForSession(const std::string& sessionId, std::string_view reason) {
+        std::lock_guard lock(mutex_);
+        size_t count = 0;
+        for (auto& [id, operation] : operations_) {
+            if (operation.ownerSession == sessionId && !isTerminal(operation.state)) {
+                operation.state = OperationState::Cancelled;
+                operation.message = std::string(reason);
+                operation.finishedUs = io::detail::nowUs();
+                ++count;
+            }
+        }
+        return count;
+    }
+
+    std::optional<OperationRecord> get(const std::string& id) const {
+        std::lock_guard lock(mutex_);
+        const auto it = operations_.find(id);
+        return it == operations_.end() ? std::nullopt : std::optional{it->second};
+    }
+
+    std::vector<OperationRecord> list() const {
+        std::lock_guard lock(mutex_);
+        std::vector<OperationRecord> out;
+        out.reserve(order_.size());
+        for (const auto& id : order_) {
+            if (const auto it = operations_.find(id); it != operations_.end())
+                out.push_back(it->second);
+        }
+        return out;
+    }
+
+private:
+    const size_t capacity_;
+    mutable std::mutex mutex_;
+    std::unordered_map<std::string, OperationRecord> operations_;
+    std::deque<std::string> order_;
+    uint64_t nextId_ = 1;
 };
 
 } // namespace tether::io::machine

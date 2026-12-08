@@ -19,7 +19,9 @@
  * or let setTickerHz() spawn a dedicated thread (simulation/demo use).
  */
 
+#include "tether/io/EventJournal.hpp"
 #include "tether/io/Function.hpp"
+#include "tether/io/MachineControl.hpp"
 #include "tether/io/Registry.hpp"
 #include "tether/io/SchemaCatalog.hpp"
 #include "tether/io/ServoProfile.hpp"
@@ -35,6 +37,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <unordered_map>
 
 namespace tether::io::servo {
 
@@ -79,6 +82,37 @@ public:
      * master cycle instead.
      */
     void setTickerHz(double hz);
+
+    // -- optional integrations (ServoMagigianPlan §2.9 hardening) ---------
+
+    /**
+     * Attach the shared machine ControlAuthority. When set, every
+     * motion-affecting function (axes.configure, validate, arm, start,
+     * pause, resume, abort, override.set, torquelimit.set) requires the
+     * calling session to hold the lease scope (default "machine").
+     * Pass nullptr to disable lease enforcement (unit tests, embedded).
+     */
+    void setAuthority(tether::io::machine::ControlAuthority* authority);
+
+    /**
+     * Attach the shared OperationTracker. When set, arm() opens an
+     * operation entry and tick() drives its progress/terminal state so
+     * the machine.operation.* views work unchanged.
+     */
+    void setOperations(tether::io::machine::OperationTracker* operations);
+
+    /** Attach the shared EventJournal for servo audit events. */
+    void setAuditJournal(tether::io::EventJournal* journal);
+
+    /** Lease scope checked by requireLease (default "machine"). */
+    void setLeaseScope(std::string scope) { leaseScope_ = std::move(scope); }
+
+    /**
+     * Call when a session disconnects: finishes the active operation entry
+     * if it was owned by that session. Lease release is the shared
+     * ControlAuthority's job (releaseAll) — the host calls both.
+     */
+    void onSessionDisconnect(const std::string& sessionId);
 
 private:
     // -- handlers ---------------------------------------------------------
@@ -150,6 +184,16 @@ private:
     bool requireRole(const io::FunctionInvokeContext& ctx,
                      tether::io::machine::Role minRole,
                      io::FunctionCallResult& result) const;
+    /** Lease check — no-op when no ControlAuthority is attached. */
+    bool requireLease(const io::FunctionInvokeContext& ctx,
+                      io::FunctionCallResult& result) const;
+    /** Per-function minimum-interval throttle for mutating calls. */
+    bool allowRate(const char* fnName, uint64_t minIntervalUs,
+                   io::FunctionCallResult& result);
+    void journal(const char* eventType, io::EventSeverity severity,
+                 const std::string& description);
+    /** Mirror executor state into the OperationTracker entry. */
+    void syncOperation();
     io::FunctionCallResult controlResult(bool ok, const std::string& message,
                                          double appliedValue = 0.0) const;
     std::vector<uint8_t> encodeTraceArray() const;
@@ -159,7 +203,16 @@ private:
     tether::servo::TestExecutor exec_;
     tether::motion::MachineEnvelope envelope_;
 
+    // Optional shared services (all may be nullptr).
+    tether::io::machine::ControlAuthority* authority_ = nullptr;
+    tether::io::machine::OperationTracker* operations_ = nullptr;
+    tether::io::EventJournal* auditJournal_ = nullptr;
+    std::string leaseScope_ = "machine";
+    std::string activeOpId_;
+
     mutable std::mutex mtx_;       ///< guards envelope_
+    std::mutex rateMtx_;           ///< guards lastCallUs_
+    std::unordered_map<std::string, uint64_t> lastCallUs_;
     std::atomic<bool> tickerRun_{false};
     std::thread ticker_;
     double tickerDtSec_ = 0.001;

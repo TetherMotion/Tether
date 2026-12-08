@@ -588,8 +588,23 @@ ServoTestService::~ServoTestService() {
     if (ticker_.joinable()) ticker_.join();
 }
 
+void ServoTestService::setAuthority(
+    tether::io::machine::ControlAuthority* authority) {
+    authority_ = authority;
+}
+
+void ServoTestService::setOperations(
+    tether::io::machine::OperationTracker* operations) {
+    operations_ = operations;
+}
+
+void ServoTestService::setAuditJournal(tether::io::EventJournal* journal) {
+    auditJournal_ = journal;
+}
+
 void ServoTestService::tick(double dtSeconds, uint64_t now) {
     exec_.tick(dtSeconds, now);
+    syncOperation();
 }
 
 void ServoTestService::setTickerHz(double hz) {
@@ -622,6 +637,96 @@ bool ServoTestService::requireRole(
         return false;
     }
     return true;
+}
+
+bool ServoTestService::requireLease(
+    const io::FunctionInvokeContext& ctx, io::FunctionCallResult& result) const {
+    if (!authority_) return true;  // enforcement only when attached
+    if (!ctx.identity.authenticated || ctx.identity.sessionId.empty()) {
+        result.errorMessage = "servo control requires an authenticated session";
+        return false;
+    }
+    const auto lease = authority_->current(leaseScope_);
+    if (!lease || lease->ownerSession != ctx.identity.sessionId) {
+        result.errorMessage = "servo control requires the \"" + leaseScope_ +
+            "\" authority lease held by this session";
+        return false;
+    }
+    return true;
+}
+
+bool ServoTestService::allowRate(const char* fnName, uint64_t minIntervalUs,
+                                 io::FunctionCallResult& result) {
+    const uint64_t now = nowUs();
+    std::lock_guard<std::mutex> lk(rateMtx_);
+    auto& last = lastCallUs_[fnName];
+    if (last != 0 && now - last < minIntervalUs) {
+        result.errorMessage = std::string(fnName) +
+            " rate limited: minimum interval not elapsed";
+        return false;
+    }
+    last = now;
+    return true;
+}
+
+void ServoTestService::journal(const char* eventType,
+                               io::EventSeverity severity,
+                               const std::string& description) {
+    if (!auditJournal_) return;
+    try {
+        auditJournal_->append({0, nowUs(), 0, eventType, "machine.servo",
+                               severity, 0, description});
+    } catch (...) {
+        // Journal failure must never break a control call.
+    }
+}
+
+void ServoTestService::onSessionDisconnect(const std::string& sessionId) {
+    if (!operations_ || activeOpId_.empty()) return;
+    const auto op = operations_->get(activeOpId_);
+    if (op && op->ownerSession == sessionId) {
+        operations_->finish(activeOpId_, machine::OperationState::Cancelled,
+                            "session disconnected");
+        activeOpId_.clear();
+    }
+}
+
+void ServoTestService::syncOperation() {
+    if (!operations_ || activeOpId_.empty()) return;
+    const auto status = exec_.status();
+    using machine::OperationState;
+    switch (status.state) {
+        case tether::servo::ExecState::Running:
+        case tether::servo::ExecState::Armed:
+        case tether::servo::ExecState::PausedUser:
+        case tether::servo::ExecState::StallFrozen:
+        case tether::servo::ExecState::Completing: {
+            if (status.durationSec > 0.0) {
+                const uint8_t progress = static_cast<uint8_t>(std::clamp(
+                    status.tauSec / status.durationSec * 100.0, 0.0, 99.0));
+                operations_->update(activeOpId_, progress,
+                                    "tau " + std::to_string(status.tauSec).substr(0, 8));
+            }
+            break;
+        }
+        case tether::servo::ExecState::Completed:
+            operations_->finish(activeOpId_, OperationState::Completed,
+                                "run " + std::to_string(status.runId) + " completed");
+            activeOpId_.clear();
+            break;
+        case tether::servo::ExecState::Aborted:
+            operations_->finish(activeOpId_, OperationState::Cancelled,
+                                status.endReason.empty() ? "aborted" : status.endReason);
+            activeOpId_.clear();
+            break;
+        case tether::servo::ExecState::Faulted:
+            operations_->finish(activeOpId_, OperationState::Failed,
+                                status.endReason.empty() ? "faulted" : status.endReason);
+            activeOpId_.clear();
+            break;
+        case tether::servo::ExecState::Idle:
+            break;
+    }
 }
 
 io::FunctionCallResult ServoTestService::controlResult(
@@ -908,7 +1013,7 @@ bool ServoTestService::install(Registry& registry, const SchemaCatalog& catalog)
         !addControlFn("machine.servo.resume", "Resume a paused test",
                       &ServoTestService::handleResume, "technician") ||
         !addControlFn("machine.servo.abort", "Abort the active test; always restores torque limits",
-                      &ServoTestService::handleAbort, "technician",
+                      &ServoTestService::handleAbort, "operator",
                       "machine-motion", true))
         return false;
     // -- machine.servo.override.set -----------------------------------------
@@ -1119,6 +1224,27 @@ bool ServoTestService::install(Registry& registry, const SchemaCatalog& catalog)
         };
         if (!registry.addSignal(std::move(signal))) return false;
     }
+    // -- machine.servo.status (polled ExecStatus snapshot, ~5-10 Hz) ---------
+    {
+        io::SignalEntry signal;
+        signal.id = 0x53455256000000FEULL;
+        signal.name = "machine.servo.status";
+        signal.description = "Live servo executor status: state, tau, stalls, torque limits";
+        signal.group = "machine.servo";
+        signal.valueType = io::ValueType::Struct;
+        signal.schema = execStatusRef;
+        signal.schemaSlot = execStatusSlot;
+        signal.maxValueSize = 4096;
+        signal.metadata = {{"access.role", "observer"},
+                           {"schema.name", "tether.servo.ExecStatusV1"}};
+        signal.varReadFn = [this](void* dest, size_t capacity) {
+            const auto bytes = encodeExecStatus(exec_.status());
+            if (bytes.size() > capacity) return size_t{0};
+            std::memcpy(dest, bytes.data(), bytes.size());
+            return bytes.size();
+        };
+        if (!registry.addSignal(std::move(signal))) return false;
+    }
     return true;
 }
 
@@ -1210,6 +1336,8 @@ io::FunctionCallResult ServoTestService::handleAxesConfigure(
     const io::FunctionInvokeContext& ctx) {
     io::FunctionCallResult r;
     if (!requireRole(ctx, tether::io::machine::Role::Technician, r)) return r;
+    if (!requireLease(ctx, r)) return r;
+    if (!allowRate("machine.servo.axes.configure", 200'000, r)) return r;
     if (args.size() != 1) return fail("axes.configure requires one request struct");
 
     uint8_t axis = 0;
@@ -1266,13 +1394,21 @@ io::FunctionCallResult ServoTestService::handleAxesConfigure(
     });
     r.success = true;
     r.error = io::ErrorCode::None;
+    journal(applied ? "servo.axes.configure" : "servo.axes.configure.failed",
+            applied ? io::EventSeverity::Info : io::EventSeverity::Warning,
+            "axis " + std::to_string(axis) +
+                (applied ? " scaling/limits applied"
+                         : " configure rejected: " +
+                               (errors.empty() ? std::string("unknown") : errors.front())));
     return r;
 }
 
 io::FunctionCallResult ServoTestService::handleValidate(
     const std::vector<io::FunctionArgument>& args,
-    const io::FunctionInvokeContext&) {
+    const io::FunctionInvokeContext& ctx) {
     io::FunctionCallResult r;
+    if (!requireLease(ctx, r)) return r;
+    if (!allowRate("machine.servo.validate", 50'000, r)) return r;
     if (args.size() != 1) return fail("validate requires one TestConfigV1 struct");
     LiveTune::TestConfig cfg;
     std::string error;
@@ -1289,12 +1425,29 @@ io::FunctionCallResult ServoTestService::handleArm(
     const io::FunctionInvokeContext& ctx) {
     io::FunctionCallResult r;
     if (!requireRole(ctx, tether::io::machine::Role::Technician, r)) return r;
+    if (!requireLease(ctx, r)) return r;
+    if (!allowRate("machine.servo.arm", 100'000, r)) return r;
     if (args.size() != 1) return fail("arm requires one TestConfigV1 struct");
     LiveTune::TestConfig cfg;
     std::string error;
     if (!decodeTestConfig(args[0].value, cfg, error)) return fail(error.c_str());
     if (auto err = exec_.arm(cfg))
         return controlResult(false, *err);
+
+    const auto status = exec_.status();
+    if (operations_) {
+        // A previous op should already be terminal; close it defensively.
+        if (!activeOpId_.empty())
+            operations_->finish(activeOpId_, machine::OperationState::Cancelled,
+                                "superseded by new arm");
+        activeOpId_ = operations_->begin(
+            "servo-" + std::to_string(status.runId), ctx.identity.sessionId,
+            machine::Action::MoveToPosition,
+            std::string("servo:") + testKindName(cfg.kind));
+    }
+    journal("servo.arm", io::EventSeverity::Info,
+            "armed " + std::string(testKindName(cfg.kind)) +
+                " as run " + std::to_string(status.runId));
     return controlResult(true, "armed", 0.0);
 }
 
@@ -1303,8 +1456,11 @@ io::FunctionCallResult ServoTestService::handleStart(
     const io::FunctionInvokeContext& ctx) {
     io::FunctionCallResult r;
     if (!requireRole(ctx, tether::io::machine::Role::Technician, r)) return r;
+    if (!requireLease(ctx, r)) return r;
+    if (!allowRate("machine.servo.start", 100'000, r)) return r;
     if (!args.empty()) return fail("start takes no arguments");
     if (auto err = exec_.start()) return controlResult(false, *err);
+    journal("servo.start", io::EventSeverity::Info, "servo test started");
     return controlResult(true, "started", 0.0);
 }
 
@@ -1313,8 +1469,10 @@ io::FunctionCallResult ServoTestService::handlePause(
     const io::FunctionInvokeContext& ctx) {
     io::FunctionCallResult r;
     if (!requireRole(ctx, tether::io::machine::Role::Technician, r)) return r;
+    if (!requireLease(ctx, r)) return r;
     if (!args.empty()) return fail("pause takes no arguments");
     exec_.pause();
+    journal("servo.pause", io::EventSeverity::Info, "servo test paused");
     return controlResult(true, "paused", 0.0);
 }
 
@@ -1323,8 +1481,10 @@ io::FunctionCallResult ServoTestService::handleResume(
     const io::FunctionInvokeContext& ctx) {
     io::FunctionCallResult r;
     if (!requireRole(ctx, tether::io::machine::Role::Technician, r)) return r;
+    if (!requireLease(ctx, r)) return r;
     if (!args.empty()) return fail("resume takes no arguments");
     exec_.resume();
+    journal("servo.resume", io::EventSeverity::Info, "servo test resumed");
     return controlResult(true, "resumed", 0.0);
 }
 
@@ -1332,12 +1492,17 @@ io::FunctionCallResult ServoTestService::handleAbort(
     const std::vector<io::FunctionArgument>& args,
     const io::FunctionInvokeContext& ctx) {
     io::FunctionCallResult r;
-    if (!requireRole(ctx, tether::io::machine::Role::Technician, r)) return r;
+    // Abort is a safety call: operator-or-above, never rate-limited.
+    if (!requireRole(ctx, tether::io::machine::Role::Operator, r)) return r;
+    if (!requireLease(ctx, r)) return r;
     if (args.size() > 1) return fail("abort takes at most one reason argument");
     std::string reason;
     if (!args.empty() && !getString(args[0].value, reason, 250))
         return fail("abort reason must be a string");
     exec_.abort(tether::servo::AbortReason::User, reason);
+    journal("servo.abort", io::EventSeverity::Warning,
+            "servo test aborted by " + ctx.identity.actor +
+                (reason.empty() ? "" : ": " + reason));
     return controlResult(true, "abort requested", 0.0);
 }
 
@@ -1346,6 +1511,8 @@ io::FunctionCallResult ServoTestService::handleOverrideSet(
     const io::FunctionInvokeContext& ctx) {
     io::FunctionCallResult r;
     if (!requireRole(ctx, tether::io::machine::Role::Technician, r)) return r;
+    if (!requireLease(ctx, r)) return r;
+    if (!allowRate("machine.servo.override.set", 20'000, r)) return r;
     if (args.size() != 1) return fail("override.set requires a factor");
     double factor = 0.0;
     if (!getF64(args[0].value, factor)) return fail("factor must be f64");
@@ -1359,6 +1526,8 @@ io::FunctionCallResult ServoTestService::handleTorqueLimitSet(
     const io::FunctionInvokeContext& ctx) {
     io::FunctionCallResult r;
     if (!requireRole(ctx, tether::io::machine::Role::Technician, r)) return r;
+    if (!requireLease(ctx, r)) return r;
+    if (!allowRate("machine.servo.torquelimit.set", 50'000, r)) return r;
     if (args.size() != 2) return fail("torquelimit.set requires axis + percent");
     uint8_t axis = 0;
     double percent = 0.0;
@@ -1367,6 +1536,9 @@ io::FunctionCallResult ServoTestService::handleTorqueLimitSet(
     if (axis >= rig_.axisCount()) return fail("axis index out of range");
     exec_.setTorqueLimitPercent(axis, percent);
     const auto s = exec_.status();
+    journal("servo.torquelimit.set", io::EventSeverity::Info,
+            "axis " + std::to_string(axis) + " torque limit -> " +
+                std::to_string(s.torqueLimitPercent[axis]) + "%");
     return controlResult(true, "torque limit applied",
                          s.torqueLimitPercent[axis]);
 }
@@ -1456,6 +1628,8 @@ io::FunctionCallResult ServoTestService::handleRunDelete(
     uint64_t runId = 0;
     if (!getScalar(args[0].value, runId)) return fail("run_id must be u64");
     if (!store_.remove(runId)) return fail("run not found");
+    journal("servo.run.delete", io::EventSeverity::Warning,
+            "run " + std::to_string(runId) + " deleted by " + ctx.identity.actor);
     return controlResult(true, "run deleted", 0.0);
 }
 
@@ -1558,6 +1732,11 @@ io::FunctionCallResult ServoTestService::handleStorageConfigure(
     if (args.size() > 1 && getU64(args[1], v) && v != 0) policy.maxTotalBytes = v;
     if (args.size() > 2 && getU64(args[2], v) && v != 0) policy.maxAgeDays = static_cast<uint32_t>(v);
     store_.setPolicy(policy);
+    journal("servo.storage.configure", io::EventSeverity::Info,
+            "retention policy updated: maxRuns=" +
+                std::to_string(policy.maxRuns) +
+                " maxBytes=" + std::to_string(policy.maxTotalBytes) +
+                " maxAgeDays=" + std::to_string(policy.maxAgeDays));
     r.returnValue = encodeStorageStatusPayload(store_);
     r.success = true;
     r.error = io::ErrorCode::None;
