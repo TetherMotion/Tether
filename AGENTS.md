@@ -1012,6 +1012,54 @@ Notes:
 - UI state that must survive the polling re-render (SDO form fields, command
   target ticks) lives in the component state, not only in the DOM.
 
+## Servo Magician (servo testbench)
+
+Full spec/history: `ServoMagigianPlan.md`; user/ops doc:
+`docs/ServoMagician.md`; wire protocol: `docs/IOProtocolServoTest.md`.
+The feature spans this repo (`tether_servo` lib + `machine.servo.*` IO
+surface + `web_dashboard_example` testbench) and TetherWebUI
+(`src/servo/` activity with Setup/Geometry/Tests/Run/Analysis/Compare/
+Tune sections).
+
+Build/test entry points:
+
+```bash
+# servo-enabled example (TETHER_BUILD_SERVO defaults ON; servo.cmake
+# bumps the lib to C++23 for std::expected in CoEManager)
+cmake -B build-servo -DTETHER_BUILD_SERVO=ON   # once
+cmake --build build-servo --target web_dashboard_example \
+    tether_servo_tests -j8
+./build-servo/bin/web_dashboard_example --axes 3 \
+    --servo-data-dir ./servo-data               # testbench on by default
+
+# C++ suite: executor, runstore, soak, io-service e2e (23 tests)
+./build-servo/bin/tests/tether_servo_tests
+TETHER_SOAK_RUNS=200 ./build-servo/bin/tests/tether_servo_tests \
+    --gtest_filter='ServoSoak.*'                # randomized soak (~3 s @40)
+```
+
+Gotchas learned the hard way:
+
+- `RunStore` appends `servo-runs/` to the dir it's given — pass the
+  *parent* (`--servo-data-dir ./servo-data`), not the runs dir itself.
+- `SimRig::getSdo` must sign-extend narrow reads (0x6077 torque is int16
+  in 0.1 % units) — an unsigned read turns braking torque into ~655 %
+  and falsely saturates stall detection.
+- `TestExecutor` stays in Completed/Aborted/Faulted after seal;
+  `arm()` accepts those terminal states — do not "reset" to Idle.
+- `structReturn` caps function returns at `MAX_VARIABLE_VALUE_SIZE`
+  (1 MiB) — `run.export` chunks must stay under both that and the
+  message limit or `validateFunctionReturn` rejects the response.
+- Rate limits use an injectable clock (`setNowFn`) — tests must drive
+  fake time or back-to-back mutating calls trip the limiter.
+- The sim drive advances lazily on each SDO access to its injected
+  clock; executor tests advance a fake `nowUs` per tick.
+- `DS402Rig` (real EtherCAT) prefers PDO callbacks
+  (`readPdoFeedback`/`writePdoSetpoint`) — without them every feedback
+  read costs ~3 SDO mailbox transactions per axis; only viable at
+  tick ≳ 20–50 ms. See `docs/ServoMagician.md` for the hardware
+  bring-up checklist.
+
 ## Mesh component (tether_mesh — header-only)
 
 Dimension-generic adaptive meshing/interpolation in `include/tether/mesh/`,
