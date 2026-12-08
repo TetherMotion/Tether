@@ -684,7 +684,11 @@ jobs:
           ccache \
           lld \
           mold \
-          ninja-build
+          ninja-build \
+          libboost-dev \
+          libboost-filesystem-dev \
+          libfmt-dev \
+          rapidjson-dev
     
     - name: Restore ccache
       uses: actions/cache@v6
@@ -926,6 +930,7 @@ jobs:
           lld \
           mold \
           ninja-build \
+          libboost-dev \
           libboost-filesystem-dev \
           libfmt-dev \
           rapidjson-dev
