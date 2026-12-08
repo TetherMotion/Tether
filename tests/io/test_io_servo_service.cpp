@@ -759,6 +759,38 @@ TEST(ServoServiceE2E, RunLifecycleExportPinDeleteCompare) {
     }
     EXPECT_TRUE(sawModel);
 
+    // heatmap.build (observer) returns HeatmapGridV1 — row-major f64 grid.
+    const auto heatReq = encodeTagged({
+        {1, scalarArray(std::vector<uint64_t>{runA})},
+        {2, fieldScalar<uint64_t>(0)},  // plane XY
+        {3, fieldScalar<uint64_t>(0)},  // metric mean tracking error
+        {4, fieldScalar(20.0)},         // resolution mm
+        {5, fieldScalar<uint64_t>(0)},  // max_samples → default
+    });
+    auto hm = f.call("machine.servo.heatmap.build", {fnArg(1, heatReq)});
+    ASSERT_TRUE(hm.success) << hm.errorMessage;
+    const auto hf = ServoFixture::fieldsOf(hm);
+    EXPECT_EQ(ServoFixture::fieldU64(hf, 1), 0u);   // plane
+    EXPECT_EQ(ServoFixture::fieldU64(hf, 2), 0u);   // metric
+    const uint64_t hRows = ServoFixture::fieldU64(hf, 3);
+    const uint64_t hCols = ServoFixture::fieldU64(hf, 4);
+    ASSERT_GT(hRows, 0u);
+    ASSERT_GT(hCols, 0u);
+    ASSERT_TRUE(hf.count(9));
+    const auto cells = ServoFixture::parseArray(hf.at(9));
+    ASSERT_EQ(cells.size(), size_t(hRows * hCols));
+    EXPECT_GT(ServoFixture::fieldU64(hf, 10), 0u);  // samples_used
+    EXPECT_EQ(ServoFixture::fieldU64(hf, 12), 1u);  // run_count
+    size_t validCells = 0;
+    for (const auto& e : cells) {
+        uint64_t bits = 0;
+        ASSERT_TRUE(getScalar(e, bits));
+        const double v = std::bit_cast<double>(bits);
+        if (!std::isnan(v) && v >= 0.0) ++validCells;
+    }
+    EXPECT_EQ(validCells, ServoFixture::fieldU64(hf, 11));
+    EXPECT_GT(validCells, 0u);
+
     // Unpin + delete runB (technician role; no lease required).
     f.setIdentity(machine::Role::Technician);
     auto unpin = f.call("machine.servo.run.pin",

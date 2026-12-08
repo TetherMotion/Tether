@@ -71,6 +71,7 @@ calls, per function) are enforced server-side; a rejection returns
 | `machine.servo.run.pin` | operator | — | — | `run_id u64`, `pinned bool` → `ControlResultV1` |
 | `machine.servo.run.compare` | observer | — | — | `CompareRequestV1` → `CompareResultV1` |
 | `machine.servo.tune.analyze` | observer | — | — | `run_id u64`, `axis u64` → `TuneReportV1` |
+| `machine.servo.heatmap.build` | observer | — | — | `HeatmapRequestV1` → `HeatmapGridV1` |
 | `machine.servo.storage.get` | observer | — | — | → `StorageStatusV1` |
 | `machine.servo.storage.configure` | technician | — | — | `max_runs?`, `max_total_bytes?`, `max_age_days?` u64 → `StorageStatusV1` |
 
@@ -283,6 +284,31 @@ Text keys: `tune.friction.model` (best friction model name),
 Note: `torquePercent` is used as the force proxy for the friction fit
 and `tauSec` as the time base — results are diagnostic/display-only,
 not physical-unit-accurate.
+
+### `HeatmapRequestV1` / `HeatmapGridV1`
+
+`machine.servo.heatmap.build(request)` aggregates samples from sealed
+runs into a 2-D workspace performance grid (LiveTune `Heatmap2D`).
+
+`HeatmapRequestV1` = `{1 run_ids u64[] (empty = all retained, newest
+first, max 32), 2 plane u64 (0=XY 1=XZ 2=YZ), 3 metric u64
+(0=mean tracking error [mm], 1=max tracking error [mm],
+2=achieved speed [mm/s]), 4 resolution_mm f64 (0 = auto ~48 cells across
+the span), 5 max_samples u64 (per-run cap, 0 = 50000)}`.
+
+`HeatmapGridV1` = `{1 plane u64, 2 metric u64, 3 rows u64, 4 cols u64,
+5 min_u f64, 6 max_u f64, 7 min_v f64, 8 max_v f64,
+9 values f64[] (row-major; NaN = fewer than 3 samples in the cell —
+encoded as `F64GridArrayV1`, a dedicated node capped at 70000 elements;
+the shared `F64ArrayV1` only allows 16),
+10 samples_used u64, 11 cells_valid u64, 12 run_count u64}`.
+
+Bounds come from the **observed** position range of the aggregated
+samples (padded), not the configured envelope. A plane axis with no
+finite data collapses to a degenerate strip — single-axis machines get
+a 1-D error-vs-position profile on XY/XZ. The u axis must have data or
+the call fails. Grid size is capped at 256×256 cells; total fed samples
+at 1M.
 
 ## Signals
 

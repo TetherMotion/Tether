@@ -11,11 +11,13 @@
 #include "tether/io/ServoTestService.hpp"
 #include "tether/io/detail/TaggedWire.hpp"
 
+#include "tether/livetune/PerformanceHeatmap.hpp"
 #include "tether/livetune/ServoTestCatalog.hpp"
 #include "tether/livetune/SystemIdentifier.hpp"
 #include "tether/servo/RunMetrics.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -25,6 +27,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace tether::io::servo {
@@ -830,14 +833,15 @@ bool ServoTestService::install(Registry& registry, const SchemaCatalog& catalog)
         axesConfigureReqRef, axesConfigureResRef, validationRef,
         execStatusRef, controlResultRef, runListRef, runInfoRef,
         runExportRef, storageStatusRef, compareRequestRef,
-        compareResultRef, tuneReportRef;
+        compareResultRef, tuneReportRef, heatmapRequestRef, heatmapGridRef;
     SchemaSlot capabilitiesSlot = 0, testSpecArrSlot = 0, sequenceArrSlot = 0,
         axesResultSlot = 0,
         axesConfigureReqSlot = 0, axesConfigureResSlot = 0,
         validationSlot = 0, execStatusSlot = 0, controlResultSlot = 0,
         runListSlot = 0, runInfoSlot = 0, runExportSlot = 0,
         storageStatusSlot = 0, compareRequestSlot = 0,
-        compareResultSlot = 0, tuneReportSlot = 0;
+        compareResultSlot = 0, tuneReportSlot = 0,
+        heatmapRequestSlot = 0, heatmapGridSlot = 0;
 
     const bool schemasOk =
         refFor(ServoSchemaId::Capabilities, capabilitiesRef, capabilitiesSlot) &&
@@ -855,7 +859,9 @@ bool ServoTestService::install(Registry& registry, const SchemaCatalog& catalog)
         refFor(ServoSchemaId::StorageStatus, storageStatusRef, storageStatusSlot) &&
         refFor(ServoSchemaId::CompareRequest, compareRequestRef, compareRequestSlot) &&
         refFor(ServoSchemaId::CompareResult, compareResultRef, compareResultSlot) &&
-        refFor(ServoSchemaId::TuneReport, tuneReportRef, tuneReportSlot);
+        refFor(ServoSchemaId::TuneReport, tuneReportRef, tuneReportSlot) &&
+        refFor(ServoSchemaId::HeatmapRequest, heatmapRequestRef, heatmapRequestSlot) &&
+        refFor(ServoSchemaId::HeatmapGrid, heatmapGridRef, heatmapGridSlot);
     if (!schemasOk) return false;
 
     // Live-trace ring: one variable-length field carrying raw RunSample
@@ -1237,6 +1243,24 @@ bool ServoTestService::install(Registry& registry, const SchemaCatalog& catalog)
         fn.metadata = {{"access.role", "observer"},
                        {"schema.name", "tether.servo.TuneReportV1"}};
         fn.contextualCallback = bind(this, &ServoTestService::handleTuneAnalyze);
+        if (!addFn(std::move(fn))) return false;
+    }
+    // -- machine.servo.heatmap.build ----------------------------------------------
+    {
+        io::FunctionEntry fn;
+        fn.id = nextId();
+        fn.name = "machine.servo.heatmap.build";
+        fn.description =
+            "Aggregate sealed-run samples into a 2-D workspace performance "
+            "grid (tracking error / achieved speed) over XY, XZ, or YZ";
+        fn.group = "machine.servo";
+        fn.parameters.push_back(structParam(1, "request", "HeatmapRequestV1",
+                                            heatmapRequestRef, heatmapRequestSlot));
+        fn.returnValue = structReturn("grid", "HeatmapGridV1",
+                                      heatmapGridRef, heatmapGridSlot);
+        fn.metadata = {{"access.role", "observer"},
+                       {"schema.name", "tether.servo.HeatmapGridV1"}};
+        fn.contextualCallback = bind(this, &ServoTestService::handleHeatmapBuild);
         if (!addFn(std::move(fn))) return false;
     }
     // -- machine.servo.trace (live signal + ring stream) --------------------
@@ -1981,6 +2005,213 @@ std::vector<uint8_t> ServoTestService::encodeTraceArray() const {
         out.insert(out.end(), p, p + sizeof(s));
     }
     return out;
+}
+
+io::FunctionCallResult ServoTestService::handleHeatmapBuild(
+    const std::vector<io::FunctionArgument>& args,
+    const io::FunctionInvokeContext&) {
+    io::FunctionCallResult r;
+    if (args.size() != 1) return fail("heatmap.build requires a HeatmapRequestV1 struct");
+    std::map<uint32_t, std::vector<uint8_t>> f;
+    if (!parseTagged(args[0].value, f)) return fail("request payload is malformed");
+
+    // ---- decode request -------------------------------------------------
+    std::vector<uint64_t> runIds;
+    {
+        const auto* idsField = field(f, 1);
+        if (idsField) {
+            std::vector<std::vector<uint8_t>> elems;
+            if (!decodeArrayElements(*idsField, elems, 64))
+                return fail("run_ids is malformed");
+            for (const auto& e : elems) {
+                uint64_t id = 0;
+                if (!getScalar(e, id)) return fail("run_ids contains non-u64");
+                runIds.push_back(id);
+            }
+        }
+    }
+    uint64_t plane = 0, metric = 0, maxSamples = 0;
+    double resolutionMm = 0.0;
+    const auto* fPlane = field(f, 2);
+    const auto* fMetric = field(f, 3);
+    const auto* fRes = field(f, 4);
+    const auto* fMax = field(f, 5);
+    if (!fPlane || !fMetric || !fRes ||
+        !getScalar(*fPlane, plane) || !getScalar(*fMetric, metric) ||
+        !getF64(*fRes, resolutionMm) ||
+        (fMax && !getScalar(*fMax, maxSamples)))
+        return fail("plane/metric/resolution_mm are required");
+    if (plane > 2) return fail("plane must be 0 (XY), 1 (XZ), or 2 (YZ)");
+    if (metric > 2) return fail("metric must be 0..2");
+    if (runIds.empty()) {
+        // Empty = all retained runs, newest first, capped for work bound.
+        for (const auto& e : store_.list()) {
+            if (runIds.size() >= 32) break;
+            runIds.push_back(e.runId);
+        }
+    }
+    if (runIds.empty()) return fail("no runs to aggregate");
+
+    const auto planeOf = [](uint64_t p) {
+        return p == 0   ? LiveTune::Heatmap2D::Plane::XY
+             : p == 1   ? LiveTune::Heatmap2D::Plane::XZ
+                        : LiveTune::Heatmap2D::Plane::YZ;
+    };
+    const auto [uAxis, vAxis] = [&]() {
+        switch (planeOf(plane)) {
+            case LiveTune::Heatmap2D::Plane::XZ: return std::pair{0, 2};
+            case LiveTune::Heatmap2D::Plane::YZ: return std::pair{1, 2};
+            default: return std::pair{0, 1};
+        }
+    }();
+
+    // ---- load records + per-run stride ----------------------------------
+    struct RunData {
+        std::vector<tether::servo::RunSample> samples;
+        size_t axisCount = 1;
+    };
+    std::vector<RunData> runs;
+    runs.reserve(runIds.size());
+    for (uint64_t id : runIds) {
+        auto rec = store_.get(id);
+        if (!rec || rec->samples.empty()) continue;
+        RunData rd;
+        rd.axisCount = std::clamp<size_t>(
+            rec->header.config.axes.size(), 1, tether::servo::kMaxServoAxes);
+        const size_t cap = maxSamples ? size_t(maxSamples) : 50000;
+        const size_t stride =
+            rec->samples.size() > cap ? rec->samples.size() / cap + 1 : 1;
+        rd.samples.reserve(rec->samples.size() / stride + 1);
+        for (size_t i = 0; i < rec->samples.size(); i += stride)
+            rd.samples.push_back(rec->samples[i]);
+        runs.push_back(std::move(rd));
+    }
+    if (runs.empty()) return fail("no usable samples in selected runs");
+
+    // ---- pass 1: observed position bounds on the plane -------------------
+    // A plane axis with no finite data at all collapses to a degenerate
+    // strip (single-axis machines still get a useful 1-D error-vs-pos
+    // profile on XY/XZ); the u axis must have data or there is nothing
+    // to show.
+    double minU = std::numeric_limits<double>::infinity();
+    double maxU = -std::numeric_limits<double>::infinity();
+    double minV = std::numeric_limits<double>::infinity();
+    double maxV = -std::numeric_limits<double>::infinity();
+    bool sawU = false, sawV = false;
+    for (const auto& rd : runs) {
+        for (const auto& s : rd.samples) {
+            const double u = s.actualPosMm[uAxis];
+            const double v = s.actualPosMm[vAxis];
+            if (std::isfinite(u)) {
+                sawU = true;
+                minU = std::min(minU, u); maxU = std::max(maxU, u);
+            }
+            if (std::isfinite(v)) {
+                sawV = true;
+                minV = std::min(minV, v); maxV = std::max(maxV, v);
+            }
+        }
+    }
+    if (!sawU) return fail("no usable position samples on the u axis");
+    if (!sawV) { minV = -0.5; maxV = 0.5; }
+
+    // Auto resolution: ~48 cells across the larger span when unspecified.
+    const double spanU = maxU - minU, spanV = maxV - minV;
+    const double maxSpan = std::max({spanU, spanV, 1.0});
+    double res = resolutionMm > 0 ? resolutionMm : maxSpan / 48.0;
+    res = std::clamp(res, 0.1, 1000.0);
+    // Cap the grid at ~256 cells/axis — applied after the clamp so a huge
+    // observed span can't overflow the allocation.
+    res = std::max(res, maxSpan / 256.0);
+
+    // Pad by one cell (or 5% of span) so edge samples aren't clipped —
+    // and so a degenerate single-value axis still spans >= 1 cell
+    // (Heatmap2D cannot grid a zero-extent range).
+    const double padU = std::max(res, spanU * 0.05);
+    const double padV = std::max(res, spanV * 0.05);
+    minU -= padU; maxU += padU;
+    minV -= padV; maxV += padV;
+    // Re-floor resolution against the padded span so cells/axis stays
+    // ≤ ~257 and values never exceed the F64GridArrayV1 cap (70000).
+    res = std::max({res, (maxU - minU) / 256.0, (maxV - minV) / 256.0});
+
+    LiveTune::HeatmapConfig hc;
+    hc.minBounds = {0.0, 0.0, 0.0};
+    hc.maxBounds = {0.0, 0.0, 0.0};
+    hc.resolution2D = res;
+    hc.minSamplesForValidity = 3;
+    // Bounds live on the real machine axes — Heatmap2D's getPlaneAxes()
+    // indexes minBounds/maxBounds by axis number.
+    hc.minBounds[uAxis] = minU; hc.maxBounds[uAxis] = maxU;
+    hc.minBounds[vAxis] = minV; hc.maxBounds[vAxis] = maxV;
+    LiveTune::Heatmap2D hm(planeOf(plane), hc);
+
+    // ---- pass 2: aggregate ----------------------------------------------
+    uint64_t samplesUsed = 0;
+    constexpr uint64_t kMaxFedSamples = 1000'000;
+    for (const auto& rd : runs) {
+        for (const auto& s : rd.samples) {
+            if (samplesUsed >= kMaxFedSamples) break;
+            const double u = s.actualPosMm[uAxis];
+            if (!std::isfinite(u)) continue;
+            const double vRaw = s.actualPosMm[vAxis];
+            const double v = sawV && std::isfinite(vRaw) ? vRaw : 0.0;
+            std::array<double, 3> pos = s.actualPosMm;
+            pos[vAxis] = v;  // collapsed plane axis → degenerate strip
+            double lag = 0.0, speed2 = 0.0;
+            bool any = false;
+            for (size_t a = 0; a < rd.axisCount; ++a) {
+                if (std::isfinite(s.lagMm[a])) {
+                    lag = std::max(lag, std::abs(s.lagMm[a]));
+                    any = true;
+                }
+                if (std::isfinite(s.actualVelMmPerSec[a]))
+                    speed2 += s.actualVelMmPerSec[a] * s.actualVelMmPerSec[a];
+            }
+            if (!any) continue;
+            hm.addSample3D(pos, std::sqrt(speed2), 0.0, lag, 1.0);
+            ++samplesUsed;
+        }
+        if (samplesUsed >= kMaxFedSamples) break;
+    }
+    if (samplesUsed == 0) return fail("no usable samples in selected runs");
+
+    // ---- emit row-major grid, NaN-masking thin cells ---------------------
+    const auto cells = hm.getAllCells();
+    std::vector<double> values;
+    values.reserve(cells.size());
+    uint64_t cellsValid = 0;
+    const size_t nCols = static_cast<size_t>(std::ceil(
+        (hc.maxBounds[uAxis] - hc.minBounds[uAxis]) / hc.resolution2D));
+    const size_t nRows = static_cast<size_t>(std::ceil(
+        (hc.maxBounds[vAxis] - hc.minBounds[vAxis]) / hc.resolution2D));
+    for (const auto& c : cells) {
+        const double val =
+            metric == 0 ? c.metrics.meanTrackingError
+            : metric == 1 ? c.metrics.maxTrackingError
+                          : c.metrics.maxAchievedVelocity;
+        const bool ok = c.metrics.sampleCount >= hc.minSamplesForValidity;
+        if (ok) ++cellsValid;
+        values.push_back(ok ? val : std::numeric_limits<double>::quiet_NaN());
+    }
+
+    r.returnValue = encodeTagged({
+        {1,  fieldScalar(plane)},
+        {2,  fieldScalar(metric)},
+        {3,  fieldScalar<uint64_t>(nRows)},
+        {4,  fieldScalar<uint64_t>(nCols)},
+        {5,  fieldScalar(minU)},
+        {6,  fieldScalar(maxU)},
+        {7,  fieldScalar(minV)},
+        {8,  fieldScalar(maxV)},
+        {9,  encodeF64Array(values)},
+        {10, fieldScalar(samplesUsed)},
+        {11, fieldScalar(cellsValid)},
+        {12, fieldScalar<uint64_t>(runs.size())},
+    });
+    r.success = true;
+    r.error = io::ErrorCode::None;
+    return r;
 }
 
 } // namespace tether::io::servo

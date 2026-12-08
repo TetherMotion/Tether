@@ -191,8 +191,15 @@ void Heatmap2D::rebuildGrid() {
     
     colCount_ = static_cast<size_t>(std::ceil(uRange / config_.resolution2D));
     rowCount_ = static_cast<size_t>(std::ceil(vRange / config_.resolution2D));
-    
+
+    // A zero-extent axis yields zero cells — keep grid_ empty so the
+    // grid_.empty() guards in the query/add paths stay truthful
+    // (positionToCell's colCount_-1 would underflow on size_t).
     grid_.clear();
+    if (colCount_ == 0 || rowCount_ == 0) {
+        colCount_ = rowCount_ = 0;
+        return;
+    }
     grid_.resize(rowCount_, std::vector<PerformanceMetrics>(colCount_));
 }
 

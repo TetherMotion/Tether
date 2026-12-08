@@ -55,6 +55,8 @@ enum class ServoSchemaId : uint8_t {
     TestConfigArray,
     Sequence, SequenceArray,
     TuneReport,
+    HeatmapRequest, HeatmapGrid,
+    F64GridArray,
 };
 
 constexpr SchemaKey servoSchemaKey(ServoSchemaId id) {
@@ -164,12 +166,19 @@ inline void appendServoSchemas(SchemaGraph& graph) {
                                  u64R, 0, 256);
     SchemaNode strArr = dynArray(ServoSchemaId::StringArray, "tether.servo.StringArrayV1",
                                  s128R, 0, 256);
+    // Large f64 grid for machine.servo.heatmap.build — the shared F64Array
+    // caps at 16 (per-axis vectors); a 256×256 heatmap needs ~66k cells.
+    SchemaNode f64GridArr = dynArray(ServoSchemaId::F64GridArray,
+                                     "tether.servo.F64GridArrayV1",
+                                     f64R, 0, 70000);
     graph.nodes.push_back(u8Arr);
     graph.nodes.push_back(f64Arr);
     graph.nodes.push_back(u64Arr);
     graph.nodes.push_back(strArr);
+    graph.nodes.push_back(f64GridArr);
     const auto u8ArrR = ref(u8Arr);   const auto f64ArrR = ref(f64Arr);
     const auto u64ArrR = ref(u64Arr); const auto strArrR = ref(strArr);
+    const auto f64GridArrR = ref(f64GridArr);
 
     // ---- test catalog ------------------------------------------------------
     SchemaNode testParam = structure(
@@ -549,12 +558,40 @@ inline void appendServoSchemas(SchemaGraph& graph) {
          field(3, scalarMetricArrR, "scalars", "Numeric identification metrics"),
          field(4, textMetricArrR,   "texts",   "Model names, diagnosis, recommendations")});
 
+    // Workspace performance heatmap: aggregate sealed-run samples into a
+    // 2-D grid over a coordinate plane (XY/XZ/YZ).
+    SchemaNode heatmapRequest = structure(
+        ServoSchemaId::HeatmapRequest, "tether.servo.HeatmapRequestV1",
+        "Runs + plane + metric for machine.servo.heatmap.build",
+        {field(1, u64ArrR, "run_ids",       "Run identifiers (empty = all retained)"),
+         field(2, u64R,    "plane",         "0=XY 1=XZ 2=YZ"),
+         field(3, u64R,    "metric",        "0=mean tracking error [mm] 1=max tracking error [mm] 2=achieved speed [mm/s]"),
+         field(4, f64R,    "resolution_mm", "Grid cell size [mm] (0 = default)"),
+         field(5, u64R,    "max_samples",   "Per-run sample cap (0 = default)")});
+    SchemaNode heatmapGrid = structure(
+        ServoSchemaId::HeatmapGrid, "tether.servo.HeatmapGridV1",
+        "Row-major 2-D performance grid; NaN cells had too few samples",
+        {field(1, u64R,    "plane",        "Plane used (echoes request)"),
+         field(2, u64R,    "metric",       "Metric used (echoes request)"),
+         field(3, u64R,    "rows",         "Grid rows (v axis)"),
+         field(4, u64R,    "cols",         "Grid cols (u axis)"),
+         field(5, f64R,    "min_u",        "u-axis lower bound [mm]"),
+         field(6, f64R,    "max_u",        "u-axis upper bound [mm]"),
+         field(7, f64R,    "min_v",        "v-axis lower bound [mm]"),
+         field(8, f64R,    "max_v",        "v-axis upper bound [mm]"),
+         field(9, f64GridArrR, "values",   "Row-major cell values, NaN = unsampled"),
+         field(10, u64R,   "samples_used", "Total samples aggregated"),
+         field(11, u64R,   "cells_valid",  "Cells meeting the sample threshold"),
+         field(12, u64R,   "run_count",    "Runs aggregated")});
+
     graph.nodes.push_back(chunkBytes);
     graph.nodes.push_back(runExport);
     graph.nodes.push_back(runInfo);
     graph.nodes.push_back(traceSample);
     graph.nodes.push_back(traceSampleArr);
     graph.nodes.push_back(tuneReport);
+    graph.nodes.push_back(heatmapRequest);
+    graph.nodes.push_back(heatmapGrid);
 }
 
 /**
