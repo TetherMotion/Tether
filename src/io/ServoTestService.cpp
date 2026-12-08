@@ -41,7 +41,6 @@ using io::detail::fieldScalar;
 using io::detail::getBool;
 using io::detail::getScalar;
 using io::detail::getString;
-using io::detail::nowUs;
 using io::detail::parseTagged;
 using FieldList = io::detail::FieldList;
 
@@ -52,6 +51,10 @@ std::vector<uint8_t> strBytes(std::string_view value, size_t maxLen = 500) {
     bytes.push_back(0);
     return bytes;
 }
+
+/// Upper bound on one run.export chunk payload [bytes]; keeps the tagged
+/// response comfortably below the 1 MiB IO message limit.
+constexpr size_t kMaxExportChunkBytes = 512 * 1024;
 
 // Varint reader shared by the decoders below.
 struct Reader {
@@ -598,7 +601,7 @@ void ServoTestService::setTickerHz(double hz) {
     const double dt = 1.0 / hz;
     ticker_ = std::thread([this, dt] {
         while (tickerRun_.load(std::memory_order_relaxed)) {
-            tick(dt, nowUs());
+            tick(dt, nowFn_());
             std::this_thread::sleep_for(
                 std::chrono::duration<double>(dt));
         }
@@ -640,7 +643,7 @@ bool ServoTestService::requireLease(
 
 bool ServoTestService::allowRate(const char* fnName, uint64_t minIntervalUs,
                                  io::FunctionCallResult& result) {
-    const uint64_t now = nowUs();
+    const uint64_t now = nowFn_();
     std::lock_guard<std::mutex> lk(rateMtx_);
     auto& last = lastCallUs_[fnName];
     if (last != 0 && now - last < minIntervalUs) {
@@ -657,7 +660,7 @@ void ServoTestService::journal(const char* eventType,
                                const std::string& description) {
     if (!auditJournal_) return;
     try {
-        auditJournal_->append({0, nowUs(), 0, eventType, "machine.servo",
+        auditJournal_->append({0, nowFn_(), 0, eventType, "machine.servo",
                                severity, 0, description});
     } catch (...) {
         // Journal failure must never break a control call.
@@ -776,7 +779,8 @@ io::FunctionParameter structParam(uint32_t key, const char* name,
 }
 
 io::FunctionReturn structReturn(const char* name, const char* desc,
-                                SchemaRef ref, SchemaSlot slot) {
+                                SchemaRef ref, SchemaSlot slot,
+                                uint32_t maxValueSize = 65535) {
     io::FunctionReturn r;
     r.present = true;
     r.name = name;
@@ -784,7 +788,7 @@ io::FunctionReturn structReturn(const char* name, const char* desc,
     r.type = io::ValueType::Struct;
     r.schema = ref;
     r.schemaSlot = slot;
-    r.maxValueSize = 65535;
+    r.maxValueSize = maxValueSize;
     return r;
 }
 
@@ -1103,8 +1107,12 @@ bool ServoTestService::install(Registry& registry, const SchemaCatalog& catalog)
                                          true, fieldScalar<uint64_t>(0)));
         fn.parameters.push_back(u64Param(3, "max_bytes", "Chunk byte budget",
                                          true, fieldScalar<uint64_t>(262144)));
+        // Chunk payload is capped at kMaxExportChunkBytes in the handler;
+        // the return cap leaves headroom for the tagged envelope.
         fn.returnValue = structReturn("chunk", "RunExportV1",
-                                      runExportRef, runExportSlot);
+                                      runExportRef, runExportSlot,
+                                      static_cast<uint32_t>(
+                                          kMaxExportChunkBytes + 4096));
         fn.metadata = {{"access.role", "observer"},
                        {"schema.name", "tether.servo.RunExportV1"}};
         fn.contextualCallback = bind(this, &ServoTestService::handleRunExport);
@@ -1585,7 +1593,10 @@ io::FunctionCallResult ServoTestService::handleRunExport(
         return fail("max_bytes must be u64");
 
     const size_t rowSize = sizeof(tether::servo::RunSample);
-    size_t maxRows = std::max<size_t>(1, maxBytes / rowSize);
+    // Bound the chunk so the tagged response stays well under the 1 MiB
+    // message limit regardless of the client's max_bytes request.
+    const uint64_t budget = std::min<uint64_t>(maxBytes, kMaxExportChunkBytes);
+    size_t maxRows = std::max<size_t>(1, budget / rowSize);
     maxRows = std::min<size_t>(maxRows, 8192);
     std::vector<tether::servo::RunSample> rows;
     size_t totalRows = 0;

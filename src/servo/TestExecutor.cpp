@@ -178,8 +178,19 @@ ValidationReport TestExecutor::validateLocked(const livetune::TestConfig& config
 
 std::optional<std::string> TestExecutor::arm(const livetune::TestConfig& config) {
     std::lock_guard<std::mutex> lk(mtx_);
-    if (state_ != ExecState::Idle)
-        return "executor not idle (state " + std::to_string(int(state_)) + ")";
+    // Terminal states (Completed/Aborted/Faulted) are armable — the run is
+    // sealed and nothing is in flight. Only genuinely active states block.
+    switch (state_) {
+        case ExecState::Armed:
+        case ExecState::Running:
+        case ExecState::PausedUser:
+        case ExecState::StallFrozen:
+        case ExecState::Completing:
+            return "executor not idle (state " +
+                   std::to_string(int(state_)) + ")";
+        default:
+            break;
+    }
 
     auto report = validateLocked(config);   // server-side re-validation
     if (!report.ok) {

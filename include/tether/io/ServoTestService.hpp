@@ -32,7 +32,9 @@
 #include "tether/servo/TestExecutor.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -115,6 +117,14 @@ public:
 
     /** Lease scope checked by requireLease (default "machine"). */
     void setLeaseScope(std::string scope) { leaseScope_ = std::move(scope); }
+
+    /**
+     * Override the microsecond clock used for rate limiting, audit
+     * journal timestamps and the internal ticker's tick timestamp.
+     * Defaults to steady_clock. Tests inject a fake clock so rate
+     * limits advance deterministically with simulated time.
+     */
+    void setNowFn(std::function<uint64_t()> fn) { nowFn_ = std::move(fn); }
 
     /**
      * Call when a session disconnects: finishes the active operation entry
@@ -228,6 +238,11 @@ private:
     std::atomic<bool> tickerRun_{false};
     std::thread ticker_;
     double tickerDtSec_ = 0.001;
+    std::function<uint64_t()> nowFn_ = [] {
+        return static_cast<uint64_t>(std::chrono::duration_cast<
+            std::chrono::microseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+    };
 
     /// Live-trace ring: raw RunSample rows for ring-bound streaming.
     static constexpr size_t kTraceRingBytes = 128 * 1024;

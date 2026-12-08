@@ -14,6 +14,7 @@
  */
 
 #include "tether/io/Schema.hpp"
+#include "tether/io/SchemaCatalog.hpp"
 #include "tether/io/SchemaDigest.hpp"
 
 #include <cstdint>

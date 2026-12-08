@@ -821,6 +821,7 @@ if(TARGET tether_servo)
     set(SERVO_SOURCES
         "${CMAKE_CURRENT_SOURCE_DIR}/servo/test_servo_executor.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/servo/test_servo_runstore.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/io/test_io_servo_service.cpp"
     )
     create_module_test(servo "${SERVO_SOURCES}"
         "tether_common;tether_motion_control;tether_motion_planner;tether_servo"
