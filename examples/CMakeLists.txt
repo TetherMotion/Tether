@@ -522,6 +522,13 @@ add_tether_example(ph_benchmark
     SOURCE PHBenchmark.cpp
     LIBRARIES tether_motion_planner tether_motion_geometry tether_common tether_gcode)
 
+# --- Servo Magician trajectory test-vector exporter ---
+# Emits JSON (config, tau, pos, vel) samples for every catalog TestKind;
+# consumed by TetherWebUI's trajectory.ts parity vitest.
+add_tether_example(servo_trajectory_vectors
+    SOURCE servo_trajectory_vectors.cpp
+    LIBRARIES tether_motion_planner tether_common)
+
 message(STATUS "Examples configured")
 
 # --- Klipper protocol examples ---
