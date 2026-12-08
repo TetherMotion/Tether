@@ -24,6 +24,7 @@
 #include <array>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -118,6 +119,16 @@ public:
      */
     std::vector<RunSample> traceSamples() const;
 
+    /**
+     * Optional per-sample observer invoked once per recorded RunSample
+     * from tick() — the live-trace producer hook (machine.servo.trace
+     * ring stream). The callback runs in the executor's cyclic context:
+     * it must be wait-free and non-allocating (a ring produce() qualifies).
+     * Pass {} to clear. Safe to call from any thread; takes effect on the
+     * next recorded sample.
+     */
+    void setSampleObserver(std::function<void(const RunSample&)> observer);
+
     ExecStatus status() const;
 
     // ---------------- cyclic context ----------------
@@ -181,6 +192,7 @@ private:
     /// Bounded live-trace ring fed by recordSample (machine.servo.trace).
     static constexpr size_t kTraceCapacity = 256;
     std::deque<RunSample> trace_;
+    std::function<void(const RunSample&)> sampleObserver_;
 };
 
 } // namespace tether::servo

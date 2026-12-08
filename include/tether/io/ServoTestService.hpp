@@ -23,6 +23,7 @@
 #include "tether/io/Function.hpp"
 #include "tether/io/MachineControl.hpp"
 #include "tether/io/Registry.hpp"
+#include "tether/io/RingStreamSource.hpp"
 #include "tether/io/SchemaCatalog.hpp"
 #include "tether/io/ServoProfile.hpp"
 #include "tether/motion/AxisScaling.hpp"
@@ -62,6 +63,14 @@ public:
     tether::servo::TestExecutor& executor() { return exec_; }
     const tether::servo::TestExecutor& executor() const { return exec_; }
     tether::servo::RunStore& store() { return store_; }
+
+    /**
+     * Live-trace ring source for io::Server::Config::ringSources. Rows are
+     * [u64 timestamp][varint len][raw RunSample] — the RunSample payload is
+     * byte-identical to .bin file rows (format symmetry, plan §2.8.1).
+     * Inactive (produce() short-circuits) until a session binds it.
+     */
+    io::IRingStreamSource* traceRingSource() { return &traceRing_; }
 
     /**
      * Register every machine.servo.* function + the trace signal.
@@ -198,6 +207,9 @@ private:
                                          double appliedValue = 0.0) const;
     std::vector<uint8_t> encodeTraceArray() const;
 
+    /// Push one recorded sample into the trace ring (executor observer).
+    void pushTraceRow(const tether::servo::RunSample& sample);
+
     tether::servo::IServoRig& rig_;
     tether::servo::RunStore& store_;
     tether::servo::TestExecutor exec_;
@@ -216,6 +228,10 @@ private:
     std::atomic<bool> tickerRun_{false};
     std::thread ticker_;
     double tickerDtSec_ = 0.001;
+
+    /// Live-trace ring: raw RunSample rows for ring-bound streaming.
+    static constexpr size_t kTraceRingBytes = 128 * 1024;
+    io::VarRingStreamSource<0> traceRing_{kTraceRingBytes};
 };
 
 } // namespace tether::io::servo

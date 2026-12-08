@@ -350,23 +350,6 @@ std::vector<uint8_t> encodeRunInfo(const tether::servo::RunRecord& rec,
     });
 }
 
-std::vector<uint8_t> encodeTraceSample(const tether::servo::RunSample& s) {
-    auto arr = [](const std::array<double, tether::servo::kMaxServoAxes>& v) {
-        return encodeF64Array(std::vector<double>(v.begin(), v.end()));
-    };
-    return encodeTagged({
-        {1, fieldScalar(s.timestampUs)},
-        {2, fieldScalar(s.tauSec)},
-        {3, fieldScalar(s.stallMask)},
-        {4, fieldScalar(s.freezeMask)},
-        {5, arr(s.idealPosMm)},
-        {6, arr(s.actualPosMm)},
-        {7, arr(s.actualVelMmPerSec)},
-        {8, arr(s.torquePercent)},
-        {9, arr(s.lagMm)},
-    });
-}
-
 // ---------------------------------------------------------------------------
 // Struct decoders
 // ---------------------------------------------------------------------------
@@ -747,7 +730,10 @@ io::FunctionCallResult ServoTestService::controlResult(
 namespace {
 
 constexpr uint64_t kFnBase = 0x5345525600000000ULL; // "SERV"
+constexpr uint64_t kTraceSignalId = 0x53455256000000FFULL;
 constexpr uint16_t kMaxValue = 65535;
+/// Polled machine.servo.trace payload: latest N raw RunSample rows.
+constexpr size_t kTracePolledSamples = 64;
 
 struct Ctx {
     ServoTestService* svc;
@@ -839,13 +825,13 @@ bool ServoTestService::install(Registry& registry, const SchemaCatalog& catalog)
         axesConfigureReqRef, axesConfigureResRef, validationRef,
         execStatusRef, controlResultRef, runListRef, runInfoRef,
         runExportRef, storageStatusRef, compareRequestRef,
-        compareResultRef, traceSampleArrRef;
+        compareResultRef;
     SchemaSlot capabilitiesSlot = 0, testSpecArrSlot = 0, axesResultSlot = 0,
         axesConfigureReqSlot = 0, axesConfigureResSlot = 0,
         validationSlot = 0, execStatusSlot = 0, controlResultSlot = 0,
         runListSlot = 0, runInfoSlot = 0, runExportSlot = 0,
         storageStatusSlot = 0, compareRequestSlot = 0,
-        compareResultSlot = 0, traceSampleArrSlot = 0;
+        compareResultSlot = 0;
 
     const bool schemasOk =
         refFor(ServoSchemaId::Capabilities, capabilitiesRef, capabilitiesSlot) &&
@@ -861,9 +847,16 @@ bool ServoTestService::install(Registry& registry, const SchemaCatalog& catalog)
         refFor(ServoSchemaId::RunExport, runExportRef, runExportSlot) &&
         refFor(ServoSchemaId::StorageStatus, storageStatusRef, storageStatusSlot) &&
         refFor(ServoSchemaId::CompareRequest, compareRequestRef, compareRequestSlot) &&
-        refFor(ServoSchemaId::CompareResult, compareResultRef, compareResultSlot) &&
-        refFor(ServoSchemaId::TraceSampleArray, traceSampleArrRef, traceSampleArrSlot);
+        refFor(ServoSchemaId::CompareResult, compareResultRef, compareResultSlot);
     if (!schemasOk) return false;
+
+    // Live-trace ring: one variable-length field carrying raw RunSample
+    // bytes — byte-identical to .bin rows (format symmetry, plan §2.8.1).
+    constexpr size_t kSampleBytes = sizeof(tether::servo::RunSample);
+    traceRing_.setSchema({kTraceSignalId}, {0});
+    exec_.setSampleObserver([this](const tether::servo::RunSample& s) {
+        pushTraceRow(s);
+    });
 
     uint64_t fnId = kFnBase;
     const auto nextId = [&fnId]() { return ++fnId; };
@@ -1202,20 +1195,21 @@ bool ServoTestService::install(Registry& registry, const SchemaCatalog& catalog)
         fn.contextualCallback = bind(this, &ServoTestService::handleStorageConfigure);
         if (!addFn(std::move(fn))) return false;
     }
-    // -- machine.servo.trace (live signal) -------------------------------------------
+    // -- machine.servo.trace (live signal + ring stream) --------------------
+    // Polled value: concatenated raw RunSample rows (fixed stride
+    // sizeof(RunSample), oldest → newest, capped at kTracePolledSamples).
+    // Ring-bound streams deliver one RunSample per row — identical bytes.
     {
         io::SignalEntry signal;
-        signal.id = 0x53455256000000FFULL;
+        signal.id = kTraceSignalId;
         signal.name = "machine.servo.trace";
-        signal.description = "Live servo trace: recent recorded samples (ideal vs actual)";
+        signal.description = "Live servo trace: raw RunSample rows (ideal vs actual)";
         signal.group = "machine.servo";
-        signal.valueType = io::ValueType::Array;
-        signal.elementType = io::ValueType::Struct;
-        signal.schema = traceSampleArrRef;
-        signal.schemaSlot = traceSampleArrSlot;
-        signal.maxValueSize = kMaxValue;
+        signal.valueType = io::ValueType::Binary;
+        signal.maxValueSize = static_cast<uint16_t>(
+            kTracePolledSamples * kSampleBytes);
         signal.metadata = {{"access.role", "observer"},
-                           {"schema.name", "tether.servo.TraceSampleArrayV1"}};
+                           {"schema.name", "tether.servo.RunSampleStreamV1"}};
         signal.varReadFn = [this](void* dest, size_t capacity) {
             const auto bytes = encodeTraceArray();
             if (bytes.size() > capacity) return size_t{0};
@@ -1743,15 +1737,31 @@ io::FunctionCallResult ServoTestService::handleStorageConfigure(
     return r;
 }
 
+void ServoTestService::pushTraceRow(const tether::servo::RunSample& sample) {
+    // Row: [u64 producer ts][varint len][raw RunSample] — the varint-framed
+    // field is copied verbatim by the session's VarCopy projection, so the
+    // wire field is byte-identical to the polled Binary encoding and the
+    // RunSample payload is byte-identical to .bin file rows.
+    traceRing_.produce(256, [&](io::RingRowWriter& w) {
+        w.timestamp(sample.timestampUs);
+        w.putVar(&sample, sizeof(sample));
+    });
+}
+
 std::vector<uint8_t> ServoTestService::encodeTraceArray() const {
-    // Last 64 recorded samples — keeps the polled payload under 64 KiB.
+    // Latest kTracePolledSamples recorded samples as one raw blob —
+    // fixed-stride RunSample rows, oldest → newest.
     auto samples = exec_.traceSamples();
-    if (samples.size() > 64) samples.erase(samples.begin(),
-                                           samples.end() - 64);
-    std::vector<std::vector<uint8_t>> elems;
-    elems.reserve(samples.size());
-    for (const auto& s : samples) elems.push_back(encodeTraceSample(s));
-    return encodeArray(elems);
+    if (samples.size() > kTracePolledSamples)
+        samples.erase(samples.begin(),
+                      samples.end() - kTracePolledSamples);
+    std::vector<uint8_t> out;
+    out.reserve(samples.size() * sizeof(tether::servo::RunSample));
+    for (const auto& s : samples) {
+        const auto* p = reinterpret_cast<const uint8_t*>(&s);
+        out.insert(out.end(), p, p + sizeof(s));
+    }
+    return out;
 }
 
 } // namespace tether::io::servo

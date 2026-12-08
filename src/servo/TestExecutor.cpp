@@ -368,6 +368,12 @@ std::vector<RunSample> TestExecutor::traceSamples() const {
     return {trace_.begin(), trace_.end()};
 }
 
+void TestExecutor::setSampleObserver(
+    std::function<void(const RunSample&)> observer) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    sampleObserver_ = std::move(observer);
+}
+
 ExecStatus TestExecutor::status() const {
     std::lock_guard<std::mutex> lk(mtx_);
     ExecStatus s;
@@ -549,6 +555,7 @@ void TestExecutor::recordSample(uint64_t nowUs) {
     store_.appendSample(runId_, s);
     trace_.push_back(s);
     if (trace_.size() > kTraceCapacity) trace_.pop_front();
+    if (sampleObserver_) sampleObserver_(s);
 }
 
 void TestExecutor::journal(const char* kind, const std::string& detail,
