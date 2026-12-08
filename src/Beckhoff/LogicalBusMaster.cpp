@@ -9,6 +9,7 @@
 
 #include "tether/Beckhoff/TerminalBase.hpp"
 #include "tether/ethercat/LogicalAddressManager.hpp"
+#include "tether/ethercat/SiiProcessTerminal.hpp"
 #include "tether/ethercat/Master.hpp"
 #include "tether/ethercat/PDOManager.hpp"
 #include "tether/ethercat/Slave.hpp"
@@ -19,87 +20,13 @@
 #include <atomic>
 #include <thread>
 
-using EtherCAT::Beckhoff::TerminalBase;
+using SiiProcessTerminal = tether::ethercat::SiiProcessTerminal;
 
 static const char* TAG = "LogicalBusMaster";
 
 namespace EtherCAT {
 
 namespace {
-
-/**Generic SII-driven terminal for logical-mode whole-bus exchange.
-   Unlike the device-class drivers this terminal does not interpret its
-   process image — it registers every enabled process-data SM region the
-   SII describes and programs a matching FMMU per region. */
-class GenericLogicalTerminal : public Beckhoff::TerminalBase {
-public:
-    GenericLogicalTerminal(Master& master, const DiscoveredSlave& slave)
-        : TerminalBase(master, slave,
-              Beckhoff::DeviceIdentity{
-                  slave.vendor_id.value_or(0),
-                  slave.product_code.value_or(0), 0, nullptr}) {}
-
-    Beckhoff::Result<> prepare() {
-        if (prepared_) return {};
-        fetchDiscovery();
-        if (!verifyIdentity())
-            return std::unexpected(Beckhoff::Error::WrongDevice);
-        resolveSyncManagers();
-        stageSyncManagers();
-        configureMailboxOrDeclare();
-        flushSyncManagers();
-        if (auto r = enterPreOp(); !r) return r;
-        return registerProcessData(PDO::PDOAddressMode::Logical);
-    }
-
-    /**Program one FMMU per enabled region (multi-region aware — unlike
-       the single-region TerminalBase helper) and enter SAFE-OP. */
-    Beckhoff::Result<> mapLogicalAndEnterSafeOp() {
-        auto& lam = master_->logicalAddressManagerForSlave(slave_index_);
-        if (!lam.hasSlavePDOs(slave_index_)) {
-            return std::unexpected(Beckhoff::Error::LogicalMapMissing);
-        }
-        auto& fmmu = master_->slave(slave_index_).fmmuManager();
-        auto& cfg  = fmmu.config();
-        cfg.clear();
-        cfg.slave_index = slave_index_;
-
-        /* The slave's logical window is [rx regions][tx regions] in
-           registration order — the LAM reports the base of each run.
-           Multiple regions of one direction stack consecutively.     */
-        uint32_t rx = lam.getRxPDOLogicalAddr(slave_index_);
-        for (const auto& r : sm_outputs_) {
-            if (!r.enabled || r.length == 0) continue;
-            cfg.next_logical_addr = rx;
-            if (!cfg.addOutput(r.phys_addr, r.length, r.channel))
-                return std::unexpected(Beckhoff::Error::FmmuConfigFailed);
-            rx += r.length;
-            if (!logical_addr_) logical_addr_ = lam.getRxPDOLogicalAddr(slave_index_);
-        }
-        uint32_t tx = lam.getTxPDOLogicalAddr(slave_index_);
-        for (const auto& r : sm_inputs_) {
-            if (!r.enabled || r.length == 0) continue;
-            cfg.next_logical_addr = tx;
-            if (!cfg.addInput(r.phys_addr, r.length, r.channel))
-                return std::unexpected(Beckhoff::Error::FmmuConfigFailed);
-            tx += r.length;
-            if (!logical_addr_) logical_addr_ = lam.getTxPDOLogicalAddr(slave_index_);
-        }
-        cfg.configured = true;
-        if (!fmmu.writeToSlave())
-            return std::unexpected(Beckhoff::Error::FmmuConfigFailed);
-        return enterSafeOp();
-    }
-
-    Beckhoff::Result<> requestOpPublic(int timeout_ms) {
-        return TerminalBase::requestOp(timeout_ms);
-    }
-
-    const std::vector<int>& inputEntries() const { return input_entries_; }
-    const std::vector<int>& outputEntries() const { return output_entries_; }
-    const std::vector<SmRegion>& smInputs() const { return sm_inputs_; }
-    const std::vector<SmRegion>& smOutputs() const { return sm_outputs_; }
-};
 
 DiscoveryOptions deepOptions() {
     return {
@@ -118,7 +45,7 @@ DiscoveryOptions deepOptions() {
 
 struct LogicalBusMaster::Impl {
     struct SlaveNode {
-        std::unique_ptr<GenericLogicalTerminal> terminal;
+        std::unique_ptr<SiiProcessTerminal> terminal;
         bool has_process_data = false;
     };
     std::vector<SlaveNode> nodes;
@@ -150,8 +77,8 @@ bool LogicalBusMaster::configure() {
     /* phase 1: per-slave SII/SM/mailbox/PRE-OP + logical PDO registration */
     for (size_t i = 0; i < discovered_.size(); ++i) {
         Impl::SlaveNode node;
-        auto t = std::make_unique<GenericLogicalTerminal>(master_, discovered_[i]);
-        if (auto r = t->prepare(); !r) {
+        auto t = std::make_unique<SiiProcessTerminal>(master_, discovered_[i]);
+        if (auto r = t->prepareLogical(); !r) {
             error_ = "slave " + std::to_string(i) + " prepare failed";
             return false;
         }
@@ -237,7 +164,7 @@ bool LogicalBusMaster::start(int timeout_ms) {
     bool ok = true;
     for (size_t i = 0; i < impl_->nodes.size(); ++i) {
         auto& node = impl_->nodes[i];
-        if (auto r = node.terminal->requestOpPublic(timeout_ms); !r) {
+        if (auto r = node.terminal->requestOp(timeout_ms); !r) {
             /* couplers without process data still transition cleanly —
                treat their failure as fatal too: a slave stuck in
                PRE-OP+ERROR breaks the ring forwarding guarantee */
