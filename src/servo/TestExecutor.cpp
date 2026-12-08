@@ -4,6 +4,8 @@
 
 #include "tether/servo/TestExecutor.hpp"
 
+#include "tether/servo/RunMetrics.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -550,12 +552,21 @@ void TestExecutor::sealActive(ExecEndState end, const std::string& reason) {
     if (runId_ == 0) return;
     restoreTorqueLimits();
 
-    MetricsResult m;  // seal-time metrics land with the metrics milestone
+    // Seal-time metrics: load the record (pending samples included via
+    // RunStore::get) and compute the LiveTune-derived metric set.
+    MetricsResult m;
+    if (auto rec = store_.get(runId_)) {
+        m = computeRunMetrics(*rec);
+        m.partial = m.partial || (end == ExecEndState::Interrupted);
+    } else {
+        m.partial = true;
+    }
     m.texts["endReason"] = reason;
-    if (!channels_.empty())
+    if (!channels_.empty()) {
         m.texts["finalTauSec"] = std::to_string(channels_[0].clock.tau());
-    if (end == ExecEndState::Completed) {
-        // Speed override is journaled via events; header field set by store.
+        if (!channels_.empty() && channels_[0].clock.override() != 1.0)
+            m.texts["speedOverrideFinal"] =
+                std::to_string(channels_[0].clock.override());
     }
     store_.sealRun(runId_, m, end, reason);
     state_ = (end == ExecEndState::Completed) ? ExecState::Completed

@@ -10,6 +10,7 @@ set(TETHER_SERVO_SOURCES
     ${TETHER_ROOT}/src/servo/SimRig.cpp
     ${TETHER_ROOT}/src/servo/TestExecutor.cpp
     ${TETHER_ROOT}/src/servo/RunStore.cpp
+    ${TETHER_ROOT}/src/servo/RunMetrics.cpp
 )
 
 set(TETHER_SERVO_SOURCES_FILTERED "")
