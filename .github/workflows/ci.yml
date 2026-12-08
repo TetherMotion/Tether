@@ -64,7 +64,7 @@ jobs:
           ccache \
           lld \
           mold \
-          ninja-build
+          ninja-build \
     
     - name: Cache googletest source
       uses: actions/cache@v6
@@ -199,7 +199,7 @@ jobs:
           ccache \
           lld \
           mold \
-          ninja-build
+          ninja-build \
 
     - name: Cache googletest source
       uses: actions/cache@v6
@@ -334,7 +334,7 @@ jobs:
           ccache \
           lld \
           mold \
-          ninja-build
+          ninja-build \
 
     - name: Show toolchain versions
       run: |
@@ -925,7 +925,10 @@ jobs:
           ccache \
           lld \
           mold \
-          ninja-build
+          ninja-build \
+          libboost-filesystem-dev \
+          libfmt-dev \
+          rapidjson-dev
     
     - name: Restore ccache
       uses: actions/cache@v6
