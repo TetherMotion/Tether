@@ -816,6 +816,17 @@ create_module_test(livetune_core "${LIVETUNE_CORE_SOURCES}" "${LIVETUNE_LIBS}" "
 create_module_test(livetune_machine "${LIVETUNE_MACHINE_SOURCES}" "${LIVETUNE_LIBS}" "")
 create_module_test(livetune_identification "${LIVETUNE_IDENTIFICATION_SOURCES}" "${LIVETUNE_LIBS}" "")
 
+# Servo Magician: executor state machine + run persistence
+if(TARGET tether_servo)
+    set(SERVO_SOURCES
+        "${CMAKE_CURRENT_SOURCE_DIR}/servo/test_servo_executor.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/servo/test_servo_runstore.cpp"
+    )
+    create_module_test(servo "${SERVO_SOURCES}"
+        "tether_common;tether_motion_control;tether_motion_planner;tether_servo"
+        "")
+endif()
+
 if(CIA301_TEST_SOURCES)
     create_module_test(profiles_cia301
         "${CIA301_TEST_SOURCES}"

@@ -66,6 +66,8 @@ struct TestSpec {
 struct TestConfig {
     TestKind kind = TestKind::Sinusoid;
     std::vector<uint8_t> axes;                    ///< 1..3 machine axis indices
+    std::vector<uint8_t> observeAxes;             ///< extra axes whose feedback is
+                                                  ///< recorded but never commanded
     std::array<double, 3> centerMm{0.0, 0.0, 0.0};///< geometry center (u,v,w frame)
     std::map<std::string, double> params;         ///< validated vs TestParamSpec
     double durationSec = 10.0;                    ///< sweep time for Chirp,

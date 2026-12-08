@@ -340,6 +340,7 @@ option(TETHER_BUILD_MOTION_PLANNER "Build motion planner" ON)
 option(TETHER_BUILD_KINEMATICS "Build kinematics models (robotics + printer kinematics)" ON)
 option(TETHER_BUILD_MESH "Build adaptive scattered-data meshing and interpolation" ON)
 option(TETHER_BUILD_MOTION_CONTROL "Build motion control" ON)
+option(TETHER_BUILD_SERVO "Build servo testbench (Servo Magician)" ON)
 option(TETHER_BUILD_IDENTIFICATION "Build system identification" ON)
 option(TETHER_BUILD_ETHERCAT_COMMON "Build EtherCAT common" ON)
 option(TETHER_BUILD_ETHERCAT_MASTER "Build EtherCAT master core" ON)
@@ -748,6 +749,12 @@ endif()
 # Motion Control
 if(TETHER_BUILD_MOTION_CONTROL)
     include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/components/motion_control.cmake)
+endif()
+
+# Servo testbench (Servo Magician): executor, rigs, run persistence.
+# Requires motion_planner (LiveTune trajectories) + motion_control.
+if(TETHER_BUILD_SERVO AND TETHER_BUILD_MOTION_PLANNER AND TETHER_BUILD_MOTION_CONTROL)
+    include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/components/servo.cmake)
 endif()
 
 # EtherCAT Common
