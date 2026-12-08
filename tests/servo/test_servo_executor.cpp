@@ -336,3 +336,25 @@ TEST(SimRig, CspRoundTrip) {
     // Position in mm after scaling (default 5mm/rev, 8192 cpr → 1638.4 c/mm).
     EXPECT_NEAR(fb.positionMm, 10.0, 0.5);
 }
+
+TEST(SimRig, NegativeTorqueReadsSigned) {
+    // Regression: CiA 402 0x6077 is INTEGER16 — an unsigned read turned
+    // braking torque into ~655% and falsely saturated the stall detector.
+    sim402::SimulatedCiA402Drive drive;
+    auto& axis = drive.configure(1);
+    axis.servoDynamics = true;
+    axis.controlword = 0x000F;
+
+    servo::SimRig rig(drive, 1, {motion::AxisScalingConfig{}});
+    // Axis mid-travel moving forward; command a target behind it so the
+    // PD demands sustained braking (negative) torque.
+    axis.pos = 50000;
+    axis.vel = 20000;
+    rig.writeSetpointCSP(0, 0.0, 0.0);
+    drive.advanceTo(0);
+    drive.advanceTo(20'000);  // 20 ms — still deep in the braking phase
+
+    auto fb = rig.readFeedback(0);
+    EXPECT_LT(fb.torquePercent, 0.0);
+    EXPECT_GT(fb.torquePercent, -100.0);
+}

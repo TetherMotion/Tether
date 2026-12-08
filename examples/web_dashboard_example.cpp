@@ -362,6 +362,11 @@ int main(int argc, char** argv) {
             auto& simAxis = servoDrive->configure(
                 static_cast<uint16_t>(axis + 1));
             simAxis.servoDynamics = true;
+            // Coulomb friction ≈ 2% of rated torque: negligible for normal
+            // tracking (adds ~1.5 mm steady-state lag at 5 mm/s) but lets a
+            // low torque limit genuinely stall the axis — required for the
+            // stall-freeze UX path.
+            simAxis.servoFriction = 20.0;
             simAxis.controlword = 0x000F;  // Switch on + enable operation
         }
         servoRig.emplace(*servoDrive, static_cast<size_t>(servoAxes), scaling);

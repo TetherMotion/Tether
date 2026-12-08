@@ -32,8 +32,14 @@ void putSdo16(std::vector<uint8_t>& out, int32_t v) {
 
 int32_t getSdo(const tether::io::machine::SdoTransferResult& r) {
     int64_t v = 0;
-    for (size_t i = 0; i < r.data.size() && i < 4; ++i)
+    for (size_t i = 0; i < r.data.size() && i < 8; ++i)
         v |= int64_t(r.data[i]) << (i * 8);
+    // Sign-extend sub-32-bit values: CiA 402 torque actual (0x6077) is
+    // INTEGER16 — reading it zero-extended turns negative torque into
+    // ~655% and trips the stall detector's saturation check.
+    const int bits = int(r.data.size()) * 8;
+    if (bits > 0 && bits < 32 && (v & (int64_t(1) << (bits - 1))))
+        v |= ~((int64_t(1) << bits) - 1);
     return int32_t(v);
 }
 
