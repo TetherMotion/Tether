@@ -6,6 +6,8 @@
 set(TETHER_AUTOMATION_SOURCES
     ${TETHER_ROOT}/src/automation/PosixSerial.cpp
     ${TETHER_ROOT}/src/automation/LinuxCustomBaud.cpp
+    ${TETHER_ROOT}/src/automation/profinet/Dcerpc.cpp
+    ${TETHER_ROOT}/src/automation/profinet/PnioCm.cpp
 )
 
 set(_variants "")
