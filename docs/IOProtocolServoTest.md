@@ -70,6 +70,7 @@ calls, per function) are enforced server-side; a rejection returns
 | `machine.servo.run.delete` | technician | — | — | `run_id u64` → `ControlResultV1` |
 | `machine.servo.run.pin` | operator | — | — | `run_id u64`, `pinned bool` → `ControlResultV1` |
 | `machine.servo.run.compare` | observer | — | — | `CompareRequestV1` → `CompareResultV1` |
+| `machine.servo.tune.analyze` | observer | — | — | `run_id u64`, `axis u64` → `TuneReportV1` |
 | `machine.servo.storage.get` | observer | — | — | → `StorageStatusV1` |
 | `machine.servo.storage.configure` | technician | — | — | `max_runs?`, `max_total_bytes?`, `max_age_days?` u64 → `StorageStatusV1` |
 
@@ -252,6 +253,36 @@ see `include/tether/servo/RunRecord.hpp`):
 `CompareResultV1` = `{1 metric_keys str[], 2 run_ids u64[],
 3 rows {run_id u64, values f64[]}[]}` — `values[i]` aligns with
 `metric_keys[i]`; NaN marks "metric absent for that run".
+
+### `TuneReportV1`
+
+`machine.servo.tune.analyze(run_id, axis)` runs LiveTune
+`SystemIdentifier` server-side over the run's recorded
+ideal/actual/velocity/torque series for one axis (stride-decimated to
+≤32768 samples) and returns the identification results as flat
+metric pairs — same `{key, value}` scalar/text encoding as
+`RunInfoV1.metric_scalars`/`metric_texts`.
+
+`TuneReportV1` = `{1 run_id u64, 2 axis u64, 3 scalars MetricScalarV1[],
+4 texts MetricTextV1[]}`.
+
+Scalar keys (all under `tune.`):
+
+| Prefix | Keys |
+|---|---|
+| `tune.delay.*` | `transportSec`, `confidence`, `riseTimeSec`, `settlingTimeSec`, `overshootPct`, `crossCorrelation`, `valid` (0/1) |
+| `tune.friction.*` | `coulomb`, `viscous`, `stribeckVelocity`, `rSquared`, `residualRMS`, `asymmetryRatio`, `symmetric` (0/1), `valid` (0/1) |
+| `tune.tracking.*` | `overallScore`, `stabilityScore`, `responseScore`, `accuracyScore`, `steadyStateErrorMm`, `riseTimeSec`, `settlingTimeSec`, `overshootPct`, `dampingRatio`, `naturalFrequencyHz`, `suggestedKp/Ki/Kd` |
+| `tune.dynamics.*` | `systemOrder`, `gain`, `timeConstantSec`, `naturalFrequencyHz`, `dampingRatio`, `bandwidthHz`, `phaseMarginDeg`, `gainMarginDb`, `valid` (0/1) |
+| `tune.samplesUsed` | number of decimated samples fed to the identifier |
+
+Text keys: `tune.friction.model` (best friction model name),
+`tune.tracking.advice`, `tune.tracking.issues`,
+`tune.tracking.recommendations`.
+
+Note: `torquePercent` is used as the force proxy for the friction fit
+and `tauSec` as the time base — results are diagnostic/display-only,
+not physical-unit-accurate.
 
 ## Signals
 

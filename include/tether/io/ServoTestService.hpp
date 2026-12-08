@@ -201,6 +201,9 @@ private:
     io::FunctionCallResult handleStorageConfigure(
         const std::vector<io::FunctionArgument>& args,
         const io::FunctionInvokeContext& ctx);
+    io::FunctionCallResult handleTuneAnalyze(
+        const std::vector<io::FunctionArgument>& args,
+        const io::FunctionInvokeContext& ctx);
 
     // -- helpers ----------------------------------------------------------
     bool requireRole(const io::FunctionInvokeContext& ctx,

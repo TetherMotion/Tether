@@ -54,6 +54,7 @@ enum class ServoSchemaId : uint8_t {
     TraceSample, TraceSampleArray,
     TestConfigArray,
     Sequence, SequenceArray,
+    TuneReport,
 };
 
 constexpr SchemaKey servoSchemaKey(ServoSchemaId id) {
@@ -540,11 +541,20 @@ inline void appendServoSchemas(SchemaGraph& graph) {
         ServoSchemaId::TraceSampleArray, "tether.servo.TraceSampleArrayV1",
         ref(traceSample), 0, 512);
 
+    SchemaNode tuneReport = structure(
+        ServoSchemaId::TuneReport, "tether.servo.TuneReportV1",
+        "Server-side system identification over one axis of a sealed run",
+        {field(1, u64R, "run_id",   "Run identifier"),
+         field(2, u64R, "axis",     "Machine axis index"),
+         field(3, scalarMetricArrR, "scalars", "Numeric identification metrics"),
+         field(4, textMetricArrR,   "texts",   "Model names, diagnosis, recommendations")});
+
     graph.nodes.push_back(chunkBytes);
     graph.nodes.push_back(runExport);
     graph.nodes.push_back(runInfo);
     graph.nodes.push_back(traceSample);
     graph.nodes.push_back(traceSampleArr);
+    graph.nodes.push_back(tuneReport);
 }
 
 /**

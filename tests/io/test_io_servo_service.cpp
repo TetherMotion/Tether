@@ -313,8 +313,14 @@ struct ServoFixture {
     /// Parse a tagged-struct return value into key → bytes.
     static std::map<uint32_t, std::vector<uint8_t>> fieldsOf(
         const ClientCallResult& result) {
+        return fieldsOfBytes(result.returnValue);
+    }
+
+    /// Parse tagged-struct bytes (e.g. DynamicArray elements) into key → bytes.
+    static std::map<uint32_t, std::vector<uint8_t>> fieldsOfBytes(
+        const std::vector<uint8_t>& bytes) {
         std::map<uint32_t, std::vector<uint8_t>> fields;
-        EXPECT_TRUE(parseTagged(result.returnValue, fields));
+        EXPECT_TRUE(parseTagged(bytes, fields));
         return fields;
     }
 
@@ -723,6 +729,35 @@ TEST(ServoServiceE2E, RunLifecycleExportPinDeleteCompare) {
     EXPECT_TRUE(cmpFields.count(1));  // metric keys
     EXPECT_TRUE(cmpFields.count(2));  // run ids
     EXPECT_TRUE(cmpFields.count(3));  // rows
+
+    // tune.analyze (observer) returns TuneReportV1 — flat metric pairs.
+    auto tune = f.call("machine.servo.tune.analyze",
+                       {fnArg(1, fieldScalar(runA)),
+                        fnArg(2, fieldScalar<uint64_t>(0))});
+    ASSERT_TRUE(tune.success) << tune.errorMessage;
+    const auto tuneFields = ServoFixture::fieldsOf(tune);
+    EXPECT_EQ(ServoFixture::fieldU64(tuneFields, 1), runA);
+    EXPECT_EQ(ServoFixture::fieldU64(tuneFields, 2), 0u);
+    ASSERT_TRUE(tuneFields.count(3));
+    ASSERT_TRUE(tuneFields.count(4));
+    const auto scalars = ServoFixture::parseArray(tuneFields.at(3));
+    ASSERT_FALSE(scalars.empty());
+    bool sawDelay = false, sawScore = false;
+    for (const auto& e : scalars) {
+        const auto ef = ServoFixture::fieldsOfBytes(e);
+        const auto key = ServoFixture::fieldStr(ef, 1);
+        sawDelay |= key == "tune.delay.transportSec";
+        sawScore |= key == "tune.tracking.overallScore";
+    }
+    EXPECT_TRUE(sawDelay);
+    EXPECT_TRUE(sawScore);
+    const auto texts = ServoFixture::parseArray(tuneFields.at(4));
+    bool sawModel = false;
+    for (const auto& e : texts) {
+        const auto ef = ServoFixture::fieldsOfBytes(e);
+        sawModel |= ServoFixture::fieldStr(ef, 1) == "tune.friction.model";
+    }
+    EXPECT_TRUE(sawModel);
 
     // Unpin + delete runB (technician role; no lease required).
     f.setIdentity(machine::Role::Technician);

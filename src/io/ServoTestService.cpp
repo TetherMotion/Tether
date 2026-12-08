@@ -12,6 +12,7 @@
 #include "tether/io/detail/TaggedWire.hpp"
 
 #include "tether/livetune/ServoTestCatalog.hpp"
+#include "tether/livetune/SystemIdentifier.hpp"
 #include "tether/servo/RunMetrics.hpp"
 
 #include <algorithm>
@@ -829,14 +830,14 @@ bool ServoTestService::install(Registry& registry, const SchemaCatalog& catalog)
         axesConfigureReqRef, axesConfigureResRef, validationRef,
         execStatusRef, controlResultRef, runListRef, runInfoRef,
         runExportRef, storageStatusRef, compareRequestRef,
-        compareResultRef;
+        compareResultRef, tuneReportRef;
     SchemaSlot capabilitiesSlot = 0, testSpecArrSlot = 0, sequenceArrSlot = 0,
         axesResultSlot = 0,
         axesConfigureReqSlot = 0, axesConfigureResSlot = 0,
         validationSlot = 0, execStatusSlot = 0, controlResultSlot = 0,
         runListSlot = 0, runInfoSlot = 0, runExportSlot = 0,
         storageStatusSlot = 0, compareRequestSlot = 0,
-        compareResultSlot = 0;
+        compareResultSlot = 0, tuneReportSlot = 0;
 
     const bool schemasOk =
         refFor(ServoSchemaId::Capabilities, capabilitiesRef, capabilitiesSlot) &&
@@ -853,7 +854,8 @@ bool ServoTestService::install(Registry& registry, const SchemaCatalog& catalog)
         refFor(ServoSchemaId::RunExport, runExportRef, runExportSlot) &&
         refFor(ServoSchemaId::StorageStatus, storageStatusRef, storageStatusSlot) &&
         refFor(ServoSchemaId::CompareRequest, compareRequestRef, compareRequestSlot) &&
-        refFor(ServoSchemaId::CompareResult, compareResultRef, compareResultSlot);
+        refFor(ServoSchemaId::CompareResult, compareResultRef, compareResultSlot) &&
+        refFor(ServoSchemaId::TuneReport, tuneReportRef, tuneReportSlot);
     if (!schemasOk) return false;
 
     // Live-trace ring: one variable-length field carrying raw RunSample
@@ -1217,6 +1219,24 @@ bool ServoTestService::install(Registry& registry, const SchemaCatalog& catalog)
                        {"access.danger", "machine-config"},
                        {"schema.name", "tether.servo.StorageStatusV1"}};
         fn.contextualCallback = bind(this, &ServoTestService::handleStorageConfigure);
+        if (!addFn(std::move(fn))) return false;
+    }
+    // -- machine.servo.tune.analyze -------------------------------------------------
+    {
+        io::FunctionEntry fn;
+        fn.id = nextId();
+        fn.name = "machine.servo.tune.analyze";
+        fn.description =
+            "System identification over one axis of a sealed run "
+            "(delay, friction fit, tracking assessment, dynamics)";
+        fn.group = "machine.servo";
+        fn.parameters.push_back(u64Param(1, "run_id", "Run identifier"));
+        fn.parameters.push_back(u64Param(2, "axis", "Machine axis index"));
+        fn.returnValue = structReturn("report", "TuneReportV1",
+                                      tuneReportRef, tuneReportSlot);
+        fn.metadata = {{"access.role", "observer"},
+                       {"schema.name", "tether.servo.TuneReportV1"}};
+        fn.contextualCallback = bind(this, &ServoTestService::handleTuneAnalyze);
         if (!addFn(std::move(fn))) return false;
     }
     // -- machine.servo.trace (live signal + ring stream) --------------------
@@ -1800,6 +1820,137 @@ io::FunctionCallResult ServoTestService::handleStorageConfigure(
                 " maxBytes=" + std::to_string(policy.maxTotalBytes) +
                 " maxAgeDays=" + std::to_string(policy.maxAgeDays));
     r.returnValue = encodeStorageStatusPayload(store_);
+    r.success = true;
+    r.error = io::ErrorCode::None;
+    return r;
+}
+
+io::FunctionCallResult ServoTestService::handleTuneAnalyze(
+    const std::vector<io::FunctionArgument>& args,
+    const io::FunctionInvokeContext&) {
+    io::FunctionCallResult r;
+    if (args.size() != 2) return fail("tune.analyze requires run_id + axis");
+    uint64_t runId = 0, axis = 0;
+    if (!getScalar(args[0].value, runId) || !getScalar(args[1].value, axis))
+        return fail("run_id and axis must be u64");
+    if (axis >= tether::servo::kMaxServoAxes)
+        return fail("axis out of range");
+
+    auto rec = store_.get(runId);
+    if (!rec) return fail("run not found");
+    const auto& samples = rec->samples;
+    if (samples.size() < 16) return fail("run has too few samples");
+
+    // Bound the identification input — stride-decimate long runs.
+    constexpr size_t kMaxIdSamples = 32768;
+    const size_t stride =
+        samples.size() > kMaxIdSamples ? samples.size() / kMaxIdSamples + 1 : 1;
+
+    LiveTune::SystemIdentifier ident;
+    size_t used = 0;
+    bool anyData = false;
+    for (size_t i = 0; i < samples.size(); i += stride) {
+        const auto& s = samples[i];
+        if (!std::isfinite(s.idealPosMm[axis]) ||
+            !std::isfinite(s.actualPosMm[axis]))
+            continue;
+        anyData = true;
+        LiveTune::IdentificationSample is;
+        is.timestamp = s.tauSec;
+        is.commanded = s.idealPosMm[axis];
+        is.actual = s.actualPosMm[axis];
+        is.velocity = std::isfinite(s.actualVelMmPerSec[axis])
+                          ? s.actualVelMmPerSec[axis]
+                          : 0.0;
+        is.torque = std::isfinite(s.torquePercent[axis])
+                        ? s.torquePercent[axis]
+                        : 0.0;
+        ident.addSample(is);
+        ++used;
+    }
+    if (!anyData) return fail("no position data for that axis");
+    if (ident.sampleCount() < 16) return fail("insufficient samples for identification");
+
+    tether::servo::MetricsResult m;
+    auto put = [&m](const char* k, double v) { m.scalars[k] = v; };
+    auto putS = [&m](const char* k, const std::string& v) { m.texts[k] = v; };
+
+    // ---- delay (cross-correlation on commanded vs actual) ----
+    {
+        const auto d = ident.identifyDelay();
+        put("tune.delay.transportSec", d.transportDelay);
+        put("tune.delay.confidence", d.delayConfidence);
+        put("tune.delay.riseTimeSec", d.riseTime);
+        put("tune.delay.settlingTimeSec", d.settlingTime);
+        put("tune.delay.overshootPct", d.overshoot);
+        put("tune.delay.crossCorrelation", d.crossCorrelation);
+        put("tune.delay.valid", d.isValid() ? 1.0 : 0.0);
+    }
+    // ---- friction fit (torque% is the force proxy — display-only) ----
+    {
+        const auto f = ident.identifyFriction();
+        const auto& b = f.bestModel;
+        putS("tune.friction.model", b.modelName());
+        put("tune.friction.coulomb", b.coulombForce);
+        put("tune.friction.viscous", b.viscousCoeff);
+        put("tune.friction.stribeckVelocity", b.stribeckVelocity);
+        put("tune.friction.rSquared", b.rSquared);
+        put("tune.friction.residualRMS", b.residualRMS);
+        put("tune.friction.asymmetryRatio", f.asymmetryRatio);
+        put("tune.friction.symmetric", f.isSymmetric ? 1.0 : 0.0);
+        put("tune.friction.valid", f.isValid() ? 1.0 : 0.0);
+    }
+    // ---- tracking assessment (scores + advice) ----
+    {
+        const auto t = ident.analyzeTracking();
+        put("tune.tracking.overallScore", t.overallScore);
+        put("tune.tracking.stabilityScore", t.stabilityScore);
+        put("tune.tracking.responseScore", t.responseScore);
+        put("tune.tracking.accuracyScore", t.accuracyScore);
+        put("tune.tracking.steadyStateErrorMm", t.steadyStateError);
+        put("tune.tracking.riseTimeSec", t.riseTime);
+        put("tune.tracking.settlingTimeSec", t.settlingTime);
+        put("tune.tracking.overshootPct", t.overshoot);
+        put("tune.tracking.dampingRatio", t.dampingRatio);
+        put("tune.tracking.naturalFrequencyHz", t.naturalFrequency);
+        put("tune.tracking.suggestedKp", t.suggestedKp);
+        put("tune.tracking.suggestedKi", t.suggestedKi);
+        put("tune.tracking.suggestedKd", t.suggestedKd);
+        if (!t.tuningAdvice.empty()) putS("tune.tracking.advice", t.tuningAdvice);
+        if (!t.issues.empty()) {
+            std::string joined;
+            for (const auto& s : t.issues) { if (!joined.empty()) joined += "; "; joined += s; }
+            putS("tune.tracking.issues", joined);
+        }
+        if (!t.recommendations.empty()) {
+            std::string joined;
+            for (const auto& s : t.recommendations) { if (!joined.empty()) joined += "; "; joined += s; }
+            putS("tune.tracking.recommendations", joined);
+        }
+    }
+    // ---- dynamics / frequency response ----
+    {
+        const auto d = ident.identifyDynamics();
+        put("tune.dynamics.systemOrder", static_cast<double>(d.systemOrder));
+        put("tune.dynamics.gain", d.gain);
+        put("tune.dynamics.timeConstantSec", d.timeConstant);
+        put("tune.dynamics.naturalFrequencyHz", d.naturalFrequency);
+        put("tune.dynamics.dampingRatio", d.dampingRatio);
+        put("tune.dynamics.bandwidthHz", d.bandwidthHz);
+        put("tune.dynamics.phaseMarginDeg", d.phaseMarginDeg);
+        put("tune.dynamics.gainMarginDb", d.gainMarginDb);
+        put("tune.dynamics.valid", d.isValid() ? 1.0 : 0.0);
+        put("tune.samplesUsed", static_cast<double>(used));
+    }
+
+    std::vector<std::vector<uint8_t>> scalarElems, textElems;
+    encodeMetricPairArrays(m, scalarElems, textElems);
+    r.returnValue = encodeTagged({
+        {1, fieldScalar(runId)},
+        {2, fieldScalar(axis)},
+        {3, encodeArray(scalarElems)},
+        {4, encodeArray(textElems)},
+    });
     r.success = true;
     r.error = io::ErrorCode::None;
     return r;
