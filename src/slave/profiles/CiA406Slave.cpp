@@ -430,7 +430,7 @@ void CiA406Slave::initPDOMappings() {
     // - Alarm status (0x6503:0) - 8 bits
     // - Multi-turn counter (optional for multi-turn encoders)
     
-    std::vector<uint32_t> txPdoMapping;
+    std::vector<PDO::MappingEntry> txPdoMapping;
     
     // Position (4 bytes)
     txPdoMapping.push_back(PDOMapEntry(CiA406Index::PositionValue, 0, 32));
@@ -463,7 +463,7 @@ void CiA406Slave::initPDOMappings() {
     // - Control word (0x6600:0) - 16 bits
     // - Preset value (0x6003:0) - 32 bits
     
-    std::vector<uint32_t> rxPdoMapping;
+    std::vector<PDO::MappingEntry> rxPdoMapping;
     
     // Control word (2 bytes)
     rxPdoMapping.push_back(PDOMapEntry(CiA406Index::ControlWord, 0, 16));

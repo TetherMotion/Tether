@@ -137,89 +137,108 @@ std::string pdoToString(bool is_tx,
 }
 
 // ---------------------------------------------------------------------------
-// New mapping helpers
+// Canonical mapping helpers
 // ---------------------------------------------------------------------------
+
+namespace {
+
+PDO::PDODirection directionForMappingIndex(uint16_t pdo_index) {
+    return (pdo_index >= 0x1600 && pdo_index <= 0x17FF)
+               ? PDO::PDODirection::RxPDO
+               : PDO::PDODirection::TxPDO;
+}
+
+} // namespace
 
 bool readPDOMapping(CoE::CoEManager& coe,
                     uint16_t pdo_index,
-                    std::vector<PDOMappingEntry>& out_entries,
+                    PDO::CustomMapping& out_mapping,
                     uint32_t timeout_ms)
 {
-    out_entries.clear();
+    out_mapping = PDO::CustomMapping(pdo_index, directionForMappingIndex(pdo_index));
 
-    // read count (subindex 0)
     auto count_res = coe.readU8(pdo_index, 0, {.timeout_ms = timeout_ms});
     if (!count_res.has_value()) {
         return false;
     }
-    uint8_t count = count_res.value();
+    const uint8_t count = count_res.value();
 
-    uint16_t running_offset = 0;
-    for (uint8_t si = 1; si <= count; ++si) {
-        if (si > 0xFF) {
-            // subindex is a single byte; stop if it rolls over
-            break;
-        }
-        auto entry_res = coe.readU32(pdo_index, si, {.timeout_ms = timeout_ms});
+    for (uint32_t si = 1; si <= count; ++si) {
+        auto entry_res = coe.readU32(pdo_index, static_cast<uint8_t>(si),
+                                     {.timeout_ms = timeout_ms});
         if (!entry_res.has_value()) {
-            // stop on first failure but keep what we've gathered so far
             break;
         }
-        uint32_t entry = entry_res.value();
-        uint16_t obj_idx = static_cast<uint16_t>((entry >> 16) & 0xFFFF);
-        uint8_t sub_idx = static_cast<uint8_t>((entry >> 8) & 0xFF);
-        uint8_t bits    = static_cast<uint8_t>(entry & 0xFF);
-
-        PDOMappingEntry e{};
-        e.index = obj_idx;
-        e.subindex = sub_idx;
-        e.bit_length = bits;
-        e.byte_offset = running_offset;
-        out_entries.push_back(e);
-
-        // increment by floor(bits/8) to match example behaviour
-        running_offset += static_cast<uint16_t>(bits / 8);
+        out_mapping.add(PDO::MappingEntry::fromWireValue(entry_res.value()));
     }
 
     return true;
 }
 
-std::string pdoMappingToString(bool is_tx,
-                               uint16_t pdo_index,
-                               const std::vector<PDOMappingEntry>& entries)
+bool writePDOMapping(CoE::CoEManager& coe,
+                     const PDO::CustomMapping& mapping,
+                     uint32_t timeout_ms)
+{
+    // Validate before touching the device.  An empty mapping is valid here:
+    // it is the legitimate unmapped state and is written as count=0 below.
+    if (!mapping.empty() && !mapping.validateForWrite()) {
+        return false;
+    }
+
+    const uint16_t pdo_index = mapping.pdoIndex();
+    if (!coe.writeU8(pdo_index, 0, 0, {.timeout_ms = timeout_ms}).has_value()) {
+        return false;
+    }
+    if (mapping.empty()) {
+        return true;
+    }
+    const auto& entries = mapping.entries();
+    for (size_t i = 0; i < entries.size(); ++i) {
+        if (!coe.writeU32(pdo_index, static_cast<uint8_t>(i + 1),
+                          entries[i].wireValue(), {.timeout_ms = timeout_ms}).has_value()) {
+            return false;
+        }
+    }
+    return coe.writeU8(pdo_index, 0, static_cast<uint8_t>(entries.size()),
+                       {.timeout_ms = timeout_ms}).has_value();
+}
+
+std::string pdoMappingToString(const PDO::CustomMapping& mapping)
 {
     std::string out;
     out.reserve(256);
 
-    appendf(out, "  %sPDO 0x%04X Mapping Entries:\n", is_tx ? "Tx" : "Rx", pdo_index);
-    uint16_t total_bytes = 0;
-    for (size_t i = 0; i < entries.size(); ++i) {
-        const auto& e = entries[i];
+    const bool is_tx = mapping.direction() == PDO::PDODirection::TxPDO;
+    appendf(out, "  %sPDO 0x%04X Mapping Entries:\n",
+            is_tx ? "Tx" : "Rx", mapping.pdoIndex());
+
+    const auto layout = mapping.layout();
+    for (size_t i = 0; i < layout.size(); ++i) {
+        const auto& field = layout[i];
+        const auto& entry = field.entry;
+        const char* name = entry.name();
         appendf(out,
-                "    0x%04X:%02zu → obj 0x%04X:%02u, %u bits (offset %u bytes)\n",
-                pdo_index, static_cast<unsigned>(i + 1),
-                e.index, static_cast<unsigned>(e.subindex),
-                static_cast<unsigned>(e.bit_length),
-                static_cast<unsigned>(e.byte_offset));
-        total_bytes = static_cast<uint16_t>(e.byte_offset + (e.bit_length / 8));
+                "    0x%04X:%02zu → obj 0x%04X:%02u, %u bits (bit offset %u)%s%s\n",
+                mapping.pdoIndex(), static_cast<unsigned>(i + 1),
+                entry.index, static_cast<unsigned>(entry.subindex),
+                static_cast<unsigned>(entry.bit_length),
+                static_cast<unsigned>(field.bit_offset),
+                name ? " — " : "", name ? name : "");
     }
-    appendf(out, "  Total mapped: %u bytes\n", total_bytes);
+    appendf(out, "  Total mapped: %u bits (%u bytes)\n",
+            static_cast<unsigned>(mapping.totalBits()),
+            static_cast<unsigned>(mapping.byteLength()));
     return out;
 }
 
-// ---------------------------------------------------------------------------
-// Convenience logging wrapper
-// ---------------------------------------------------------------------------
-
 void printPDOMapping(CoE::CoEManager& coe,
-                     bool is_tx,
                      uint16_t pdo_index,
                      const char* tag,
                      uint32_t timeout_ms)
 {
-    std::vector<PDOMappingEntry> entries;
-    if (readPDOMapping(coe, pdo_index, entries, timeout_ms)) {
-        TETHER_LOGI(tag, "{}", pdoMappingToString(is_tx, pdo_index, entries).c_str());
+    PDO::CustomMapping mapping;
+    if (readPDOMapping(coe, pdo_index, mapping, timeout_ms)) {
+        TETHER_LOGI(tag, "{}", pdoMappingToString(mapping).c_str());
     } else {
         TETHER_LOGW(tag, "PDO 0x{:04X} mapping read FAILED", pdo_index);
     }

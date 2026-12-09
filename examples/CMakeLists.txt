@@ -161,6 +161,12 @@ add_tether_example(synapticon_cst
 add_tether_example(synapticon_csp_2motors
     LIBRARIES tether_ethercat_master tether_cia_profiles tether_device_drivers tether_ethercat_common tether_hal tether_common tether_examples_common)
 
+# Two-motor CSP variant that authors compact 0x1600/0x1A00 contents with
+# descriptor-driven PDO::CustomMapping entries instead of using the factory
+# 19/13-byte layouts.
+add_tether_example(synapticon_csp_custom_pdo
+    LIBRARIES tether_ethercat_master tether_cia_profiles tether_device_drivers tether_ethercat_common tether_hal tether_common tether_examples_common)
+
 # Single-motor CSP sine with periodic CSV decel + brake toggled through a
 # PDO-mapped brake command (0x2004:7 remapped into RxPDO 0x1602).
 add_tether_example(synapticon_cst_dynamic_brake

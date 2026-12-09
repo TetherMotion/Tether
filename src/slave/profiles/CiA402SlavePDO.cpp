@@ -24,7 +24,7 @@ void CiA402Slave::initPDOMappings() {
     // - Modes of operation (0x6060:0) - 8 bits
     // - Digital outputs (0x60FE:1) - 32 bits (optional, for 17-byte PDO)
     
-    std::vector<uint32_t> rxPdoMapping = {
+    std::vector<PDO::MappingEntry> rxPdoMapping = {
         PDOMapEntry(CiA402Index::ControlWord, 0, 16),        // 2 bytes
         PDOMapEntry(CiA402Index::TargetPosition, 0, 32),     // 4 bytes
         PDOMapEntry(CiA402Index::TargetVelocity, 0, 32),     // 4 bytes
@@ -45,7 +45,7 @@ void CiA402Slave::initPDOMappings() {
     // - Modes of operation display (0x6061:0) - 8 bits
     // - Digital inputs (0x60FD:0) - 32 bits (optional, for 17-byte PDO)
     
-    std::vector<uint32_t> txPdoMapping = {
+    std::vector<PDO::MappingEntry> txPdoMapping = {
         PDOMapEntry(CiA402Index::StatusWord, 0, 16),              // 2 bytes
         PDOMapEntry(CiA402Index::PositionActual, 0, 32),          // 4 bytes
         PDOMapEntry(CiA402Index::VelocityActual, 0, 32),          // 4 bytes

@@ -89,6 +89,9 @@ SlaveError NonExistingSlave::assignPDOs(const SIIPDOConfig&) {
 SlaveError NonExistingSlave::registerFixedPDOs(const SIIPDOConfig&) {
     logCritical("registerFixedPDOs"); return SlaveError::SlaveNotFound;
 }
+SlaveError NonExistingSlave::configureCustomPDO(const PDO::CustomMapping&) {
+    logCritical("configureCustomPDO"); return SlaveError::SlaveNotFound;
+}
 SlaveError NonExistingSlave::configureCustomRxPDO(uint16_t, std::initializer_list<CustomPDOMappingEntry>) {
     logCritical("configureCustomRxPDO"); return SlaveError::SlaveNotFound;
 }

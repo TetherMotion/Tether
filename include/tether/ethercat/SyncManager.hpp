@@ -9,6 +9,7 @@
 #include "tether/ethercat/SMRegisters.hpp"
 #include "tether/ethercat/PDOManager.hpp"
 #include "tether/ethercat/Types.hpp"
+#include "tether/ethercat/PDOMappingWire.hpp"
 
 /**
  * @file SyncManager.hpp
@@ -182,9 +183,7 @@ namespace SyncSub {
  * @return Packed 32-bit mapping entry (index<<16 | subindex<<8 | bits)
  */
 constexpr uint32_t makeMappingEntry(uint16_t index, uint8_t subindex, uint8_t bits) {
-    return (static_cast<uint32_t>(index) << 16) |
-           (static_cast<uint32_t>(subindex) << 8) |
-            static_cast<uint32_t>(bits);
+    return PDO::encodeMappingEntryValue(index, subindex, bits);
 }
 
 /**

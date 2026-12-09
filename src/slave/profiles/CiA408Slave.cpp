@@ -581,7 +581,7 @@ void CiA408Slave::initPDOMappings() {
     // - Flow rate (0x6310:0) - 32 bits (optional)
     // - Fault code (0x6502:0) - 16 bits
     
-    std::vector<uint32_t> txPdoMapping;
+    std::vector<PDO::MappingEntry> txPdoMapping;
     
     // Status word (2 bytes)
     txPdoMapping.push_back(PDOMapEntry(CiA408Index::StatusWord, 0, 16));
@@ -625,7 +625,7 @@ void CiA408Slave::initPDOMappings() {
     // - Control word (0x6501:0) - 16 bits
     // - Command value (0x6200:0) - 16 bits
     
-    std::vector<uint32_t> rxPdoMapping;
+    std::vector<PDO::MappingEntry> rxPdoMapping;
     
     // Control word (2 bytes)
     rxPdoMapping.push_back(PDOMapEntry(CiA408Index::ControlWord, 0, 16));

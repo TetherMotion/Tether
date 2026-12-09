@@ -485,7 +485,7 @@ void CiA405Slave::initPDOMappings() {
     // - Program state (0x4002:0) - 8 bits
     // - Output area bytes (0x4200:1..n)
     
-    std::vector<uint32_t> txPdoMapping;
+    std::vector<PDO::MappingEntry> txPdoMapping;
     
     // Status word (2 bytes)
     txPdoMapping.push_back(PDOMapEntry(CiA405Index::ProgramStatus, 0, 16));
@@ -515,7 +515,7 @@ void CiA405Slave::initPDOMappings() {
     // - Control word (0x4000:0) - 16 bits
     // - Input area bytes (0x4100:1..n)
     
-    std::vector<uint32_t> rxPdoMapping;
+    std::vector<PDO::MappingEntry> rxPdoMapping;
     
     // Control word (2 bytes)
     rxPdoMapping.push_back(PDOMapEntry(CiA405Index::ProgramControl, 0, 16));

@@ -36,66 +36,31 @@ static const char* TAG = "Slave";
 // Custom PDO mapping
 // ============================================================================
 
-SlaveError Slave::configureCustomRxPDO(
-    uint16_t pdo_index,
-    std::initializer_list<CustomPDOMappingEntry> entries)
+SlaveError Slave::configureCustomPDO(const PDO::CustomMapping& mapping)
 {
-    return configureCustomTxPDO(pdo_index,
-                                std::span<const CustomPDOMappingEntry>(entries),
-                                PDO::PDODirection::RxPDO);
-}
-
-SlaveError Slave::configureCustomTxPDO(
-    uint16_t pdo_index,
-    std::initializer_list<CustomPDOMappingEntry> entries)
-{
-    return configureCustomTxPDO(pdo_index,
-                                std::span<const CustomPDOMappingEntry>(entries),
-                                PDO::PDODirection::TxPDO);
-}
-
-SlaveError Slave::configureCustomTxPDO(
-    uint16_t pdo_index,
-    std::span<const CustomPDOMappingEntry> entries,
-    PDO::PDODirection direction)
-{
-    if (entries.size() == 0) {
-        TETHER_LOGE(TAG, "configureCustomPDO: empty entry list for PDO 0x{:04X}", pdo_index);
-        return SlaveError::PDOMappingFailed;
-    }
-    if (entries.size() > 255) {
-        TETHER_LOGE(TAG, "configureCustomPDO: too many entries ({}) for PDO 0x{:04X}",
-                    entries.size(), pdo_index);
-        return SlaveError::PDOMappingFailed;
-    }
-
-    // Build field layout and compute total size
-    std::vector<CustomPDOFieldLayout> fields;
-    fields.reserve(entries.size());
-    uint16_t offset = 0;
-    bool any_unresolved = false;
-
-    for (const auto& e : entries) {
-        uint8_t sz = e.resolvedSize();
-        if (sz == 0) {
-            TETHER_LOGE(TAG, "configureCustomPDO: cannot infer size for entry 0x{:04X}:0x{:02X} ({}) — specify explicit byte size",
-                        e.entry->index, e.entry->subindex, e.entry->name ? e.entry->name : "?");
-            any_unresolved = true;
-        }
-        fields.push_back({e.entry, offset, sz});
-        offset += sz;
-    }
-    if (any_unresolved) {
-        return SlaveError::PDOMappingFailed;
-    }
-
-    uint16_t total_size = offset;
+    const uint16_t pdo_index = mapping.pdoIndex();
+    const PDO::PDODirection direction = mapping.direction();
     const char* dir_str = (direction == PDO::PDODirection::RxPDO) ? "RxPDO" : "TxPDO";
-    TETHER_LOGI(TAG, "{}: Configuring custom {} 0x{:04X}: {} entries, {} bytes",
-                logPrefix().c_str(), dir_str, pdo_index, entries.size(), total_size);
 
-    // Write SDO mapping to slave
-    auto err = sdoWriteU8(pdo_index, 0x00, 0);  // clear count
+    const auto validation = mapping.validateForWrite();
+    if (!validation) {
+        TETHER_LOGE(TAG, "{}: invalid custom {} 0x{:04X}: {}",
+                    logPrefix().c_str(), dir_str, pdo_index,
+                    validation.error.message().c_str());
+        return SlaveError::PDOMappingFailed;
+    }
+
+    const auto& entries = mapping.entries();
+    const uint16_t total_size = mapping.byteLength();
+    std::vector<PDO::FieldLayout> fields = mapping.layout();
+
+    TETHER_LOGI(TAG, "{}: Configuring custom {} 0x{:04X}: {} entries, {} bytes ({} bits)",
+                logPrefix().c_str(), dir_str, pdo_index, entries.size(),
+                total_size, mapping.totalBits());
+
+    // CiA 301 mapping replacement is atomic at the object level: clear the
+    // count, write every entry, then restore the count.
+    auto err = sdoWriteU8(pdo_index, 0x00, 0);
     if (err != SlaveError::Ok) {
         TETHER_LOGE(TAG, "Failed to clear PDO mapping count for 0x{:04X}", pdo_index);
         return err;
@@ -105,17 +70,19 @@ SlaveError Slave::configureCustomTxPDO(
     const bool dbg_pdo = (direction == PDO::PDODirection::RxPDO)
                              ? debugFlags().rxPDO
                              : debugFlags().txPDO;
-    for (const auto& e : entries) {
-        uint8_t sz = e.resolvedSize();
-        uint32_t val = encodePDOMappingValue(e.entry, sz);
-        err = sdoWriteU32(pdo_index, sub, val);
+    for (const auto& entry : entries) {
+        const uint32_t value = entry.wireValue();
+        err = sdoWriteU32(pdo_index, sub, value);
         if (err != SlaveError::Ok) {
             TETHER_LOGE(TAG, "Failed to write PDO mapping entry {} for 0x{:04X}", sub, pdo_index);
             return err;
         }
         if (dbg_pdo) {
-            TETHER_LOGI(TAG, "  {} 0x{:04X} sub {}: 0x{:08X} (idx=0x{:04X} sub=0x{:02X} {} bytes)",
-                        dir_str, pdo_index, sub, val, e.entry->index, e.entry->subindex, sz);
+            TETHER_LOGI(TAG,
+                        "  {} 0x{:04X} sub {}: 0x{:08X} (idx=0x{:04X} sub=0x{:02X} {} bits{})",
+                        dir_str, pdo_index, sub, value, entry.index, entry.subindex,
+                        entry.bit_length,
+                        entry.name() ? std::string(" ") + entry.name() : std::string());
         }
         ++sub;
     }
@@ -127,17 +94,39 @@ SlaveError Slave::configureCustomTxPDO(
     }
 
     storeCustomPDOInfo(pdo_index, direction, total_size, std::move(fields));
-
     return SlaveError::Ok;
+}
+
+SlaveError Slave::configureCustomRxPDO(
+    uint16_t pdo_index,
+    std::initializer_list<CustomPDOMappingEntry> entries)
+{
+    return configureCustomPDO(PDO::CustomMapping::rx(pdo_index, entries));
+}
+
+SlaveError Slave::configureCustomTxPDO(
+    uint16_t pdo_index,
+    std::initializer_list<CustomPDOMappingEntry> entries)
+{
+    return configureCustomPDO(PDO::CustomMapping::tx(pdo_index, entries));
+}
+
+SlaveError Slave::configureCustomTxPDO(
+    uint16_t pdo_index,
+    std::span<const CustomPDOMappingEntry> entries,
+    PDO::PDODirection direction)
+{
+    PDO::CustomMapping mapping(pdo_index, direction);
+    mapping.addRange(entries);
+    return configureCustomPDO(mapping);
 }
 
 void Slave::storeCustomPDOInfo(
     uint16_t pdo_index,
     PDO::PDODirection direction,
     uint16_t total_size,
-    std::vector<CustomPDOFieldLayout>&& fields)
+    std::vector<PDO::FieldLayout>&& fields)
 {
-    // Remove any existing entry with the same pdo_index
     for (auto it = custom_pdo_infos_.begin(); it != custom_pdo_infos_.end(); ++it) {
         if (it->pdo_index == pdo_index) {
             custom_pdo_infos_.erase(it);
@@ -167,7 +156,7 @@ SlaveError Slave::registerExistingPDO(uint16_t pdo_index,
     auto& sdo = master_->sdoManager(index_);
 
     // Read the slave's own mapping: subindex 0 = entry count, subindex n
-    // holds 0xIIIISSBB (object index : subindex : bit length).
+    // holds the canonical 0xIIIISSBB mapping-entry word.
     auto count_r = sdo.readU8(pdo_index, 0x00);
     if (!count_r.has_value()) {
         TETHER_LOGE(TAG, "{}: Failed to read {} 0x{:04X} mapping count",
@@ -181,95 +170,48 @@ SlaveError Slave::registerExistingPDO(uint16_t pdo_index,
         return SlaveError::PDOMappingFailed;
     }
 
-    // Read all mapping entries first so an uninitialized mapping (device
-    // reports a count but every entry is 0x00000000) can be reported as
-    // such instead of failing the byte-alignment check.
-    std::vector<uint32_t> raw_entries;
-    raw_entries.reserve(count);
+    PDO::CustomMapping mapping(pdo_index, direction);
     bool any_nonzero = false;
-    for (uint8_t sub = 1; sub <= count; ++sub) {
-        auto entry_r = sdo.readU32(pdo_index, sub);
+    for (uint32_t sub = 1; sub <= count; ++sub) {
+        auto entry_r = sdo.readU32(pdo_index, static_cast<uint8_t>(sub));
         if (!entry_r.has_value()) {
             TETHER_LOGE(TAG, "{}: Failed to read {} 0x{:04X} mapping entry {}",
                         logPrefix().c_str(), dir_str, pdo_index, sub);
             return SlaveError::SDOError;
         }
-        raw_entries.push_back(*entry_r);
-        any_nonzero |= (*entry_r != 0);
-    }
-    if (!any_nonzero) {
-        TETHER_LOGE(TAG, "{}: {} 0x{:04X} mapping is uninitialized/empty — "
-                    "all {} entries are 0x0000:00, 0 bits",
-                    logPrefix().c_str(), dir_str, pdo_index, count);
-        return SlaveError::PDOMappingFailed;
-    }
-
-    CustomPDOInfo info;
-    info.pdo_index = pdo_index;
-    info.direction = direction;
-    info.mapping_entry_index = -1;
-    info.owned_entries.reserve(count);
-    info.fields.reserve(count);
-
-    uint32_t bit_offset = 0;
-    for (uint8_t sub = 1; sub <= count; ++sub) {
-        const uint32_t v = raw_entries[sub - 1];
-        const uint16_t obj_idx = static_cast<uint16_t>(v >> 16);
-        const uint8_t  obj_sub = static_cast<uint8_t>((v >> 8) & 0xFF);
-        const uint8_t  bits    = static_cast<uint8_t>(v & 0xFF);
-
-        if (v == 0) {
+        const uint32_t value = *entry_r;
+        any_nonzero |= (value != 0);
+        if (value == 0) {
             TETHER_LOGE(TAG, "{}: {} 0x{:04X} entry {} is all-zeros "
                         "(0x0000:00, 0 bits) — uninitialized entry",
                         logPrefix().c_str(), dir_str, pdo_index, sub);
             return SlaveError::PDOMappingFailed;
         }
-
-        if (bits == 0 || (bits % 8) != 0 || (bit_offset % 8) != 0) {
-            TETHER_LOGE(TAG, "{}: {} 0x{:04X} entry {} (0x{:04X}:{:02X}, {} bits) "
-                        "is not byte-aligned (bit offset {}) — unsupported",
-                        logPrefix().c_str(), dir_str, pdo_index, sub,
-                        obj_idx, obj_sub, bits, bit_offset);
-            return SlaveError::PDOMappingFailed;
-        }
-
-        info.owned_entries.push_back(ObjectDictionary::ObjectDictionaryEntry{
-            .index = obj_idx,
-            .subindex = obj_sub,
-            .name = nullptr,
-            .data_type = ObjectDictionary::ObjectDictionaryDataType::OctetString,
-            .default_value = 0,
-            .unit = ObjectDictionary::Unit_None,
-            .options_enum = nullptr,
-            .min_value = 0,
-            .max_value = 0,
-            .modification_mode = ObjectDictionary::ModificationMode::ReadOnly,
-            .effective_time = ObjectDictionary::EffectiveTime::Immediately,
-            .comment = nullptr,
-        });
-        info.fields.push_back(CustomPDOFieldLayout{
-            &info.owned_entries.back(),
-            static_cast<uint16_t>(bit_offset / 8),
-            static_cast<uint8_t>(bits / 8),
-        });
-        bit_offset += bits;
+        mapping.add(PDO::MappingEntry::fromWireValue(value));
     }
-    info.total_size = static_cast<uint16_t>(bit_offset / 8);
+
+    if (!any_nonzero) {
+        TETHER_LOGE(TAG, "{}: {} 0x{:04X} mapping is uninitialized/empty",
+                    logPrefix().c_str(), dir_str, pdo_index);
+        return SlaveError::PDOMappingFailed;
+    }
+    const auto validation = mapping.validateForWrite();
+    if (!validation) {
+        TETHER_LOGE(TAG, "{}: invalid existing {} 0x{:04X}: {}",
+                    logPrefix().c_str(), dir_str, pdo_index,
+                    validation.error.message().c_str());
+        return SlaveError::PDOMappingFailed;
+    }
+
+    std::vector<PDO::FieldLayout> fields = mapping.layout();
+    const uint16_t total_size = mapping.byteLength();
 
     TETHER_LOGI(TAG, "{}: Registered existing {} 0x{:04X}: {} entries, {} bytes "
-                "(device mapping read, not rewritten)",
-                logPrefix().c_str(), dir_str, pdo_index, count, info.total_size);
+                "({} bits; device mapping read, not rewritten)",
+                logPrefix().c_str(), dir_str, pdo_index, count,
+                total_size, mapping.totalBits());
 
-    // Replace any existing info with the same PDO index.  owned_entries
-    // moves into the list without moving its heap buffer, so the
-    // fields[].entry pointers stay valid.
-    for (auto it = custom_pdo_infos_.begin(); it != custom_pdo_infos_.end(); ++it) {
-        if (it->pdo_index == pdo_index) {
-            custom_pdo_infos_.erase(it);
-            break;
-        }
-    }
-    custom_pdo_infos_.push_back(std::move(info));
+    storeCustomPDOInfo(pdo_index, direction, total_size, std::move(fields));
     return SlaveError::Ok;
 }
 
@@ -694,8 +636,10 @@ const uint8_t* Slave::customPDOFieldRaw(uint16_t pdo_index, size_t field_index) 
     for (const auto& info : custom_pdo_infos_) {
         if (info.pdo_index == pdo_index) {
             if (field_index >= info.fields.size()) return nullptr;
+            const auto& field = info.fields[field_index];
+            if (!field.byteAligned()) return nullptr;
             const uint8_t* base = customPDOData(pdo_index);
-            return base ? base + info.fields[field_index].offset : nullptr;
+            return base ? base + field.byteOffset() : nullptr;
         }
     }
     return nullptr;
@@ -707,9 +651,10 @@ const uint8_t* Slave::customPDOField(
     for (const auto& info : custom_pdo_infos_) {
         if (info.pdo_index == pdo_index) {
             for (const auto& f : info.fields) {
-                if (f.entry == entry) {
+                if (entry && f.entry.sameObject(entry->index, entry->subindex) &&
+                    f.byteAligned()) {
                     const uint8_t* base = customPDOData(pdo_index);
-                    return base ? base + f.offset : nullptr;
+                    return base ? base + f.byteOffset() : nullptr;
                 }
             }
         }

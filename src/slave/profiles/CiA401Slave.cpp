@@ -267,8 +267,8 @@ void CiA401Slave::initObjectDictionary() {
 }
 
 void CiA401Slave::initPDOMappings() {
-    std::vector<uint32_t> txPdoEntries;
-    std::vector<uint32_t> rxPdoEntries;
+    std::vector<PDO::MappingEntry> txPdoEntries;
+    std::vector<PDO::MappingEntry> rxPdoEntries;
     
     size_t offset = 0;
     

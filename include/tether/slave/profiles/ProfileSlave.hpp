@@ -21,6 +21,7 @@
 
 #pragma once
 
+#include "tether/ethercat/CustomPDOMapping.hpp"
 #include "slave/core/SlaveCore.hpp"
 #include "slave/core/SlaveTypes.hpp"
 #include "slave/mailbox/IMailboxHandler.hpp"
@@ -238,7 +239,7 @@ protected:
      * @param index PDO mapping index (0x1600-0x17FF or 0x1A00-0x1BFF)
      * @param entries PDO entries (index:subindex:bitlength)
      */
-    void registerPDOMapping(uint16_t index, const std::vector<uint32_t>& entries);
+    void registerPDOMapping(uint16_t index, const std::vector<PDO::MappingEntry>& entries);
     
     /**
      * @brief Get pointer to TxPDO data at offset
@@ -282,10 +283,8 @@ protected:
  * @param bitLength Bit length
  * @return Packed PDO mapping entry
  */
-constexpr uint32_t PDOMapEntry(uint16_t index, uint8_t subindex, uint8_t bitLength) {
-    return (static_cast<uint32_t>(index) << 16) |
-           (static_cast<uint32_t>(subindex) << 8) |
-           bitLength;
+constexpr PDO::MappingEntry PDOMapEntry(uint16_t index, uint8_t subindex, uint8_t bitLength) {
+    return PDO::MappingEntry::raw(index, subindex, bitLength);
 }
 
 }  // namespace slave

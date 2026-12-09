@@ -97,6 +97,7 @@
 #include "tether/drives/Synapticon/SynapticonPDO.hpp"
 #include "tether/ethercat/Master.hpp"
 #include "tether/ethercat/SlaveGroup.hpp"
+#include "tether/ethercat/utils/PDO.hpp"
 #include "tether/platform/Platform.hpp"
 #include "tether/profiles/cia301/CiA402Defs.hpp"
 #include "tether/profiles/cia402/60xx-Parameters.hpp"
@@ -493,33 +494,33 @@ int main(int argc, char* argv[])
     TETHER_LOGI(TAG, "Brake: manual output-voltage mode, pull={} mV "
                      "hold={} mV", brake_pull_mv, brake_hold_mv);
 
-    // ---- Remap RxPDO 0x1602 to carry 0x2004:10 Output voltage ----
-    // ETG.1000 mapping sequence: disable (sub0=0), write entries, enable.
-    // 0x20040A10 = index 0x2004, subindex 10, 16 bits.
-    // Snapshot the original 0x1602 mapping for restore on exit.
-    const uint8_t orig_map_cnt =
-        sdo.readU8(0x1602, 0, sdo_opts).value_or(0);
-    uint32_t orig_map[8] = {};
-    for (uint8_t i = 0; i < orig_map_cnt && i < 8; ++i)
-        orig_map[i] = sdo.readU32(0x1602, i + 1, sdo_opts).value_or(0);
-    {
-        bool ok = sdo.writeU8(0x1602, 0, 0, sdo_opts).has_value()
-               && sdo.writeU32(0x1602, 1, 0x20040A10, sdo_opts).has_value()
-               && sdo.writeU8(0x1602, 0, 1, sdo_opts).has_value();
-        if (!ok) {
-            TETHER_LOGE(TAG, "Failed to remap 0x1602 -> 0x2004:10 "
-                             "(brake output voltage) via SDO");
-            return 6;
-        }
-        auto cnt = sdo.readU8(0x1602, 0, sdo_opts);
-        auto ent = sdo.readU32(0x1602, 1, sdo_opts);
-        TETHER_LOGI(TAG, "RxPDO 0x1602 remapped: entry 1 = 0x2004:10 "
-                         "brake voltage (16 bit) at SM2 offset {} "
-                         "[readback: count={} entry0=0x{:08X}]",
-                    kBrakeByteOffset,
-                    cnt.has_value() ? *cnt : 0xFF,
-                    ent.has_value() ? *ent : 0xFFFFFFFFu);
+    // ---- Remap RxPDO 0x1602 to carry the brake Output voltage descriptor ----
+    // Snapshot the original mapping in the same canonical representation so
+    // shutdown can restore it without hand-packed 0xIIIISSBB constants.
+    EtherCAT::PDO::CustomMapping original_mapping;
+    const bool have_original_mapping =
+        EtherCAT::Utils::readPDOMapping(sdo, 0x1602, original_mapping,
+                                        sdo_opts.timeout_ms);
+    if (!have_original_mapping) {
+        TETHER_LOGW(TAG, "Could not read original 0x1602 mapping — restore may be impossible");
     }
+
+    const auto brake_mapping = EtherCAT::PDO::CustomMapping::rx(0x1602, {
+        EtherCAT::Drives::Registers::Synapticon::Obj2004::OutputVoltage,
+    });
+    if (!EtherCAT::Utils::writePDOMapping(sdo, brake_mapping, sdo_opts.timeout_ms)) {
+        TETHER_LOGE(TAG, "Failed to remap 0x1602 -> 0x2004:10 "
+                         "(brake output voltage) via SDO");
+        return 6;
+    }
+    auto cnt = sdo.readU8(0x1602, 0, sdo_opts);
+    auto ent = sdo.readU32(0x1602, 1, sdo_opts);
+    TETHER_LOGI(TAG, "RxPDO 0x1602 remapped: entry 1 = {} "
+                     "(16 bit) at SM2 offset {} [readback: count={} entry0=0x{:08X}]",
+                EtherCAT::Drives::Registers::Synapticon::Obj2004::OutputVoltage.name,
+                kBrakeByteOffset,
+                cnt.has_value() ? *cnt : 0xFF,
+                ent.has_value() ? *ent : 0xFFFFFFFFu);
 
     // Velocity field offsets for the controlled-shutdown CSV ramp.
     init[0].drive().setVelocityPDOFields(&RxPDO::target_velocity,
@@ -649,21 +650,15 @@ int main(int argc, char* argv[])
     // Restore the original 0x1602 mapping (best-effort — some firmware
     // only accepts PDO-map writes in PRE_OP; the mapping is not stored
     // to flash, so a drive restart also recovers it).
-    {
-        bool ok = sdo.writeU8(0x1602, 0, 0, sdo_opts).has_value();
-        for (uint8_t i = 0; ok && i < orig_map_cnt; ++i)
-            ok = sdo.writeU32(0x1602, i + 1, orig_map[i], sdo_opts)
-                     .has_value();
-        if (ok)
-            ok = sdo.writeU8(0x1602, 0, orig_map_cnt, sdo_opts)
-                     .has_value();
-        if (ok) {
-            TETHER_LOGI(TAG, "RxPDO 0x1602 mapping restored ({} entries)",
-                        orig_map_cnt);
-        } else {
-            TETHER_LOGW(TAG, "Could not restore 0x1602 mapping in OP — "
-                             "drive power-cycle restores it");
-        }
+    if (!have_original_mapping) {
+        TETHER_LOGW(TAG, "Original 0x1602 mapping was never read — not restoring it");
+    } else if (EtherCAT::Utils::writePDOMapping(sdo, original_mapping,
+                                                sdo_opts.timeout_ms)) {
+        TETHER_LOGI(TAG, "RxPDO 0x1602 mapping restored ({} entries)",
+                    original_mapping.entryCount());
+    } else {
+        TETHER_LOGW(TAG, "Could not restore 0x1602 mapping in OP — "
+                         "drive power-cycle restores it");
     }
     master.stopMotionControlLoop();
     master.clearCyclicTasks();

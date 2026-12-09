@@ -81,6 +81,8 @@
 #include <memory>
 #include <vector>
 
+#include "tether/ethercat/CustomPDOMapping.hpp"
+
 namespace EtherCAT { namespace CoE { class CoEManager; } }
 
 namespace CiA406 {
@@ -279,21 +281,6 @@ enum class PDOMappingPreset : uint8_t {
 };
 
 /**
- * @brief PDO mapping entry
- */
-struct PDOMappingEntry {
-    uint16_t index;
-    uint8_t subindex;
-    uint8_t bits;
-    
-    uint32_t toMappingValue() const {
-        return (static_cast<uint32_t>(index) << 16) |
-               (static_cast<uint32_t>(subindex) << 8) |
-               static_cast<uint32_t>(bits);
-    }
-};
-
-/**
  * @brief TxPDO (Input) data structure - Position basic
  */
 struct TxPDOBasic {
@@ -475,12 +462,11 @@ public:
     bool applyPDOMapping(PDOMappingPreset preset);
     
     /**
-     * @brief Apply custom PDO mapping
-     * @param entries Array of mapping entries
-     * @param count Number of entries
+     * @brief Apply a custom TxPDO mapping.
+     * @param mapping Canonical ordered PDO mapping entries
      * @return true if mapping was applied
      */
-    bool applyCustomPDOMapping(const PDOMappingEntry* entries, size_t count);
+    bool applyCustomPDOMapping(const EtherCAT::PDO::CustomMapping& mapping);
     
     /**
      * @brief Get current PDO mapping preset
@@ -814,6 +800,8 @@ public:
     // ========================================================================
     
 private:
+    bool writePDOMapping(const EtherCAT::PDO::CustomMapping& mapping);
+
     // Slave identification
     EtherCAT::CoE::CoEManager& m_coe;
     bool initialized_{false};
