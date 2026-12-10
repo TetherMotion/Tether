@@ -227,8 +227,9 @@ inline void RtHistogramPair::writeHistogramCsvRows(
 }
 
 inline bool RtHistogramPair::writeCsv(const std::string& path) const {
+    errno = 0;
     std::FILE* f = std::fopen(path.c_str(), "w");
-    if (!f) return false;
+    if (!f) return false;  // errno set — caller should log it
     std::fprintf(f, "metric,bucket_index,bucket_lower_ns,bucket_upper_ns,count\n");
     writeHistogramCsvRows(f, "tx_thread_jitter", tx_thread_jitter.snapshot());
     writeHistogramCsvRows(f, "tx_to_rx_delay", tx_to_rx_delay.snapshot());
