@@ -35,6 +35,7 @@
 
 #include "tether/ethercat/DebugFlags.hpp"
 #include "tether/ethercat/Types.hpp"
+#include "tether/utils/RtHistogram.hpp"
 
 #include "tether/platform/EspCompat.hpp"
 #include "tether/ethercat/PDOManager.hpp"
@@ -560,6 +561,17 @@ public:
         debug_flags_.store(flags, std::memory_order_relaxed);
     }
 
+    /**
+     * Wire the shared realtime histogram pair (owned by Master).  When
+     * non-null and enabled, the cyclic collect records each in-generation
+     * slice response's same-packet TX→RX delay (kernel RX stamp minus
+     * userspace send stamp) into tx_to_rx_delay.  Recording is
+     * allocation-free and lock-free.
+     */
+    void setRtHistograms(Tether::Utils::RtHistogramPair* h) {
+        rt_histograms_ = h;
+    }
+
 private:
     // Stall self-heal state (polled LRW path).
     uint32_t response_timeout_ms_{10};
@@ -737,6 +749,9 @@ private:
      */
     std::array<uint64_t, kMaxCyclicSlices> slice_health_{};
     bool strict_wkc_{true};
+
+    // Shared realtime histograms (owned by Master; not owned here).
+    Tether::Utils::RtHistogramPair* rt_histograms_ = nullptr;
 
     // ---- User PDO slices (cyclic thread only) ---------------------------
     struct PDOSliceRun {

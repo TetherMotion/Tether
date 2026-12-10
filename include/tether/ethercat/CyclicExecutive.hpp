@@ -35,6 +35,7 @@
 #include "tether/hal/IThreading.hpp"
 #include "tether/ethercat/CyclicTaskScheduler.hpp"  // TaskPhase
 #include "tether/ethercat/RealtimeJitterMonitor.hpp"
+#include "tether/utils/RtHistogram.hpp"
 
 namespace EtherCAT {
 
@@ -233,6 +234,14 @@ public:
     /**Enable/disable the exchange step (tasks still run).  Default: enabled. */
     void setExchangeEnabled(bool en) { exchange_enabled_.store(en, std::memory_order_release); }
 
+    /**
+     * Wire the shared realtime histogram pair (owned by Master).  When
+     * non-null and enabled, the cyclic thread records its per-cycle wake
+     * lateness (woke - deadline) into tx_thread_jitter.  Recording is
+     * allocation-free, lock-free, ~4 relaxed atomics per cycle.
+     */
+    void setRtHistograms(Tether::Utils::RtHistogramPair* h) { rt_histograms_ = h; }
+
     Stats getStats() const;
 
     /**Tasks registered for a phase (introspection/tests). */
@@ -284,6 +293,9 @@ private:
     std::atomic<uint64_t> dc_sync_errors_{0};
     std::atomic<uint64_t> dl_runtime_ns_{0};
     std::atomic<bool>     deadline_engaged_{false};
+
+    // Shared realtime histograms (owned by Master; not owned here).
+    Tether::Utils::RtHistogramPair* rt_histograms_ = nullptr;
 };
 
 } // namespace EtherCAT

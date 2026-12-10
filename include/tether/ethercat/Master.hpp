@@ -520,6 +520,30 @@ public:
     CyclicHealth cyclicHealth() const;
 
     /**
+     * @brief Shared realtime latency histogram pair (opt-in).
+     *
+     * Two log2-scaled nanosecond histograms instrumenting the cyclic fast
+     * path:
+     *   - tx_thread_jitter — cyclic-thread wake lateness per cycle
+     *     (woke − deadline), the dominant component of TX timing jitter;
+     *   - tx_to_rx_delay — same-packet send→kernel-RX-stamp round trip of
+     *     each in-generation cyclic LRW datagram.  EtherCAT slaves forward
+     *     frames in hardware, so this is an imperfect but useful proxy for
+     *     host kernel TX + NIC + RX-path latency (it includes neither the
+     *     RX thread's scheduling latency past the kernel stamp nor the
+     *     slave processing time, which is sub-µs per slave).
+     *
+     * Recording is enabled via rtHistograms().setEnabled(true) — when
+     * disabled the instrumented sites cost one atomic load each.  Export
+     * with rtHistograms().writeCsv(path) and visualize with
+     * tools/plot_rt_histograms.py.
+     */
+    Tether::Utils::RtHistogramPair& rtHistograms() { return rt_histograms_; }
+    const Tether::Utils::RtHistogramPair& rtHistograms() const {
+        return rt_histograms_;
+    }
+
+    /**
      * @brief Quiesce the wire exchange for mid-loop mapping mutation.
      *
      * Slave recovery re-registers PDO entries while a cyclic or async
@@ -1675,6 +1699,9 @@ private:
     std::unique_ptr<CyclicExecutive> cyclic_loop_;
     /**Async send-on-change loop — mutually exclusive with cyclic_loop_. */
     std::unique_ptr<AsyncCyclicLoop> async_loop_;
+
+    /**Shared realtime latency histograms — see rtHistograms(). */
+    Tether::Utils::RtHistogramPair rt_histograms_;
 
     /**
      * CPU claims held while the cyclic loop runs (CpuIsolationConfig);

@@ -532,6 +532,13 @@ bool LogicalAddressManager::cyclicCollect(const PDO::PDOMapping& mapping,
                 stats_.rtt_ns_min = r;
             if (r > stats_.rtt_ns_max) stats_.rtt_ns_max = r;
             ++stats_.rtt_samples;
+            // Opt-in same-packet TX→RX latency histogram — because the
+            // slaves forward frames in hardware, this round trip is an
+            // (imperfect) proxy for host kernel TX + NIC + RX-path latency.
+            if (rt_histograms_ &&
+                rt_histograms_->enabled.load(std::memory_order_relaxed)) {
+                rt_histograms_->tx_to_rx_delay.record(rtt);
+            }
         }
         const uint16_t exp = expected_wkc_[s];
         if (resp.wkc == 0 ||

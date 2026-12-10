@@ -119,6 +119,7 @@ Master::Master(const Config& config)
     logical_addr_mgr_->setPrefixProvider(
         [this](uint16_t i) { return slaveLogPrefix(i); });
     logical_addr_mgr_->setDebugFlags(&debug_flags_);
+    logical_addr_mgr_->setRtHistograms(&rt_histograms_);
     pdo_->setPrefixProvider(
         [this](uint16_t i) { return slaveLogPrefix(i); });
     pdo_->setLogicalAddressManager(logical_addr_mgr_.get());
@@ -371,6 +372,7 @@ PDOManager& Master::createPdoGroup(const std::vector<uint16_t>& slave_indices,
     group.lam = std::make_unique<LogicalAddressManager>(*group.transport);
     group.lam->setBaseLogicalAddress(base_logical_addr);
     group.lam->setDebugFlags(&debug_flags_);
+    group.lam->setRtHistograms(&rt_histograms_);
     group.pdo->init();
     group.lam->init();
     group.pdo->setLogicalAddressManager(group.lam.get());

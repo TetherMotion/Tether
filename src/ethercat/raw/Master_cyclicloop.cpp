@@ -281,6 +281,7 @@ bool Master::startCyclicLoop(const CyclicLoopConfig& config)
 
     cyclic_loop_ = std::make_unique<CyclicExecutive>(
         std::move(exchange_fn), std::move(dc_fn), std::move(time_fn), exec_cfg);
+    cyclic_loop_->setRtHistograms(&rt_histograms_);
 
     // Split-phase collect placement — resolved before task registration so
     // that a MotionControl collect registers BEFORE the motion callback:
