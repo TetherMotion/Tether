@@ -1,11 +1,27 @@
-# Cyclic latency histograms — measuring and diagnosing realtime jitter
+# Diagnosing cyclic realtime latency and jitter
 
-Tether can record two opt-in, allocation-free, lock-free nanosecond
-histograms that instrument the cyclic fast path (`Master::startCyclicLoop`).
-They exist to answer one question precisely when a cycle misbehaves:
+When a cyclic PDO exchange misbehaves at kilohertz rates, the decisive
+question is always:
 
 > Was the cyclic thread late, or was the packet late?
 
+This document describes how to measure and separate the two, what causes
+each, and how to mitigate.  Tether ships several complementary
+instruments for this:
+
+- **Cyclic executive stats** (`Master::getCyclicLoopStats()`,
+  `Master::cyclicHealth()`) — always-on counters: wake overshoot, cycle
+  work time, missed deadlines, wire loss, WKC errors, RTT min/avg/max.
+  First stop for any investigation; zero cost.
+- **RT latency histograms** (`Master::rtHistograms()`, opt-in) — the two
+  full distributions described below, separating thread scheduling from
+  the packet pipeline.  The main subject of this document because they
+  capture the *shape* of rare events that counters only count.
+- **The jitter report** in the examples and the wire-RTT probe at loop
+  start — coarse but immediate.
+
+The histograms are allocation-free and lock-free nanosecond distributions
+instrumenting the cyclic fast path (`Master::startCyclicLoop`).
 Recording is strictly opt-in.  When disabled, every instrumented site costs
 exactly one atomic load; there is no allocation, no locking, and no
 system-call interaction on the realtime thread in either state.
