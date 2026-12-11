@@ -30,6 +30,7 @@ extensions = [
     'breathe',
     'exhale',
     'myst_parser',
+    'sphinx.ext.mathjax',
 ]
 
 templates_path = ['_templates']
@@ -155,8 +156,10 @@ exhale_args = {
 
 # MyST configuration
 myst_enable_extensions = [
+    'amsmath',
     'colon_fence',
     'deflist',
+    'dollarmath',
     'fieldlist',
     'html_admonition',
     'html_image',

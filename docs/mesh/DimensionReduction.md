@@ -28,12 +28,12 @@ exactly one of three roles:
 
 1. **Explicit mesh coordinate.** Coordinate $q_j$ is one component of $x$.
 2. **Invariant omitted coordinate.** The function is independent of $q_j$:
-   $$f(q)=f(q')\quad\text{whenever }q,q'\text{ differ only in coordinate }j.$$
+   $f(q)=f(q')\quad\text{whenever }q,q'\text{ differ only in coordinate }j.$
    The coordinate is frozen to a canonical value in the embedding. This is
    exact, not approximate.
 3. **Marginalized omitted coordinate.** Dependence is possible. The reduced
    function is defined as the worst case
-   $$F(x)=\sup_{z\in Z} f(\operatorname{embed}(x,z)),$$
+   $F(x)=\sup_{z\in Z} f(\operatorname{embed}(x,z)),$
    where $z$ collects all marginalized coordinates and $Z$ is their box.
 
 The roles are explicit data in `ReducedSpace`; `Marginalized` is the

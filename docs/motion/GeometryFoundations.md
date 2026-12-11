@@ -155,8 +155,7 @@ $$
 
 computed by the triangular `ndu`/`ders` recurrence in
 `NurbsCurve::homogeneousDerivatives`. The $k$-th derivative of the
-homogeneous curve is $C^{w\,(k)}(u) = \sum_i N_{i,p}^{(k)}(u) w_i (P_i,
-1) = (A^{(k)}(u), w^{(k)}(u))$.
+homogeneous curve is $C^{w\,(k)}(u) = \sum_i N_{i,p}^{(k)}(u) w_i (P_i, 1) = (A^{(k)}(u), w^{(k)}(u))$.
 
 ### (G.12) De Boor on homogeneous control points
 
