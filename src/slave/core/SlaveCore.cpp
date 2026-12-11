@@ -14,6 +14,36 @@
 namespace EtherCAT {
 namespace slave {
 
+namespace {
+
+bool bitLE(const uint8_t* data, uint64_t bit) {
+    return (data[bit / 8] & static_cast<uint8_t>(1u << (bit % 8))) != 0;
+}
+
+void setBitLE(uint8_t* data, uint64_t bit, bool value) {
+    const uint8_t mask = static_cast<uint8_t>(1u << (bit % 8));
+    if (value) data[bit / 8] |= mask;
+    else       data[bit / 8] &= static_cast<uint8_t>(~mask);
+}
+
+void copyBitsLE(const uint8_t* src, uint64_t srcBit,
+                uint8_t* dst, uint64_t dstBit, uint64_t count) {
+    for (uint64_t i = 0; i < count; ++i)
+        setBitLE(dst, dstBit + i, bitLE(src, srcBit + i));
+}
+
+/**Bit length of an FMMU region.  `length` counts bytes; the region starts
+   at logicalStartBit in the first byte and ends at logicalEndBit in the
+   final byte, inclusive. */
+uint64_t fmmuBitLength(const FMMUConfig& fmmu) {
+    if (fmmu.length == 0) return 0;
+    const int bits = (int(fmmu.length) - 1) * 8 +
+                     int(fmmu.logicalEndBit) - int(fmmu.logicalStartBit) + 1;
+    return bits > 0 ? static_cast<uint64_t>(bits) : 0;
+}
+
+} // namespace
+
 // ============================================================================
 // Constructor / Destructor
 // ============================================================================
@@ -740,12 +770,42 @@ bool SlaveCore::writeProcessData(uint16_t addr, const uint8_t* data, uint16_t le
 
 bool SlaveCore::processLogicalRead(uint32_t logicalAddr, uint8_t* data, uint16_t len) {
     bool success = false;
+    const uint64_t dgStart = static_cast<uint64_t>(logicalAddr) * 8;
+    const uint64_t dgEnd = dgStart + static_cast<uint64_t>(len) * 8;
     for (const auto& fmmu : fmmus_) {
         if (!fmmu.isEnabled() || !fmmu.isReadEnabled()) continue;
-        if (!fmmu.containsLogicalAddress(logicalAddr, len)) continue;
-        
-        uint16_t physAddr = fmmu.translateToPhysical(logicalAddr);
-        if (readProcessData(physAddr, data, len)) {
+        const uint64_t regionBits = fmmuBitLength(fmmu);
+        const uint64_t fmStart = static_cast<uint64_t>(fmmu.logicalStartAddr) * 8 +
+                                 fmmu.logicalStartBit;
+        const uint64_t fmEnd = fmStart + regionBits;
+        const uint64_t first = std::max(dgStart, fmStart);
+        const uint64_t last = std::min(dgEnd, fmEnd);
+        if (first >= last) continue;
+
+        /* A bus-wide LRW datagram overlaps every slave window partially.
+           Copy only the intersection, at the slave-specific offset inside
+           the datagram — translating the datagram start as if the whole
+           datagram belonged to this FMMU lands every slave after the
+           first outside its process RAM. */
+        const uint64_t bitCount = last - first;
+        /* FMMU physical addresses are absolute ESC addresses (0x1000+)
+           while read/writeProcessData index the process-RAM array at zero.
+           Convert once here; logical/FMMU bit arithmetic itself is
+           byte-address independent. */
+        const uint64_t physBitAbs =
+            static_cast<uint64_t>(fmmu.physicalStartAddr) * 8 +
+            fmmu.physicalStartBit + (first - fmStart);
+        constexpr uint64_t kRamBitBase =
+            static_cast<uint64_t>(ESCReg::ProcessDataRAM) * 8;
+        if (physBitAbs < kRamBitBase) continue;
+        const uint64_t physBit = physBitAbs - kRamBitBase;
+        const uint64_t dataBit = first - dgStart;
+        const uint16_t physByte = static_cast<uint16_t>(physBit / 8);
+        const uint16_t byteCount = static_cast<uint16_t>(
+            (physBit % 8 + bitCount + 7) / 8);
+        std::vector<uint8_t> bytes(byteCount);
+        if (readProcessData(physByte, bytes.data(), byteCount)) {
+            copyBitsLE(bytes.data(), physBit % 8, data, dataBit, bitCount);
             success = true;
         }
     }
@@ -754,12 +814,43 @@ bool SlaveCore::processLogicalRead(uint32_t logicalAddr, uint8_t* data, uint16_t
 
 bool SlaveCore::processLogicalWrite(uint32_t logicalAddr, const uint8_t* data, uint16_t len) {
     bool success = false;
+    const uint64_t dgStart = static_cast<uint64_t>(logicalAddr) * 8;
+    const uint64_t dgEnd = dgStart + static_cast<uint64_t>(len) * 8;
     for (const auto& fmmu : fmmus_) {
         if (!fmmu.isEnabled() || !fmmu.isWriteEnabled()) continue;
-        if (!fmmu.containsLogicalAddress(logicalAddr, len)) continue;
-        
-        uint16_t physAddr = fmmu.translateToPhysical(logicalAddr);
-        if (writeProcessData(physAddr, data, len)) {
+        const uint64_t regionBits = fmmuBitLength(fmmu);
+        const uint64_t fmStart = static_cast<uint64_t>(fmmu.logicalStartAddr) * 8 +
+                                 fmmu.logicalStartBit;
+        const uint64_t fmEnd = fmStart + regionBits;
+        const uint64_t first = std::max(dgStart, fmStart);
+        const uint64_t last = std::min(dgEnd, fmEnd);
+        if (first >= last) continue;
+
+        const uint64_t bitCount = last - first;
+        /* FMMU physical addresses are absolute ESC addresses (0x1000+)
+           while read/writeProcessData index the process-RAM array at zero.
+           Convert once here; logical/FMMU bit arithmetic itself is
+           byte-address independent. */
+        const uint64_t physBitAbs =
+            static_cast<uint64_t>(fmmu.physicalStartAddr) * 8 +
+            fmmu.physicalStartBit + (first - fmStart);
+        constexpr uint64_t kRamBitBase =
+            static_cast<uint64_t>(ESCReg::ProcessDataRAM) * 8;
+        if (physBitAbs < kRamBitBase) continue;
+        const uint64_t physBit = physBitAbs - kRamBitBase;
+        const uint64_t dataBit = first - dgStart;
+        const uint16_t physByte = static_cast<uint16_t>(physBit / 8);
+        const uint16_t byteCount = static_cast<uint16_t>(
+            (physBit % 8 + bitCount + 7) / 8);
+        if (static_cast<size_t>(physByte) + byteCount > processDataRAM_.size())
+            continue;
+
+        /* Preserve unrelated bits in partially covered bytes, then let the
+           normal write path apply sync-manager/mailbox protection. */
+        std::vector<uint8_t> bytes(byteCount);
+        std::memcpy(bytes.data(), &processDataRAM_[physByte], byteCount);
+        copyBitsLE(data, dataBit, bytes.data(), physBit % 8, bitCount);
+        if (writeProcessData(physByte, bytes.data(), byteCount)) {
             success = true;
         }
     }

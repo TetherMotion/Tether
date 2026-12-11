@@ -102,7 +102,19 @@ bool LogicalBusMaster::configure() {
     /* phase 3: per-slave FMMU programming + SAFE-OP */
     for (size_t i = 0; i < impl_->nodes.size(); ++i) {
         auto& node = impl_->nodes[i];
-        if (!node.has_process_data) continue;
+        if (!node.has_process_data) {
+            /* Couplers and other forwarding-only nodes have no FMMU
+               window, but they still participate in the EtherCAT state
+               machine: PRE-OP -> OP directly is an invalid requested
+               state change on both emulated and real ESCs.  Take them
+               through SAFE-OP so the final OP request is legal. */
+            if (auto r = node.terminal->enterSafeOp(); !r) {
+                error_ = "slave " + std::to_string(i) + " SAFE-OP failed (err " +
+                         std::to_string(static_cast<int>(r.error())) + ")";
+                return false;
+            }
+            continue;
+        }
         if (auto r = node.terminal->mapLogicalAndEnterSafeOp(); !r) {
             error_ = "slave " + std::to_string(i) + " FMMU/SAFE-OP failed (err " +
                      std::to_string(static_cast<int>(r.error())) + ")";
