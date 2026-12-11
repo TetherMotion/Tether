@@ -217,6 +217,115 @@ protected:
         }
     };
 
+    /// Self-contained asynchronous session against the fixture registry.
+    /// The destructor stops and joins the worker before the transport or
+    /// session objects are torn down.
+    struct SessionHarness {
+        std::unique_ptr<MockTransport> transportOwner;
+        MockTransport* transport = nullptr;
+        std::unique_ptr<Session> session;
+        std::thread thread;
+
+        SessionHarness(Registry& registry,
+                       const std::vector<IRingStreamSource*>* sources,
+                       const std::vector<uint64_t>& entryIds,
+                       uint32_t chunk = 2,
+                       bool start = true) {
+            transportOwner = std::make_unique<MockTransport>();
+            transport = transportOwner.get();
+            auto cfg = configureStreamMsg(entryIds, /*intervalMs*/1, chunk);
+            injectV6Handshake(*transport);
+            transport->injectSlipMessage(cfg.data(), cfg.size());
+            if (start) {
+                auto startMsg = startStreamMsg();
+                transport->injectSlipMessage(startMsg.data(), startMsg.size());
+            }
+            session = std::make_unique<Session>(
+                std::move(transportOwner), registry, realNowUs, nullptr,
+                nullptr, nullptr, nullptr, nullptr, nullptr,
+                Framing::Slip, sources);
+            thread = std::thread([this] { session->run(); });
+        }
+
+        ~SessionHarness() { stop(); }
+
+        void stop() {
+            if (session) session->requestStop();
+            if (thread.joinable()) thread.join();
+        }
+    };
+
+    template <typename Pred>
+    static bool waitFor(Pred&& pred,
+                        std::chrono::milliseconds timeout =
+                            std::chrono::milliseconds(500)) {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (pred()) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return pred();
+    }
+
+    /// Drain TX packets into `seen` until pred matches one of them.  Packets
+    /// are retained even on timeout so callers can classify everything that
+    /// arrived before the expected response.
+    template <typename Pred>
+    static bool waitForTxPacket(MockTransport* transport,
+                                Pred&& pred,
+                                std::vector<std::vector<uint8_t>>& seen,
+                                std::chrono::milliseconds timeout =
+                                    std::chrono::milliseconds(500)) {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        while (std::chrono::steady_clock::now() < deadline) {
+            for (auto& packet : transport->drainTxPackets()) {
+                const bool matched = pred(packet);
+                seen.push_back(std::move(packet));
+                if (matched) return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return false;
+    }
+
+    static bool isErrorPacket(const std::vector<uint8_t>& packet,
+                              ErrorCode code) {
+        if (packet.size() < 5 ||
+            packet[0] != static_cast<uint8_t>(MessageType::Error))
+            return false;
+        BufReader r(packet.data(), packet.size());
+        r.getU8();
+        return r.getU32() == static_cast<uint32_t>(code);
+    }
+
+    static bool hasErrorPacket(
+        const std::vector<std::vector<uint8_t>>& packets, ErrorCode code) {
+        return std::any_of(packets.begin(), packets.end(), [&](const auto& p) {
+            return isErrorPacket(p, code);
+        });
+    }
+
+    static bool isPacketType(const std::vector<uint8_t>& packet,
+                             MessageType type) {
+        return !packet.empty() && packet[0] == static_cast<uint8_t>(type);
+    }
+
+    static bool hasPacketType(
+        const std::vector<std::vector<uint8_t>>& packets, MessageType type) {
+        return std::any_of(packets.begin(), packets.end(), [&](const auto& p) {
+            return isPacketType(p, type);
+        });
+    }
+
+    /// Terminal packet for a configure+start attempt: the expected
+    /// StreamNotConfigured error after a rejected configure, or the incorrect
+    /// ConfigureAck/StreamData outcome if the configure unexpectedly succeeds.
+    static bool isConfigureStartOutcome(const std::vector<uint8_t>& packet) {
+        return isErrorPacket(packet, ErrorCode::StreamNotConfigured) ||
+               isPacketType(packet, MessageType::ConfigureAck) ||
+               isPacketType(packet, MessageType::StreamData);
+    }
+
     static constexpr uint64_t kIdOther = 0x2001;
     static constexpr uint64_t kIdSdo   = 0x3001;
 
@@ -443,6 +552,68 @@ TEST_F(RingStreamTest, BusyCoveringSourceSkipsToEquivalentPoolSource) {
     };
     EXPECT_EQ(rowsFrom(tp1), std::vector<uint64_t>{1000});
     EXPECT_EQ(rowsFrom(tp2), std::vector<uint64_t>{2000});
+}
+
+TEST_F(RingStreamTest, SingleBusyCoveringSourceReturnsResourceBusy) {
+    SessionHarness first(registry_, &ringSources_, {kIdA, kIdB});
+    ASSERT_TRUE(waitFor([&] { return src_->active(); }));
+
+    // Configure and start the same stream on a second session.  The correct
+    // sequence is ResourceBusy for ConfigureStream followed by
+    // StreamNotConfigured for StartStream; an ack or data means the busy
+    // source was silently bypassed.
+    SessionHarness second(registry_, &ringSources_, {kIdA, kIdB});
+    std::vector<std::vector<uint8_t>> packets;
+    ASSERT_TRUE(waitForTxPacket(
+        second.transport,
+        [](const auto& packet) { return isConfigureStartOutcome(packet); },
+        packets));
+    EXPECT_TRUE(hasErrorPacket(packets, ErrorCode::ResourceBusy));
+    EXPECT_FALSE(hasPacketType(packets, MessageType::ConfigureAck));
+    EXPECT_FALSE(hasPacketType(packets, MessageType::StreamData));
+    EXPECT_TRUE(src_->active());
+}
+
+TEST_F(RingStreamTest, ExhaustedEquivalentPoolReturnsResourceBusy) {
+    auto src2 = makeSource();
+    ringSources_.push_back(src2.get());
+
+    SessionHarness first(registry_, &ringSources_, {kIdA, kIdB});
+    ASSERT_TRUE(waitFor([&] { return src_->active(); }));
+    SessionHarness second(registry_, &ringSources_, {kIdA, kIdB});
+    ASSERT_TRUE(waitFor([&] { return src2->active(); }));
+
+    SessionHarness third(registry_, &ringSources_, {kIdA, kIdB});
+    std::vector<std::vector<uint8_t>> packets;
+    ASSERT_TRUE(waitForTxPacket(
+        third.transport,
+        [](const auto& packet) { return isConfigureStartOutcome(packet); },
+        packets));
+    EXPECT_TRUE(hasErrorPacket(packets, ErrorCode::ResourceBusy));
+    EXPECT_FALSE(hasPacketType(packets, MessageType::ConfigureAck));
+    EXPECT_FALSE(hasPacketType(packets, MessageType::StreamData));
+    EXPECT_TRUE(src_->active());
+    EXPECT_TRUE(src2->active());
+}
+
+TEST_F(RingStreamTest, BusyCoveringSourceDoesNotBlockPollingFallback) {
+    SessionHarness ringOwner(registry_, &ringSources_, {kIdA, kIdB});
+    ASSERT_TRUE(waitFor([&] { return src_->active(); }));
+
+    // kIdOther is not covered by the busy ring source.  That ownership must
+    // not matter for an uncovered configuration: it still uses polling.
+    SessionHarness polled(registry_, &ringSources_, {kIdOther},
+                          /*chunk*/1);
+    std::vector<std::vector<uint8_t>> packets;
+    ASSERT_TRUE(waitForTxPacket(
+        polled.transport,
+        [](const auto& packet) {
+            return isPacketType(packet, MessageType::StreamData);
+        },
+        packets));
+    EXPECT_TRUE(hasPacketType(packets, MessageType::ConfigureAck));
+    EXPECT_FALSE(hasErrorPacket(packets, ErrorCode::ResourceBusy));
+    EXPECT_TRUE(src_->active());
 }
 
 TEST_F(RingStreamTest, SessionFallsBackToPollingForUncoveredEntries) {

@@ -746,6 +746,13 @@ a cyclic task pushes rows, the session drains them in bulk. Key facts:
 - The drain API is callback-based zero-copy
   (`drainRows(RowSink, maxRows)`) — row memory is ring-owned and valid
   only during the callback.
+- **Source selection/exhaustion**: sources are scanned in registration
+  order and the first compatible unowned source is bound. Overlapping
+  covering sources form an interchangeable concurrency pool — register
+  them only when either source is an acceptable producer for the shared
+  entries. `ConfigureStream` fails with `ResourceBusy` when every
+  compatible covering source is owned; it falls back to polling only
+  when no compatible source covers the configuration.
 
 Tests: `tests/io/test_io_ring_stream.cpp` (session end-to-end incl.
 variable rows + schema-fixed binding), `tests/utils/test_spsc_byte_ring.cpp`.

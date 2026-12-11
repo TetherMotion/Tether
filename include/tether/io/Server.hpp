@@ -45,9 +45,15 @@ struct ServerConfig {
 #if TETHER_IO_STREAMING_ENABLED
     /**
      * Ring-buffered stream sources (producer-driven).  A configured stream
-     * whose entries are all covered by a source's schema drains that source
-     * instead of polling entry read functions.  Sources are owned by the
-     * caller and must outlive the Server.
+     * whose entries are all covered by a source's schema drains the first
+     * available compatible source instead of polling entry read functions.
+     * Busy compatible sources are skipped, so overlapping covering sources
+     * act as an interchangeable pool for concurrent sessions; register them
+     * only when either source is an acceptable producer for the shared
+     * entries.  ConfigureStream fails with ResourceBusy when every compatible
+     * covering source is owned by another session, and falls back to polling
+     * when no compatible source covers the configuration.  Sources are owned
+     * by the caller and must outlive the Server.
      */
     std::vector<IRingStreamSource*> ringSources;
 #endif
