@@ -244,6 +244,10 @@ bool LogicalBusMaster::exchange() {
     return ok;
 }
 
+LogicalAddressManager::Stats LogicalBusMaster::exchangeStats() {
+    return master_.logicalAddressManagerForSlave(0).getStats();
+}
+
 std::span<uint8_t> LogicalBusMaster::outputImage() {
     return impl_->out_image;
 }

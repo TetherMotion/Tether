@@ -201,6 +201,7 @@ void TxFailureDiagnostics::noteWkcZero(const char* what)
 
 void TxFailureDiagnostics::noteStall(int64_t gap_ns)
 {
+    if (!stall_warn_.load(std::memory_order_relaxed)) return;
     stalls_.fetch_add(1, std::memory_order_relaxed);
     last_stall_gap_ns_.store(gap_ns, std::memory_order_relaxed);
 }
@@ -247,8 +248,8 @@ void TxFailureDiagnostics::workerMain()
         sf_pending += send_fails_.exchange(0, std::memory_order_relaxed);
         ns_pending += no_slot_.exchange(0, std::memory_order_relaxed);
         to_pending += timeouts_.exchange(0, std::memory_order_relaxed);
-        st_pending += stalls_.exchange(0, std::memory_order_relaxed);
         wk_pending += wkc_zero_.exchange(0, std::memory_order_relaxed);
+        st_pending += stalls_.exchange(0, std::memory_order_relaxed);
         const int64_t stall_gap_ns =
             last_stall_gap_ns_.load(std::memory_order_relaxed);
         const uint32_t csf =
@@ -326,7 +327,6 @@ void TxFailureDiagnostics::workerMain()
             st_pending = 0;
             last_stall_log = now;
         }
-
         // Ring-probe escalation at each multiple of the timeout streak.
         const uint32_t esc = escalate_after_.load(std::memory_order_relaxed);
         if (ct == 0) {

@@ -492,6 +492,10 @@ public:
         uint32_t stall_events{0};
         /**Frames pulled off the wire by post-stall/timeout drains. */
         uint32_t drained_frames{0};
+        /**Most recent stall gap in ns (0 = none yet). */
+        uint64_t stall_gap_ns_last{0};
+        /**Largest observed stall gap in ns. */
+        uint64_t stall_gap_ns_max{0};
         /**Currently consecutive LRW timeouts (resets on success). */
         uint32_t consecutive_timeouts{0};
         /**
@@ -526,6 +530,15 @@ public:
      */
     void setStallDetectionGapUs(uint32_t us) { stall_detect_us_ = us; }
     uint32_t stallDetectionGapUs() const { return stall_detect_us_; }
+
+    /**
+     * @brief Host-stall warning log through the tx-failure monitor
+     *        (default on).  Stall self-heal and Stats::stall_* counters
+     *        run either way — this only gates the rate-limited log line.
+     *        Off for callers that surface the stats themselves.
+     */
+    void setStallWarning(bool on);
+    bool stallWarning() const;
 
     /**
      * Consecutive-timeout count that triggers a ring probe + warning

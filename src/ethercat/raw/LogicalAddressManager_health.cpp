@@ -41,6 +41,9 @@ void LogicalAddressManager::stallCheck()
         return;
     }
     ++stats_.stall_events;
+    stats_.stall_gap_ns_last = static_cast<uint64_t>(gap);
+    if (static_cast<uint64_t>(gap) > stats_.stall_gap_ns_max)
+        stats_.stall_gap_ns_max = static_cast<uint64_t>(gap);
     // Flush the kernel RX backlog through normal routing: frames whose
     // waiters are still pending are delivered (they ARE legitimate late
     // replies), frames for dead slots drop as unrouted strays.  No waiter
@@ -86,6 +89,16 @@ void LogicalAddressManager::onExchangeTimeout(const char* what)
     // kernel-queue backlog or it confirms the ring is actually silent.
     stats_.drained_frames +=
         static_cast<uint32_t>(transport_.drainWire(64));
+}
+
+void LogicalAddressManager::setStallWarning(bool on)
+{
+    tx_diag_->setStallWarning(on);
+}
+
+bool LogicalAddressManager::stallWarning() const
+{
+    return tx_diag_ ? tx_diag_->stallWarning() : true;
 }
 
 void LogicalAddressManager::setEscalateAfterTimeouts(uint32_t n)

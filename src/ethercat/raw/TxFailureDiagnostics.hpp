@@ -105,6 +105,19 @@ public:
         escalate_after_.store(n ? n : 0, std::memory_order_relaxed);
     }
 
+    /**
+     * Host-stall warning log (default on).  When off, noteStall() drops
+     * the event entirely — stall self-heal and the manager's Stats
+     * counters are unaffected; only the rate-limited log line is
+     * suppressed.  For callers that surface stall stats themselves.
+     */
+    void setStallWarning(bool on) {
+        stall_warn_.store(on, std::memory_order_relaxed);
+    }
+    bool stallWarning() const {
+        return stall_warn_.load(std::memory_order_relaxed);
+    }
+
     /**Worker thread spawns so far — one per start(). */
     uint32_t spawns() const { return spawns_.load(std::memory_order_relaxed); }
 
@@ -132,6 +145,7 @@ private:
     std::atomic<uint32_t> consec_timeouts_{0};
 
     std::atomic<uint32_t> escalate_after_{64};
+    std::atomic<bool>     stall_warn_{true};
     std::atomic<bool>     running_{false};
     std::atomic<bool>     stop_{false};
     std::atomic<uint32_t> spawns_{0};
