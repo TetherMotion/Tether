@@ -2404,6 +2404,8 @@ int main(int argc, char** argv) {
     argparse::ArgumentParser prog("tether_io_motion_server");
     prog.add_argument("--port").default_value(std::string("4000"));
     prog.add_argument("--bind").default_value(std::string("127.0.0.1"));
+    prog.add_argument("--uds").default_value(std::string(""))
+        .help("serve on a Unix-domain socket path instead of TCP");
     prog.add_argument("--axes").default_value(std::string("4"))
         .help("number of simulated CiA402 axes (slave indices 0..N-1)");
     prog.add_argument("--clock").default_value(std::string("sim"))
@@ -2420,6 +2422,7 @@ int main(int argc, char** argv) {
     const uint16_t port = static_cast<uint16_t>(
         std::stoul(prog.get<std::string>("--port")));
     const std::string bind = prog.get<std::string>("--bind");
+    const std::string uds = prog.get<std::string>("--uds");
     const int axes = std::max(1, std::stoi(prog.get<std::string>("--axes")));
     g_realtime.store(prog.get<std::string>("--clock") == "realtime");
 
@@ -2492,16 +2495,28 @@ int main(int argc, char** argv) {
     cfg.schemaCatalog = &catalog;
     cfg.maxClients = 16;
 
-    Server server(registry,
-                  std::make_unique<TcpTransportServer>(port, bind), cfg);
+    std::unique_ptr<ITransportServer> listener;
+    if (!uds.empty())
+        listener = std::make_unique<UnixTransportServer>(uds);
+    else
+        listener = std::make_unique<TcpTransportServer>(port, bind);
+    Server server(registry, std::move(listener), cfg);
     if (!server.start()) {
-        std::fprintf(stderr, "listen %s:%u failed\n", bind.c_str(), port);
+        std::fprintf(stderr, "listen %s failed\n",
+                     uds.empty() ? (bind + ":" + std::to_string(port)).c_str()
+                                 : uds.c_str());
         return 1;
     }
-    std::printf("tether_io_motion_server: SLIP/TCP on %s:%u — %d CiA402 "
-                "axes, %u params, %zu schema slots\n",
-                bind.c_str(), port, axes, registry.paramCount(),
-                catalog.size());
+    if (uds.empty())
+        std::printf("tether_io_motion_server: SLIP/TCP on %s:%u — %d CiA402 "
+                    "axes, %u params, %zu schema slots\n",
+                    bind.c_str(), port, axes, registry.paramCount(),
+                    catalog.size());
+    else
+        std::printf("tether_io_motion_server: SLIP/UDS on %s — %d CiA402 "
+                    "axes, %u params, %zu schema slots\n",
+                    uds.c_str(), axes, registry.paramCount(),
+                    catalog.size());
 
     // Advance the simulated drives at ~1 kHz so dynamics integrate
     // continuously between client polls. In realtime mode the NCI
