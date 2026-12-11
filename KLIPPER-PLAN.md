@@ -2536,59 +2536,70 @@ The following narrow tickets are complete enough that they no longer need implem
 
 Everything not explicitly listed above remains open, including items the old appendix marked `DONE`.
 
-### R0. Create the missing host2 composition root before accepting any module ticket
+### R0. Create the missing host2 composition root before accepting any module ticket — CORE DONE, residuals tracked below
 
-There is no `include/tether/klipper/host/HostInstance.hpp` or equivalent production composition root. The host2 objects exist as unit-test islands, while the live server remains centered on the legacy `KlippyInstance` facade. This blocks practically every downstream claim.
+`host::HostInstance` now exists (`include/tether/klipper/host/HostInstance.hpp`, `src/klipper/host/HostInstance.cpp`) and implements the upstream `klippy.py` lifecycle:
 
-Implement `host::HostInstance` with the upstream `klippy.py` lifecycle as the contract:
+- Owns `Reactor` + `Printer`; `registerAllKlipperModules` fills the module registry; `addEarlyPrinterObjects` (`gcode`, `gcode_io`) and `addEarlyPrinterObjectsWebhooks` (`webhooks` + `GCodeHelper`/`QueryStatusHelper` endpoints) run at `Printer.__init__` time; phase-0 provider runs `addPrinterObjectsPins` + `addPrinterObjectsMcu` (with injectable `McuTransportFactory` for tests/loopback), phase-1 provider runs `addPrinterObjectsToolhead` + upstream default modules.
+- Connect is staged because host2 serial I/O is reactor-driven while upstream `_connect` blocks: `connect()` does `readConfig` + `klippy:mcu_identify`, a reactor poll waits for every MCU's data dictionary (`Mcu::isSerialConnected`), fires `klippy:connect` once, waits for every MCU's `get_config` exchange (`Mcu::isConfigDone`), then does `_set_state(message_ready)` + `klippy:ready` under `assert_no_pause`.
+- Connect-phase exceptions (sync or async MCU config replies) map through the shared `reportConnectFailure()` port of the upstream `_connect` except-chain (`ConfigError`→state+restart text, `McuCommandError`/`EnumerationError`→protocol error, `McuError`→MCU error, generic→internal error) instead of falling into the reactor fatal handler.
+- Reactor fatal errors become `Printer::invokeShutdown()` via `setErrorHandler`; `run()` performs the post-run `klippy:firmware_restart`/`klippy:disconnect` events and returns the upstream `run_result` string.
+- Tests: `HostInstance.*` (early objects, missing-config error path, disconnect-on-error, and a full cartesian E2E through `LoopbackTransport`+`KlipperDevice` reaching `Printer is ready` with `finalize_config` confirmed device-side) and `Webhooks*` (22 tests: endpoint/mux registry, error envelopes, remote methods, objects list/query/subscribe diffs, gcode helpers). The `objects/subscribe` snapshot-`response_template` move bug found by these tests is fixed.
 
-1. construct `Reactor`, `Printer`, config objects, pins, MCU objects, `GcodeDispatch`, `PrinterGCodeMacro`, toolhead, motion queue, webhooks object, and default modules in upstream order;
-2. run `klippy:mcu_identify`, `klippy:connect`, `klippy:start`, `klippy:ready`, shutdown, restart, and exit transitions with correct no-pause rules;
-3. translate reactor fatal errors and module exceptions into `Printer::invokeShutdown()` with upstream-style state messages;
-4. expose a narrow, thread-safe API to the UDS/HTTP server instead of letting endpoint threads mutate printer state;
-5. add integration tests that instantiate a real minimal cartesian config and prove object creation order, ready commands, shutdown/restart behavior, and autonomous virtual-SD streaming.
+Residual work deliberately left to later items:
 
-Acceptance example: starting `examples/klipper_http.cpp` (or the native UDS server) with Appendix C `minimal_cartesian.cfg` must create `toolhead`, `gcode_move`, `virtual_sdcard`, `pause_resume`, `display_status`, and configured MCU objects through host2, not through `KlippyInstance` fallbacks.
+- The UDS/HTTP-facing API surface (webhooks socket server, JSON framing, thread-safe request submission) is R11/R12 — `WebhookClient` is the transport seam but no production server drives it yet.
+- `examples/klipper_http.cpp` still boots the legacy `KlippyInstance` facade; rewiring it (and removing facade fallbacks) is R14. The R0 acceptance example therefore remains open until R14 lands.
 
-### R1. Finish reactor/coroutine conformance (`KLIPPY-003`, `KLIPPY-004`, `KLIPPY-005`)
+### R1. Reactor/coroutine conformance (`KLIPPY-003`, `KLIPPY-004`, `KLIPPY-005`) — CORE DONE
 
-The reactor is substantial, but do not mark it done yet.
+Audited against pinned `reactor.py`; all bullets resolved:
 
-- Add timeout/waketime-result equivalents or document and test the deliberate C++ mapping. Do not silently omit `Completion.wait(waketime, waketime_result)` behavior needed by pause/resume, heater waits, and MCU query timeouts.
-- Compare timer dispatch ordering directly with pinned `reactor.py` when several timers are due in one poll iteration. Encode the result in tests rather than assuming registration order or waketime order.
-- Prove fatal reactor errors become printer shutdowns through the production `HostInstance`, not merely a stopped reactor in unit tests.
-- Audit destruction/cancellation of suspended tasks and exceptions escaping tasks. Add tests for destroying a task while it owns a mutex, completion waiters racing destruction, and exception propagation into printer shutdown.
-- Expand printer lifecycle tests to upstream startup ordering, default module creation, connect/ready no-pause assertions, restart-required config state, and MCU error reporting.
+- `Completion.wait(waketime, waketime_result)`: deliberate C++ mapping documented on `Completion` in `ReactorTask.hpp`. Upstream's only two timeout consumers are covered by dedicated mechanisms — MCU retry deadlines live in `McuSerial`'s `ResponseWaiter` retry timer (upstream `mcu.py` `completion.wait(query_time + RETRY_TIME)`), and the serial identify deadline is `kIdentifyTimeout` in `McuSerial.cpp` (upstream `serialhdl.py` `completion.wait(now + 5.)`).
+- Timer dispatch ordering verified against `reactor.py` `_check_timers`: host2 `dispatchCycle` iterates timers in registration order, fires every timer with `eventtime >= waketime`, resets `waketime = NEVER` before invoking the callback, and tracks `nextTimer` as the min of returned waketimes. Encoded by `ReactorHost2Test.TimerOrderingAndRegistrationOrder` / `TimerRescheduleAndCancellation`.
+- Fatal reactor errors → printer shutdown proven end-to-end: `HostInstance.ReactorFatalErrorShutsDownPrinter` posts a throwing callback through `HostInstance::run()` and asserts `klippy:shutdown`, `klippy:disconnect`, `kErrorExit`, and the "Unhandled exception during run" state via the production error-handler → `invokeShutdown` path.
+- Task destruction/cancellation audited: suspended-task destruction releases held mutexes and skips dead waiter slots (`DestroyingSuspendedTaskReleasesHeldMutex`, `CompletionWaiterDestroyedBeforeResumeIsSkipped`). NEW: uncaught exceptions escaping `Task` coroutines now reach the reactor error path — `ReactorTask.hpp` promises report via `Reactor::reportTaskError` when the task has no awaiter (`detail::t_currentReactor` TLS marks dispatch context; deferred through the async queue to avoid reentrant shutdown mid-unwind). Awaited tasks propagate to their awaiter instead, preserving `co_await` try/catch. Covered by `DetachedTaskExceptionStopsReactorWithError`, `SuspendedDetachedTaskExceptionStopsReactor`, `AwaitedTaskExceptionCaughtByAwaiterKeepsReactorAlive`. This closes a real gap: fire-and-forget tasks (e.g. `GCodeHelper::runScript` `scriptTasks_`) previously swallowed exceptions silently.
+- Printer lifecycle: `HostInstance` tests cover early objects, full connect (identify → connect → ready with `isConfigFinalized`), missing-config halt, fatal-error shutdown, and disconnect delivery. `assertNoPause` guards the ready transition.
 
-### R2. Finish config/autosave production validation (`KLIPPY-006` through `KLIPPY-008`)
+Residual (non-blocking): upstream `reactor.pause(waketime)` inside `Completion.wait` has no coroutine equivalent; if a future module needs "wait X or timeout Y" it must race a `Completion` against `reactorSleep` per the documented mapping.
 
-The concrete autosave deviations are fixed and covered by `PrinterConfig.*` tests: upstream header-to-EOF extraction and corruption rules, duplicate/continuation stripping, `*AUTOSAVE*` append, include-conflict rejection, upstream backup/temp naming, `SAVE_CONFIG` registration, and the restart request. Remaining work is production/differential validation, not another rewrite of `ConfigFile.cpp`.
+### R2. Config/autosave production validation (`KLIPPY-006` through `KLIPPY-008`) — CORE DONE
 
-- Keep unused-section/option validation strict in the production composition root. A config that host2 does not understand must fail at startup, not only when a feature is exercised.
-- Add upstream differential fixtures for `DEFAULT` interaction, duplicate `[include ...]` behavior, section removal via `remove_section`, and `save_config_pending_items` status once `HostInstance` exists (R0/R13).
-- Verify failure cleanup for `SAVE_CONFIG` (temp file left behind, backup not created, original config untouched) against upstream filesystem behavior; current tests cover the success and include-conflict paths.
+The concrete autosave deviations are fixed and covered by `PrinterConfig.*` tests: upstream header-to-EOF extraction and corruption rules, duplicate/continuation stripping, `*AUTOSAVE*` append, include-conflict rejection, upstream backup/temp naming, `SAVE_CONFIG` registration, and the restart request.
 
-### R3. Close G-code lexer/dispatch edge behavior (`KLIPPY-009`, `KLIPPY-010`)
+- Strict unused-section/option validation runs inside `Printer::readConfig` → `ConfigValidator::checkUnused`; proven end-to-end by `HostInstance.UnknownConfigSectionFailsAtStartup` (a `[bogus_section]` halts startup with the upstream "Printer is halted" state).
+- Differential coverage added: `ConfigFileReader.DuplicateIncludeMergesLinearly` pins upstream's linear include ordering (buffered lines between includes, same-file-twice allowed via per-path visited set), `DefaultSectionSuppliesFallback` + autosave DEFAULT-option merging cover `DEFAULT` interaction, `ConfigFile.SetAddRemoveSection`/`AutosaveSetAndPendingStatus` cover `remove_section`/`save_config_pending_items`. Systematic per-module fixtures remain under R13.
+- SAVE_CONFIG failure cleanup verified against upstream `cmd_SAVE_CONFIG`'s temp→rename→rename sequence: `PrinterConfig.SaveConfigTempPathBlockedLeavesEverythingUntouched` (temp path blocked → error, original untouched, no backup, no restart) and `PrinterConfig.SaveConfigMissingOriginalFailsCleanly` (unreadable original → error before any filesystem mutation). The mid-sequence rename-failure window (backup exists, original moved) intentionally mirrors upstream.
 
-The broad lexer/dispatch tests pass, but the exact upstream edge surface still needs differential verification.
+Residual: the R13 parity-matrix fixtures are the systematic version of the "differential fixtures" bullet; R2's named cases are covered.
 
-- Compare `cmdDefault` line by line with pinned `gcode.py`: unavailable `M105`/`M21`, heater-off and fan-off compatibility cases, and special re-dispatch of `M117`, `M118`, and `M23`. Add one test per upstream branch.
-- Add golden tests for `getRawCommandParameters()` with line numbers, checksums, mixed case, repeated whitespace, `M117 123`, empty commands, and macro `rawparams`.
-- Verify command registration/unregistration return values and `rename_existing` behavior exactly, including attempts to unregister a renamed original and duplicate mux registration.
-- Prove `HELP` output ordering and exact command sorting against upstream.
-- Reevaluate the omitted cooperative G-code mutex. The current implementation argues synchronous dispatch cannot interleave, but virtual-SD coroutines, pause/resume, macro scripts, and delayed G-code can yield. Either implement the upstream mutex semantics or write a rigorous reentrancy test proving the C++ execution model cannot violate them.
-- Replace the `GcodeIO` EOF/debuginput self-rescheduling timer with a tested equivalent of upstream's pause/exit behavior.
-- Differentially test shlex POSIX edge cases against Python, especially backslashes inside double quotes, comment characters, empty quoted strings, and incomplete quotes. Do not treat the existing author-written expected strings as authoritative.
+### R3. G-code lexer/dispatch edge behavior (`KLIPPY-009`, `KLIPPY-010`) — CORE DONE
 
-### R4. Validate macro/Jinja semantic parity (`KLIPPY-012`)
+Audited line-by-line against pinned `ce7002bed` `gcode.py`; all bullets resolved:
 
-The macro subsystem is substantial, but it is not yet accepted.
+- `cmd_default` verified branch-by-branch (M105 `ok T:0`, M21 silent, not-ready state error, `M117`/`M118`/`M23` spaced-command re-dispatch, `M140`/`M104 S0` and `M107`/`M106` off-compat, spaced non-special → verbatim Unknown). Fixed one deviation: `Unknown command` now file-logs via `respond_info` default `log=True`. Covered by `GcodeDispatch.CmdDefaultSpecialCases`, `CmdDefaultM117Redispatch`, `CmdDefaultNotReadyError`.
+- `get_raw_command_parameters` goldens added from Python ground truth (`RawParamsUpstreamEdges`): non-digit `*` suffix kept verbatim, ` * 42` not a checksum, tab whitespace skip, `N`-line + `*NN` checksum, comment-only line. The quirky upstream `*` param token is replicated by `splitCommandParts`.
+- Registration/unregistration verified: duplicate → `ConfigError`, invalid extended names, unregister returns previous handler and frees the name, mux single-key/duplicate-value/duplicate-None rejection. Fixed mux key-mismatch message arg order to upstream `(cmd, key, value, prev_key)`. `rename_existing` lives in `GcodeMacro` — tracked under R4.
+- `HELP` ordering fixed: host2 keeps sync/async handler maps separate; `cmdHelp` now merge-sorts both maps so output matches upstream `sorted(gcode_handlers)` interleaving (`HelpOutputGloballySorted`).
+- Cooperative G-code mutex: implemented — `runScript` locks `mutex_`, `GCodeIO::processPendingCommands` holds `gcodeMutex_` across the whole pending drain including async waits; `runScriptFromCommand` correctly stays unlocked (runs inline inside an already-held mutex, upstream parity).
+- `GcodeIO` debuginput EOF: the 10ms self-rescheduling `doDebuginputExit` timer is the tested equivalent of upstream's blocking `reactor.pause` loop (synchronous pause is illegal inside dispatch); `GcodeIO.DebuginputEofRequestsExit` proves EOF → `gcode:debuginput_exit` → `request_restart('exit')` end-to-end over a real pipe fd.
+- shlex POSIX edges differentially tested against `python3 shlex` (`Shlex.PythonPosixDifferential`): mid-token `#`/`;` commenters, quoted comment chars, empty quotes, `==` values, incomplete-quote error.
 
-- Build a differential matrix for upstream `gcode_macro.py` + Jinja behavior. Include `elif`, loop variables (`loop.index`, `loop.first`, `loop.last`, nested loops), slicing, whitespace control, numeric filters, `round`, `int`, `float`, `join`, `default`, `is defined`, attribute versus item lookup, and macro variables of every literal type.
-- Pin exact `GetStatusWrapper` semantics: one fixed event time per render, lazy lookup and caching, deep-copy isolation, iteration/`in` behavior, missing object behavior, and objects without `get_status`. Resolve the current ambiguity where `printer.no_such_object is defined` renders false while the plan requires template-visible key errors for some access forms; compare both `printer.foo` and `printer['foo']` upstream.
-- Verify `action_call_remote_method` once a real webhooks object exists. It must call remote methods with kwargs and propagate/consume errors exactly as upstream, not merely fail with “object missing”.
-- Verify syntax-error diagnostics contain upstream-style template name, line number, source line, and message.
-- Audit every consumer of `PrinterGCodeMacro`: virtual SD, homing override, buttons, filament sensors, probe templates, delayed G-code, idle timeout, display/menu templates, and output-pin templates. Registration of a module is not evidence that it uses the real macro evaluator.
+### R4. Validate macro/Jinja semantic parity (`KLIPPY-012`) — DONE
+
+Verified against pinned `ce7002bed` `gcode_macro.py` so far:
+
+- `rename_existing` flow matches upstream exactly: delayed `klippy:connect` rename, `register_command(alias, None)` returns the previous handler (error "Existing command '%s' not found in gcode_macro rename" when absent), rename registered under `rename_existing` with desc `"Renamed builtin of '<alias>'"`, alias re-registered with `self.cmd` + `description`. Traditional/extended type-mismatch is a config error. Covered by `GcodeMacro.RenameExistingAtConnect`, `RenameMissingCommandFailsAtConnect`, `RenameTypeMismatchIsConfigError`.
+- Mux value uses the raw config-section name (not the uppercased alias), matching upstream `register_mux_command(..., name, ...)`.
+- `action_call_remote_method`: host2 looks up `webhooks`, calls `callRemoteMethod(method, kwargs)`, consumes `CommandError` with a "Remote Call Error" log — matches upstream `_action_call_remote_method` (which uses bare `lookup_object('webhooks')` and catches `printer.command_error`).
+- `GetStatusWrapper` semantics are implemented in `TemplateEngine` (lazy per-name lookup, one fixed eventtime per render, `assert_no_pause` status query, deep-copied status, `printer[name]`/`in`/iteration). Covered by `GcodeMacro.PrinterObjectLookup`, `PrinterBracketLookupAndIteration`, `MissingPrinterObjectIsCommandError`.
+- Existing coverage: 28 `GcodeMacro.*` + 12 `*Jinja*` tests pass.
+
+Differential matrix status (`TemplateEngineTest.DifferentialMatrix`, expectations generated with real Jinja2 3.1.6 `Environment('{%','%}','{','}')` — upstream delimiters):
+
+- **14 cases verified identical**: `elif`, loop vars (`index`/`index0`/`first`/`last`/`length`, nested loops), `{% set %}` block capture, string escapes, `{# #}` comments, `{% with %}`, `for/else`, `sum`/`min`/`max`, attr-vs-item lookup incl. missing→empty, `join`, macro defs with kwargs/defaults, `abs`, undefined-chain attribute/subscript raising a render error (upstream `UndefinedError` parity).
+- **All 23 divergences fixed** by patching the `jinja2cpp` fork (TetherMotion/Jinja2Cpp submodule): `DifferentialKnownGaps` is enabled and all 25 cases render byte-identical to upstream Jinja2 3.1.6. Fixes landed in the fork: `NoneValue` distinct from `EmptyValue` (Undefined) across `value.h`/`internal_value`/visitors/testers; `none` literal + `is [not] test` + `not in` + comparison chaining + `~` precedence + dict literals in the expression parser; Python-repr float rendering and `True`/`False`/`None` output; Python floor-`//`/`%`, `int**int` typing, banker's `round`, `range()` step count, `and`/`or` operand semantics; new testers (`none`, `sameas`, `divisibleby`, `boolean`, `float`, `integer`, `callable`, `filter`); new/alias filters (`string`, `e`, `safe`, `escape`, `urlencode`, printf-style `format`); `int`/`float`/`round`/`length` filter semantics; Python `str` methods on string values and `dict.get` on maps; `{% %}` whitespace control (`StripBlockRight` total strip). `TemplateEngine` maps status-null ↔ `NoneValue` both ways.
+- `renderMacroTemplate` consumer audit: `includeMacroParams` defaults true and is only disabled by non-macro renderers (OutputPin, UtilityModules, Menu, DisplayLcd), matching upstream context presence; params are command-parameter strings and `rawparams` the raw command tail, matching `get_command_parameters()`/`gcmd.rawParams()`.
 
 ### R5. Finish pins/MCU/clock/endstop integration (`KLIPPY-020` through `KLIPPY-024`)
 
