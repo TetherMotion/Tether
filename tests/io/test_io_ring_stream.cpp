@@ -369,6 +369,82 @@ TEST_F(RingStreamTest, SessionStreamsRingRows) {
     EXPECT_EQ(totalRows, 7u);
 }
 
+TEST_F(RingStreamTest, BusyCoveringSourceSkipsToEquivalentPoolSource) {
+    // Servers may offer a pool of equivalent ring sources so concurrent
+    // sessions can ring-stream the same schema. With the first source owned
+    // by session 1, a second session configuring the same stream must bind
+    // the spare source instead of failing with ResourceBusy.
+    auto src2 = makeSource();
+    ringSources_.push_back(src2.get());
+
+    auto cfg = configureStreamMsg({kIdA, kIdB}, /*intervalMs*/1, /*chunk*/2);
+    auto start = startStreamMsg();
+
+    auto transport1 = std::make_unique<MockTransport>();
+    MockTransport* tp1 = transport1.get();
+    injectV6Handshake(*tp1);
+    tp1->injectSlipMessage(cfg.data(), cfg.size());
+    tp1->injectSlipMessage(start.data(), start.size());
+    auto session1 = std::make_unique<Session>(
+        std::move(transport1), registry_, realNowUs, nullptr, nullptr,
+        nullptr, nullptr, nullptr, nullptr,
+        Framing::Slip, &ringSources_);
+    SessionRunner runner1;
+    runner1.session = session1.get();
+    runner1.thread = std::thread([&] { session1->run(); });
+    for (int i = 0; i < 200 && !src_->active(); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    ASSERT_TRUE(src_->active());
+
+    auto transport2 = std::make_unique<MockTransport>();
+    MockTransport* tp2 = transport2.get();
+    injectV6Handshake(*tp2);
+    tp2->injectSlipMessage(cfg.data(), cfg.size());
+    tp2->injectSlipMessage(start.data(), start.size());
+    auto session2 = std::make_unique<Session>(
+        std::move(transport2), registry_, realNowUs, nullptr, nullptr,
+        nullptr, nullptr, nullptr, nullptr,
+        Framing::Slip, &ringSources_);
+    SessionRunner runner2;
+    runner2.session = session2.get();
+    runner2.thread = std::thread([&] { session2->run(); });
+    for (int i = 0; i < 200 && !src2->active(); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    ASSERT_TRUE(src2->active());
+
+    // Both sessions receive their rows from their own source.
+    src_->produce([&](TestRow& r) {
+        r.ts_us = 1000; r.field_a = 1; r.field_b = 2; r.field_c = 3;
+    });
+    src2->produce([&](TestRow& r) {
+        r.ts_us = 2000; r.field_a = 4; r.field_b = 5; r.field_c = 6;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+
+    session1->requestStop();
+    runner1.thread.join();
+    runner1.session = nullptr;
+    session2->requestStop();
+    runner2.thread.join();
+    runner2.session = nullptr;
+
+    auto rowsFrom = [](MockTransport* tp) {
+        std::vector<uint64_t> ts;
+        for (auto& p : tp->drainTxPackets()) {
+            BufReader r(p.data(), p.size());
+            if (r.getU8() != static_cast<uint8_t>(MessageType::StreamData))
+                continue;
+            r.getU32();                    // specId
+            uint32_t rows = r.getU32();
+            for (uint32_t i = 0; i < rows; ++i)
+                ts.push_back(r.getU64());
+        }
+        return ts;
+    };
+    EXPECT_EQ(rowsFrom(tp1), std::vector<uint64_t>{1000});
+    EXPECT_EQ(rowsFrom(tp2), std::vector<uint64_t>{2000});
+}
+
 TEST_F(RingStreamTest, SessionFallsBackToPollingForUncoveredEntries) {
     auto transport = std::make_unique<MockTransport>();
     MockTransport* tp = transport.get();
