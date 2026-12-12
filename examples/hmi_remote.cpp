@@ -422,17 +422,23 @@ int main(int argc, char** argv) {
     // ---- layout ---------------------------------------------------------
     ScreenLayout layout;
     layout.cols = 4;
-    /* widen cells for profile widgets */
+    /* Authored hmi.screen.v1 documents carry absolute positions and a
+       design surface; auto/catalog screens use the deterministic grid. */
+    bool absolute = screen.w > 0 && screen.h > 0;
+    for (const auto& w : screen.widgets)
+        if (w.x < 0 || w.y < 0) absolute = false;
     float totalW = 0, totalH = 0;
-    {
-        float x, y;
+    if (absolute) {
+        totalW = screen.w;
+        totalH = screen.h;
+    } else {
+        /* widen cells for profile widgets */
         for (size_t i = 0; i < screen.widgets.size(); ++i) {
             const WidgetSpec& w = screen.widgets[i];
             float cw = w.type == "profile" ? 320.f : layout.cellW;
             float ch = w.type == "profile" ? 190.f : layout.cellH;
             int col = int(i % size_t(layout.cols));
             int row = int(i / size_t(layout.cols));
-            (void)x; (void)y;
             totalW = std::max(totalW,
                 layout.originX + (col + 1) * cw);
             totalH = std::max(totalH,
@@ -460,8 +466,8 @@ int main(int argc, char** argv) {
         }
         // build the full-screen scene
         HmiScene scene;
-        scene.w = totalW + layout.originX;
-        scene.h = totalH + layout.originY;
+        scene.w = absolute ? screen.w : totalW + layout.originX;
+        scene.h = absolute ? screen.h : totalH + layout.originY;
         scene.hasBg = true;
         scene.br = kBg.r; scene.bg = kBg.g; scene.bb = kBg.b; scene.ba = kBg.a;
         scene.ops.push_back(rectOp(0, 0, scene.w, scene.h, kBg));
@@ -469,16 +475,18 @@ int main(int argc, char** argv) {
         float phase = float(frame % 10) / 10.f;
         for (size_t i = 0; i < screen.widgets.size(); ++i) {
             const WidgetSpec& w = screen.widgets[i];
-            float cw = w.type == "profile" ? 320.f : layout.cellW;
-            float ch = w.type == "profile" ? 190.f : layout.cellH;
+            float cw = absolute ? w.w : (w.type == "profile" ? 320.f : layout.cellW);
+            float ch = absolute ? w.h : (w.type == "profile" ? 190.f : layout.cellH);
             int col = int(i % size_t(layout.cols));
             int row = int(i / size_t(layout.cols));
-            float ox = layout.originX + col * cw;
-            float oy = layout.originY + row * ch;
-            /* wrap each widget in a subtle cell frame for readability */
-            scene.ops.push_back(rectOp(ox - 2.f, oy - 2.f,
-                                       cw + 4.f, ch + 4.f,
-                                       std::nullopt, kPanelEdge, 1.f));
+            float ox = absolute ? w.x : layout.originX + col * cw;
+            float oy = absolute ? w.y : layout.originY + row * ch;
+            /* authored screens already carry their own widget frames;
+               auto screens get a subtle cell frame for readability */
+            if (!absolute)
+                scene.ops.push_back(rectOp(ox - 2.f, oy - 2.f,
+                                           cw + 4.f, ch + 4.f,
+                                           std::nullopt, kPanelEdge, 1.f));
             HmiScene one;
             if (buildWidgetScene(cat, w, ox, oy, phase, one)) {
                 for (auto& op : one.ops) scene.ops.push_back(std::move(op));
