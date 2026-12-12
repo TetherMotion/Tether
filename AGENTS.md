@@ -1115,3 +1115,59 @@ binary sidecar serialization (`writeReducedSpaceFile`).
 Test runtime note: mesh tests are slow (~4-7 min full suite) because
 exact predicates and validate() cost real time — acceptable for
 offline-grade correctness, do not "optimize" them back to tolerances.
+
+## Certified G-code export (tether_export)
+
+`GCODE-EXPORT-PLAN.md` is implemented in `include/tether/export/` +
+`src/export/` (namespace `GCodeExport`) and the example
+`examples/gcode_motion_export.cpp`. It compresses a `MotionPlan`'s geometry
+into lines or lines+arcs with an analytical Bernstein certificate
+(`PrimitiveDeviationCertifier`) and a count-optimal DAG compressor.
+
+- `tether_export` must stay independent of `tether_motion_planner`. Only the
+  header-only `MotionPlanGCodeExport.hpp` includes planner headers.
+  `tether_motion_geometry` is linked PUBLIC (public headers expose
+  `PiecewiseNurbsPath`/`NurbsCurve`/`RVec`).
+- Build/run: `cmake -B build` (tests are globbed at configure time), then
+  `cmake --build build --target tether_export_tests -j8` and
+  `./build/bin/tests/tether_export_tests`. Example:
+  `cmake --build build --target gcode_motion_export -j8`.
+- Converter provenance lives on `PlanningSegmentNurbsResult`
+  (`sourceSegmentIndices`, `zeroLengthAuxMotions`,
+  `dwellSourceSegmentIndices`); `PlanningSegment::extrusionDelta` is the real
+  nominal E field (`exitVelocity` still carries the legacy repurposed copy).
+- Parser limitation: E-only moves without any XYZ word (`G1 E-0.8`) produce
+  no `MotionSegment`, so they cannot become auxiliary events. A zero-length
+  extrusion move that repeats an axis word (`G1 X10 Y0 E-0.8`) is captured.
+- The line certificate's transition-zone union bound is restricted to the
+  regions reachable across the sign roots in that zone (Before/Interior vs
+  Interior/After); the unrestricted three-way bound is catastrophically loose
+  near endpoints.
+- Pruning is conservative and sound: the compressor only skips candidates
+  proven impossible (arc chord > 2*maxArcRadius; line interval midpoint farther
+  than the emission-reserved tolerance from the candidate segment). Full
+  Gribov combinatorial FW/BW reach arrays are deliberately NOT used because
+  they cannot be made sound for the general candidate model; the randomized
+  equivalence test pins that pruning never changes the optimum.
+- Lines+arcs `exactOptimalWithinDeclaredModel` stays false: the §8.4.3 gate
+  (a complete certified fixed-end continuous-edge existence proof with
+  angular-sector constraints) is not implemented, and the plan forbids
+  claiming exact optimality before it is. Lines-only strict mode is exact.
+
+## Building with Klipper in this tree
+
+`TETHER_BUILD_KLIPPER=ON` needs two host dependencies that are not vendored:
+
+- `rapidjson` headers (`TETHER_RAPIDJSON_INCLUDE_DIR`), used by the pinned
+  Jinja2Cpp binding. `apt-get download rapidjson-dev` + `dpkg-deb -x` into a
+  local prefix works without root.
+- The Jinja2Cpp submodule must be at the revision the parent repo pins
+  (`git ls-tree HEAD dependencies/jinja2cpp`), because
+  `src/klipper/host/TemplateEngine.cpp` uses `jinja2::NoneValue`, which newer
+  fork revisions dropped. `TETHER_JINJA2CPP_ROOT` is a cache variable, so a
+  `git worktree` of the pinned commit can be used without disturbing a dirty
+  submodule checkout.
+
+`src/klipper/host/GcodeCommand.cpp` needs `<charconv>` on GCC 13+.
+`tests/klipper/test_gcode_export_move_parity.cpp` pins the export execution
+model against `Move::calcJunction`.

@@ -316,8 +316,10 @@ PlanningSegmentResult PlanningSegmentBuilder::fromText(
         auto eIt = lineToEdelta.find(mseg.lineNumber);
         if (eIt != lineToEdelta.end()) {
             pseg.exitVelocity = eIt->second;  // E delta (mm)
+            pseg.extrusionDelta = eIt->second;
         } else {
             pseg.exitVelocity = 0.0;
+            pseg.extrusionDelta = 0.0;
         }
 
         // Compute segment time from feed rate.

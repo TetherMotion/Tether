@@ -276,6 +276,9 @@ struct PlanningSegment {
     double exitVelocity = 0.0; /**< Planned exit velocity (mm/s) */
     double maxVelocity = 0.0; /**< Maximum velocity in segment */
 
+    /** mm of filament commanded by this segment (nominal, not PA-compensated). */
+    double extrusionDelta = 0.0;
+
     /**Default constructor */
     PlanningSegment() = default;
 

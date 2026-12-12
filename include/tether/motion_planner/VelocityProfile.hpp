@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <utility>
 
 namespace MotionPlanner {
 
@@ -318,6 +319,38 @@ public:
     virtual double arcLengthAt(double time) const = 0;
 
     /**
+     * Time immediately before crossing `arcLength`, before any
+     * zero-progress dwell at that position.
+     *
+     * Default: same as `timeAt()`. Profiles that can represent a dwell
+     * discontinuity override this.
+     */
+    virtual double timeAtLeft(double arcLength) const { return timeAt(arcLength); }
+
+    /**
+     * Time immediately after all contiguous zero-progress dwells at
+     * `arcLength`.
+     *
+     * Default: same as `timeAt()`.
+     */
+    virtual double timeAtRight(double arcLength) const { return timeAt(arcLength); }
+
+    /**
+     * Whether side-aware time queries are exact at this position. False
+     * means the default one-sided fallback is in use.
+     */
+    virtual bool hasSideAwareTimeAt(double arcLength) const {
+        (void)arcLength;
+        return false;
+    }
+
+    /**
+     * True only when `points()` is the exact piecewise-linear representation
+     * of the profile, not merely a diagnostic sampling.
+     */
+    virtual bool hasExactRepresentedPoints() const { return false; }
+
+    /**
      * Total traversal time.
      * @return Duration of the whole profile [s].
      */
@@ -496,8 +529,54 @@ public:
         return ProfileDerivativeOrder::Acceleration;
     }
 
+    /**
+     * `points_` is the exact piecewise-linear representation.
+     */
+    bool hasExactRepresentedPoints() const override { return true; }
+
+    /**
+     * A sampled profile can represent a dwell time discontinuity only if
+     * duplicate boundary samples were actually inserted.
+     */
+    bool hasSideAwareTimeAt(double arcLength) const override {
+        return repeatedRange(arcLength).second > repeatedRange(arcLength).first + 1;
+    }
+
+    double timeAtLeft(double arcLength) const override {
+        const auto [lo, hi] = repeatedRange(arcLength);
+        if (hi > lo + 1) return points_[lo].time;
+        return interpolate(&Point::time, arcLength);
+    }
+
+    double timeAtRight(double arcLength) const override {
+        const auto [lo, hi] = repeatedRange(arcLength);
+        if (hi > lo + 1) return points_[hi - 1].time;
+        return interpolate(&Point::time, arcLength);
+    }
+
 private:
     std::vector<Point> points_;
+
+    /**
+     * Half-open index range [lo,hi) of samples whose arc length is within
+     * the repeated-position epsilon of `arcLength`.
+     */
+    std::pair<std::size_t, std::size_t> repeatedRange(double arcLength) const {
+        if (points_.empty()) return {0, 0};
+        const double eps = std::max(1e-12, totalLength() * 1e-12);
+        const double loS = arcLength - eps;
+        const double hiS = arcLength + eps;
+        auto lo = std::lower_bound(points_.begin(), points_.end(), loS,
+                                   [](const Point& p, double v) {
+                                       return p.arcLength < v;
+                                   });
+        auto hi = std::upper_bound(points_.begin(), points_.end(), hiS,
+                                   [](double v, const Point& p) {
+                                       return v < p.arcLength;
+                                   });
+        return {static_cast<std::size_t>(lo - points_.begin()),
+                static_cast<std::size_t>(hi - points_.begin())};
+    }
 
     using Field = double Point::*;
 

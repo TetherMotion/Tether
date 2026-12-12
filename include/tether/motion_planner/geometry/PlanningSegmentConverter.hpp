@@ -54,6 +54,14 @@ struct RecompressionStats {
     double maxCertifiedDeviation = 0.0;  /**< certified Hausdorff bound [mm] */
 };
 
+/**@brief A zero-spatial-length extrusion move skipped by spatial conversion. */
+struct ZeroLengthAuxMotion {
+    double arcLength = 0.0;             ///< current spatial path length at event
+    std::size_t sourceSegmentIndex = 0; ///< originating PlanningSegment index
+    double extrusionDelta = 0.0;        ///< mm filament; nonzero
+    double feedRateMmPerMin = 0.0;      ///< original commanded feed
+};
+
 /**@brief Result of converting PlanningSegments to a NURBS path. */
 struct PlanningSegmentNurbsResult {
     PiecewiseNurbsPath path; /**< The assembled NURBS path */
@@ -62,6 +70,16 @@ struct PlanningSegmentNurbsResult {
     std::vector<double> feedRates; /**< Per-piece feed rate (mm/s, converted from mm/min) */
     std::vector<DwellPoint> dwellPoints; /**< Dwell points (G4 commands), in arc-length order */
     std::optional<RecompressionStats> recompression; /**< Set when recompression ran */
+
+    // One source PlanningSegment index per output spatial path piece. Empty means
+    // provenance unavailable (blending or recompression restructures pieces).
+    std::vector<std::size_t> sourceSegmentIndices;
+
+    // Ordered zero-spatial-length extrusion moves skipped by spatial conversion.
+    std::vector<ZeroLengthAuxMotion> zeroLengthAuxMotions;
+
+    // Parallel to dwellPoints: source PlanningSegment index for each dwell.
+    std::vector<std::size_t> dwellSourceSegmentIndices;
 };
 
 /**

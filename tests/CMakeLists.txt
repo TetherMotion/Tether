@@ -959,7 +959,7 @@ create_module_test(slave_emulation_profiles "${SLAVE_EMULATION_PROFILES_SOURCES}
 if(EXPORT_TEST_SOURCES)
     create_module_test(export
         "${EXPORT_TEST_SOURCES}"
-        "tether_common;tether_export"
+        "tether_common;tether_motion_planner;tether_export"
         ""
     )
 endif()

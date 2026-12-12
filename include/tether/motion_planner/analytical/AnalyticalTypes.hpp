@@ -343,6 +343,27 @@ public:
     virtual T timeAtArcLength(T s) const = 0;
 
     /**
+     * Time immediately before crossing arc length `s` (before any
+     * zero-progress dwell at that position).
+     * @param s Path position [units].
+     * @return Time [s].
+     */
+    virtual T timeAtArcLengthLeft(T s) const { return timeAtArcLength(s); }
+
+    /**
+     * Time immediately after all contiguous zero-progress dwells at `s`.
+     * @param s Path position [units].
+     * @return Time [s].
+     */
+    virtual T timeAtArcLengthRight(T s) const { return timeAtArcLength(s); }
+
+    /**
+     * Whether side-aware time queries are exact for this source.
+     * @return true when the source represents dwell discontinuities exactly.
+     */
+    virtual bool hasSideAwareTimeAtArcLength() const { return false; }
+
+    /**
      * Path (tangential) velocity magnitude at time t
      * @param t Time from trajectory start [s].
      * @return Tangential velocity [units/s].

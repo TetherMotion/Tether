@@ -54,6 +54,23 @@ public:
         return static_cast<double>(source_->timeAtArcLength(static_cast<T>(arcLength)));
     }
 
+    double timeAtLeft(double arcLength) const override {
+        if (!source_) return 0.0;
+        return static_cast<double>(
+            source_->timeAtArcLengthLeft(static_cast<T>(arcLength)));
+    }
+
+    double timeAtRight(double arcLength) const override {
+        if (!source_) return 0.0;
+        return static_cast<double>(
+            source_->timeAtArcLengthRight(static_cast<T>(arcLength)));
+    }
+
+    bool hasSideAwareTimeAt(double arcLength) const override {
+        (void)arcLength;
+        return source_ && source_->hasSideAwareTimeAtArcLength();
+    }
+
     double arcLengthAt(double time) const override {
         if (!source_) return 0.0;
         return static_cast<double>(source_->arcLength(static_cast<T>(time)));

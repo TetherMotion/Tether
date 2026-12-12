@@ -165,3 +165,82 @@ TEST(PlanningSegmentConverter, AllZeroLengthThrows) {
         std::invalid_argument
     );
 }
+
+// ---------------------------------------------------------------------------
+// Provenance and zero-length auxiliary-event metadata
+// ---------------------------------------------------------------------------
+
+namespace {
+
+PlanningSegment makeLineSegment(const Position& a, const Position& b) {
+    PlanningSegment seg;
+    seg.start = a;
+    seg.end = b;
+    seg.motionType = SegmentMotionType::Linear;
+    seg.feedRate = 3000.0;
+    seg.segmentLength = seg.start.linearDistance(seg.end);
+    return seg;
+}
+
+PlanningSegment makeZeroLengthExtrusion(const Position& at, double eDelta) {
+    PlanningSegment seg;
+    seg.start = at;
+    seg.end = at;
+    seg.motionType = SegmentMotionType::Linear;
+    seg.feedRate = 1200.0;
+    seg.segmentLength = 0.0;
+    seg.extrusionDelta = eDelta;
+    return seg;
+}
+
+} // namespace
+
+TEST(PlanningSegmentConverterTest, SourceSegmentIndicesIgnoreSkippedZeroLengthSegments) {
+    Position a{}, b{}, c{};
+    b[0] = 10.0;
+    c[0] = 20.0;
+    std::vector<PlanningSegment> segs;
+    segs.push_back(makeLineSegment(a, b));
+    segs.push_back(makeZeroLengthExtrusion(b, 0.5));
+    segs.push_back(makeLineSegment(b, c));
+
+    auto result = piecewiseNurbsFromSegments(segs);
+    ASSERT_EQ(result.path.numPieces(), 2u);
+    ASSERT_EQ(result.sourceSegmentIndices.size(), 2u);
+    EXPECT_EQ(result.sourceSegmentIndices[0], 0u);
+    EXPECT_EQ(result.sourceSegmentIndices[1], 2u);
+}
+
+TEST(PlanningSegmentConverterTest, ZeroLengthExtrusionBecomesAuxEvent) {
+    Position a{}, b{}, c{};
+    b[0] = 10.0;
+    c[0] = 20.0;
+    std::vector<PlanningSegment> segs;
+    segs.push_back(makeLineSegment(a, b));
+    segs.push_back(makeZeroLengthExtrusion(b, 0.5));
+    segs.push_back(makeLineSegment(b, c));
+
+    auto result = piecewiseNurbsFromSegments(segs);
+    ASSERT_EQ(result.zeroLengthAuxMotions.size(), 1u);
+    EXPECT_NEAR(result.zeroLengthAuxMotions[0].arcLength, 10.0, 1e-9);
+    EXPECT_NEAR(result.zeroLengthAuxMotions[0].extrusionDelta, 0.5, 1e-12);
+    EXPECT_EQ(result.zeroLengthAuxMotions[0].sourceSegmentIndex, 1u);
+}
+
+TEST(PlanningSegmentConverterTest, AuxEventOrderingStableAtSameArcLength) {
+    Position a{}, b{}, c{};
+    b[0] = 10.0;
+    c[0] = 20.0;
+    std::vector<PlanningSegment> segs;
+    segs.push_back(makeLineSegment(a, b));
+    segs.push_back(makeZeroLengthExtrusion(b, 0.1));
+    segs.push_back(makeZeroLengthExtrusion(b, 0.2));
+    segs.push_back(makeLineSegment(b, c));
+
+    auto result = piecewiseNurbsFromSegments(segs);
+    ASSERT_EQ(result.zeroLengthAuxMotions.size(), 2u);
+    EXPECT_EQ(result.zeroLengthAuxMotions[0].sourceSegmentIndex, 1u);
+    EXPECT_EQ(result.zeroLengthAuxMotions[1].sourceSegmentIndex, 2u);
+    EXPECT_NEAR(result.zeroLengthAuxMotions[0].extrusionDelta, 0.1, 1e-12);
+    EXPECT_NEAR(result.zeroLengthAuxMotions[1].extrusionDelta, 0.2, 1e-12);
+}

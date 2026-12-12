@@ -105,6 +105,9 @@ PlanningSegmentNurbsResult piecewiseNurbsFromSegments(
     std::vector<float> extruderSpeeds;
     std::vector<double> feedRates;
     std::vector<DwellPoint> dwellPoints;
+    std::vector<std::size_t> sourceSegmentIndices;
+    std::vector<std::size_t> dwellSourceSegmentIndices;
+    std::vector<ZeroLengthAuxMotion> zeroLengthAuxMotions;
     curves.reserve(segments.size());
 
     // Track cumulative arc length to record dwell positions.
@@ -113,7 +116,8 @@ PlanningSegmentNurbsResult piecewiseNurbsFromSegments(
     // recompression must not merge across them.
     std::vector<std::size_t> dwellBreakPieces;
 
-    for (const auto& seg : segments) {
+    for (std::size_t segIndex = 0; segIndex < segments.size(); ++segIndex) {
+        const auto& seg = segments[segIndex];
         // Extract 3D start/end positions (XYZ only)
         RVec start{seg.start[0], seg.start[1], seg.start[2]};
         RVec end{seg.end[0], seg.end[1], seg.end[2]};
@@ -126,6 +130,7 @@ PlanningSegmentNurbsResult piecewiseNurbsFromSegments(
             dp.arcLength = cumulativeArcLength;
             dp.duration = seg.segmentTime;  // G4 dwell time in seconds
             dwellPoints.push_back(dp);
+            dwellSourceSegmentIndices.push_back(segIndex);
             dwellBreakPieces.push_back(curves.size());
             continue;
         }
@@ -139,7 +144,17 @@ PlanningSegmentNurbsResult piecewiseNurbsFromSegments(
         double len = std::sqrt(dx*dx + dy*dy + dz*dz);
         const bool validArc = seg.isArc() &&
             seg.arcRadius > 1e-9 && std::abs(seg.arcSweep) > 1e-9;
-        if (len < 1e-6 && !validArc) continue;
+        if (len < 1e-6 && !validArc) {
+            if (seg.extrusionDelta != 0.0) {
+                ZeroLengthAuxMotion aux;
+                aux.arcLength = cumulativeArcLength;
+                aux.sourceSegmentIndex = segIndex;
+                aux.extrusionDelta = seg.extrusionDelta;
+                aux.feedRateMmPerMin = seg.feedRate;
+                zeroLengthAuxMotions.push_back(aux);
+            }
+            continue;
+        }
 
         // Per-piece attributes (stored in repurposed velocity fields)
         float segDeviation = static_cast<float>(seg.entryVelocity);
@@ -258,6 +273,7 @@ PlanningSegmentNurbsResult piecewiseNurbsFromSegments(
                                            start[w], helixDelta);
                 }
                 curves.push_back(std::move(curve));
+                sourceSegmentIndices.push_back(segIndex);
                 deviations.push_back(segDeviation);
                 extruderSpeeds.push_back(segExtruderSpeed);
                 feedRates.push_back(segFeedRate);
@@ -266,6 +282,7 @@ PlanningSegmentNurbsResult piecewiseNurbsFromSegments(
                 // Fall back to line if arc construction fails
                 try {
                     curves.push_back(NurbsCurve::fromLine(start, end));
+                    sourceSegmentIndices.push_back(segIndex);
                     deviations.push_back(segDeviation);
                     extruderSpeeds.push_back(segExtruderSpeed);
                     feedRates.push_back(segFeedRate);
@@ -278,6 +295,7 @@ PlanningSegmentNurbsResult piecewiseNurbsFromSegments(
             // G5/G5.1/G5.2 splines — exact Bézier/NURBS pieces.
             try {
                 curves.push_back(splineNurbsFromSegment(seg));
+                sourceSegmentIndices.push_back(segIndex);
                 deviations.push_back(segDeviation);
                 extruderSpeeds.push_back(segExtruderSpeed);
                 feedRates.push_back(segFeedRate);
@@ -286,6 +304,7 @@ PlanningSegmentNurbsResult piecewiseNurbsFromSegments(
                 // Fall back to the chord on malformed spline data
                 try {
                     curves.push_back(NurbsCurve::fromLine(start, end));
+                    sourceSegmentIndices.push_back(segIndex);
                     deviations.push_back(segDeviation);
                     extruderSpeeds.push_back(segExtruderSpeed);
                     feedRates.push_back(segFeedRate);
@@ -298,6 +317,7 @@ PlanningSegmentNurbsResult piecewiseNurbsFromSegments(
             // Linear or rapid — build line NURBS
             try {
                 curves.push_back(NurbsCurve::fromLine(start, end));
+                sourceSegmentIndices.push_back(segIndex);
                 deviations.push_back(segDeviation);
                 extruderSpeeds.push_back(segExtruderSpeed);
                 feedRates.push_back(segFeedRate);
@@ -350,18 +370,29 @@ PlanningSegmentNurbsResult piecewiseNurbsFromSegments(
                     feedRates[j] = origFeedRates[src];
                 }
             }
-            return {std::move(blended),
-                    std::move(deviations),
-                    std::move(extruderSpeeds),
-                    std::move(feedRates),
-                    std::move(dwellPoints)};
+            PlanningSegmentNurbsResult blendedResult(
+                std::move(blended), std::move(deviations),
+                std::move(extruderSpeeds), std::move(feedRates),
+                std::move(dwellPoints));
+            // Blending restructures pieces: one-to-one provenance is lost.
+            blendedResult.zeroLengthAuxMotions =
+                std::move(zeroLengthAuxMotions);
+            blendedResult.dwellSourceSegmentIndices =
+                std::move(dwellSourceSegmentIndices);
+            return blendedResult;
         }
         // Blend didn't apply — return the original path
-        return {std::move(originalPath),
-                std::move(deviations),
-                std::move(extruderSpeeds),
-                std::move(feedRates),
-                std::move(dwellPoints)};
+        PlanningSegmentNurbsResult unchangedResult(
+            std::move(originalPath), std::move(deviations),
+            std::move(extruderSpeeds), std::move(feedRates),
+            std::move(dwellPoints));
+        unchangedResult.sourceSegmentIndices =
+            std::move(sourceSegmentIndices);
+        unchangedResult.zeroLengthAuxMotions =
+            std::move(zeroLengthAuxMotions);
+        unchangedResult.dwellSourceSegmentIndices =
+            std::move(dwellSourceSegmentIndices);
+        return unchangedResult;
     }
 
     PiecewiseNurbsPath path(std::move(curves));
@@ -434,19 +465,24 @@ PlanningSegmentNurbsResult piecewiseNurbsFromSegments(
         stats.piecesKeptVerbatim = rc.piecesKeptVerbatim;
         stats.maxCertifiedDeviation = rc.maxCertifiedDeviation;
 
-        return {std::move(rc.path),
-                std::move(deviations),
-                std::move(extruderSpeeds),
-                std::move(feedRates),
-                std::move(dwellPoints),
-                std::move(stats)};
+        PlanningSegmentNurbsResult recompressed(
+            std::move(rc.path), std::move(deviations),
+            std::move(extruderSpeeds), std::move(feedRates),
+            std::move(dwellPoints), std::move(stats));
+        // Recompression restructures pieces: one-to-one provenance is lost.
+        recompressed.zeroLengthAuxMotions = std::move(zeroLengthAuxMotions);
+        recompressed.dwellSourceSegmentIndices =
+            std::move(dwellSourceSegmentIndices);
+        return recompressed;
     }
 
-    return {std::move(path),
-            std::move(deviations),
-            std::move(extruderSpeeds),
-            std::move(feedRates),
-            std::move(dwellPoints)};
+    PlanningSegmentNurbsResult result(
+        std::move(path), std::move(deviations), std::move(extruderSpeeds),
+        std::move(feedRates), std::move(dwellPoints));
+    result.sourceSegmentIndices = std::move(sourceSegmentIndices);
+    result.zeroLengthAuxMotions = std::move(zeroLengthAuxMotions);
+    result.dwellSourceSegmentIndices = std::move(dwellSourceSegmentIndices);
+    return result;
 }
 
 PlanningSegmentNurbsResult piecewiseNurbsFromSegments(

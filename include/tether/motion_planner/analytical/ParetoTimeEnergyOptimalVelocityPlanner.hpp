@@ -1061,39 +1061,79 @@ public:
                 if (arc.type == WeightedArcType::DWELL) {
                     return static_cast<T>(arc.t0);
                 }
-                double dsLocal = s - arc.s0;
-                dsLocal = std::clamp(dsLocal, 0.0, arc.s1 - arc.s0);
-                double tau = 0.0;
-                if (arc.type == WeightedArcType::WALL) {
-                    tau = wallDuration(arc.s0, arc.s0 + dsLocal);
-                } else if (dsLocal >= arc.s1 - arc.s0 -
-                                      1e-13 * (1.0 + arc.length())) {
-                    tau = arc.duration;
-                } else {
-                    // A stored trajectory is forward-moving by construction.
-                    // Bisection over its known duration is therefore monotone
-                    // and avoids quartic/cubic roots beyond a deceleration arc.
-                    double lo = 0.0;
-                    double hi = arc.duration;
-                    for (int iter = 0; iter < 100; ++iter) {
-                        const double mid = 0.5 * (lo + hi);
-                        const double distance =
-                            arc.type == WeightedArcType::SINGULAR
-                                ? SingularJSeg::ds(arc.v0, arc.a0,
-                                                   arc.j_star, mid)
-                                : SnapSeg::ds(arc.v0, arc.a0, arc.j0,
-                                              arc.sigma, mid);
-                        if (distance < dsLocal) lo = mid;
-                        else hi = mid;
-                        if (hi - lo <= 1e-13 * (1.0 + arc.duration)) break;
-                    }
-                    tau = 0.5 * (lo + hi);
-                }
-                return static_cast<T>(arc.t0 + tau);
+                return static_cast<T>(arc.t0 + invertNonzeroArcAtPosition(arc, s));
             }
         }
         return static_cast<T>(totalTime_);
     }
+
+    /**
+     * @brief Side-aware time queries: exact at dwell boundaries.
+     */
+    T timeAtArcLengthLeft(T s_query) const override {
+        const double q = static_cast<double>(s_query);
+        if (arcs_.empty()) return T(0);
+        const double eps = std::max(
+            1e-12, static_cast<double>(this->totalLength()) * 1e-12);
+        if (q <= eps) return T(0);
+        for (const auto& arc : arcs_) {
+            if (arc.s1 > arc.s0 + eps && q >= arc.s0 - eps &&
+                q <= arc.s1 + eps) {
+                return static_cast<T>(arc.t0 +
+                                      invertNonzeroArcAtPosition(arc, q));
+            }
+        }
+        // Beyond the last nonzero-progress motion: return its end time
+        // (this excludes trailing dwells).
+        double t = 0.0;
+        for (const auto& arc : arcs_) {
+            if (arc.s1 > arc.s0 + eps) t = arc.t0 + arc.duration;
+        }
+        return static_cast<T>(t);
+    }
+
+    /**
+     * @brief Side-aware time queries: exact at dwell boundaries.
+     */
+    T timeAtArcLengthRight(T s_query) const override {
+        const double q = static_cast<double>(s_query);
+        if (arcs_.empty()) return T(0);
+        const double eps = std::max(
+            1e-12, static_cast<double>(this->totalLength()) * 1e-12);
+        if (q <= eps) {
+            double t = 0.0;
+            for (const auto& arc : arcs_) {
+                if (std::abs(arc.s0) <= eps && std::abs(arc.s1) <= eps) {
+                    t = std::max(t, arc.t0 + arc.duration);
+                } else {
+                    break;
+                }
+            }
+            return static_cast<T>(t);
+        }
+        for (std::size_t i = 0; i < arcs_.size(); ++i) {
+            const auto& arc = arcs_[i];
+            if (arc.s1 > arc.s0 + eps && q >= arc.s0 - eps &&
+                q <= arc.s1 + eps) {
+                double t = arc.t0 + invertNonzeroArcAtPosition(arc, q);
+                if (std::abs(q - arc.s1) <= eps) {
+                    for (std::size_t j = i + 1; j < arcs_.size(); ++j) {
+                        const auto& nx = arcs_[j];
+                        if (std::abs(nx.s0 - q) <= eps &&
+                            std::abs(nx.s1 - q) <= eps) {
+                            t = std::max(t, nx.t0 + nx.duration);
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                return static_cast<T>(t);
+            }
+        }
+        return static_cast<T>(totalTime_);
+    }
+
+    bool hasSideAwareTimeAtArcLength() const override { return true; }
 
     Vec<Dim, T> position(T t) const override {
         auto [arcIdx, tau, s, v, a, eta] = locateAndState(t);
@@ -1360,6 +1400,39 @@ private:
         }
 
         return {idx, tau, s, v, a, jerk};
+    }
+
+    /**
+     * @brief Invert one nonzero-progress arc at arc length s.
+     * @param arc Arc to invert (must have s1 > s0).
+     * @param s   Arc length within the arc.
+     * @return Elapsed time from the arc start.
+     */
+    double invertNonzeroArcAtPosition(const Arc& arc, double s) const {
+        double dsLocal = s - arc.s0;
+        dsLocal = std::clamp(dsLocal, 0.0, arc.s1 - arc.s0);
+        if (arc.type == WeightedArcType::WALL) {
+            return wallDuration(arc.s0, arc.s0 + dsLocal);
+        }
+        if (dsLocal >= arc.s1 - arc.s0 - 1e-13 * (1.0 + arc.length())) {
+            return arc.duration;
+        }
+        // A stored trajectory is forward-moving by construction. Bisection
+        // over its known duration is therefore monotone and avoids
+        // quartic/cubic roots beyond a deceleration arc.
+        double lo = 0.0;
+        double hi = arc.duration;
+        for (int iter = 0; iter < 100; ++iter) {
+            const double mid = 0.5 * (lo + hi);
+            const double distance =
+                arc.type == WeightedArcType::SINGULAR
+                    ? SingularJSeg::ds(arc.v0, arc.a0, arc.j_star, mid)
+                    : SnapSeg::ds(arc.v0, arc.a0, arc.j0, arc.sigma, mid);
+            if (distance < dsLocal) lo = mid;
+            else hi = mid;
+            if (hi - lo <= 1e-13 * (1.0 + arc.duration)) break;
+        }
+        return 0.5 * (lo + hi);
     }
 
     /**

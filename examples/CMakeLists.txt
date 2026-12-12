@@ -134,6 +134,12 @@ add_tether_example(g64_demo_export
 add_tether_example(gcode_path_compare
     LIBRARIES tether_gcode tether_motion_planner tether_motion_geometry tether_export tether_common)
 
+# --- G-code motion export example ---
+# Parses G-code, plans it, and exports a certified count-optimized G-code
+# program (lines or lines+arcs) within a geometric tolerance.
+add_tether_example(gcode_motion_export
+    LIBRARIES tether_motion_planner tether_export tether_motion_geometry tether_gcode tether_common)
+
 # --- WSS Velocity/Acceleration Plot Example ---
 # Parses a G-code file, runs the Pareto time-energy optimal velocity planner,
 # and exports velocity and acceleration curves as SVG plots from the WSS arcs.
