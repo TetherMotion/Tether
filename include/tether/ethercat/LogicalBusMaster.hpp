@@ -44,6 +44,7 @@
 #include <vector>
 
 #include "tether/ethercat/SlaveDiscoveryManager.hpp"
+#include "tether/ethercat/LogicalAddressManager.hpp"
 
 namespace EtherCAT {
 
@@ -117,6 +118,16 @@ public:
     /**Exchange statistics. */
     uint64_t exchangeCycles() const { return cycles_; }
     uint64_t exchangeErrors() const { return errors_; }
+
+    /**
+     * @brief Exchange-health counters from the shared logical address
+     *        manager — stall events, drained wire backlog, response
+     *        timeouts, WKC errors and RTT samples.  Externally paced
+     *        callers poll this for health surfacing; it is NOT a
+     *        per-cycle snapshot contract (fields may tear under
+     *        concurrent exchange).
+     */
+    LogicalAddressManager::Stats exchangeStats();
 
 private:
     struct Impl;

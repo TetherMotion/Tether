@@ -485,7 +485,13 @@ vk::CommandBuffer allocCmd(Gpu& gpu) {
 // HmiRenderer::Impl — persistent device/pipelines; per-frame targets.
 // ==========================================================================
 
+#ifdef TETHER_HMI_SDL2
 struct HmiWin;
+#else
+/* No windowed backend: keep the member complete so unique_ptr's
+   deleter can be instantiated (shutdownWindow() compiles to a no-op). */
+struct HmiWin {};
+#endif
 
 struct HmiRenderer::Impl {
     Gpu gpu;

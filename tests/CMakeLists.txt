@@ -630,6 +630,13 @@ if(PCAP_TEST_SOURCES)
     )
 endif()
 
+if(TETHER_BUILD_AUTOMATION)
+    file(GLOB AUTOMATION_TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/automation/*.cpp")
+    create_module_test(automation "${AUTOMATION_TEST_SOURCES}"
+        "tether_common;tether_automation"
+        "PNIO_GOLDEN_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/data-pnio-cm-golden\"")
+endif()
+
 if(TETHER_BUILD_IO_PROTOCOL)
     create_module_test(io_protocol "${IO_PROTOCOL_SOURCES}" "tether_common;tether_io_protocol" "")
     create_module_test_timeout(io_transport "${IO_TRANSPORT_SOURCES}" "tether_common;tether_io_protocol" "" 60)

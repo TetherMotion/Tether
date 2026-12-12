@@ -34,11 +34,16 @@ struct CatalogSignal {
 struct WidgetSpec {
     std::string type;                       // digital|lamp|profile|alarms|gauge|bar
     float w = 160, h = 64;                  // design-space size
+    /** Authored screens carry absolute design coordinates; -1 = auto
+     *  grid layout (the catalog-driven HmiAuto path). */
+    float x = -1, y = -1;
     std::vector<std::pair<std::string, std::string>> options; // label/unit/min/…
     std::vector<std::string> signals;       // catalog names, order = binding order
 };
 
 struct HmiScreen {
+    /** Authored design surface; 0 = derive the grid layout (auto mode). */
+    float w = 0, h = 0;
     std::vector<WidgetSpec> widgets;
 };
 
