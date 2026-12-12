@@ -130,6 +130,37 @@ TEST(OptimalCompressorTest, CommandsReachProgramAndForceBreaks) {
     EXPECT_GE(result.program.primitives.size(), 2u);
 }
 
+TEST(OptimalCompressorTest, CommandsCarryParsedMetadataToProgram) {
+    // Structured command metadata attached to ExportedCommand must
+    // survive compression into program.commands unchanged.
+    auto path = gcode_export_test::makePolylinePath(
+        {{0, 0, 0}, {5, 0, 0}, {10, 0, 0}});
+
+    ExportInputMetadata metadata;
+    ExportedCommand cmd;
+    cmd.sourceS = 5.0;
+    cmd.text = "SET_PRESSURE_ADVANCE ADVANCE=0.04 SMOOTH_TIME=0.04";
+    cmd.inputOrder = 7;
+    cmd.parsed.emplace();
+    cmd.parsed->code = "SET_PRESSURE_ADVANCE";
+    cmd.parsed->namedParams["ADVANCE"] = "0.04";
+    cmd.parsed->namedParams["SMOOTH_TIME"] = "0.04";
+    metadata.commands.push_back(cmd);
+
+    GCodeOptimalCompressor compressor(optionsWithTolerance(0.02));
+    const auto result = compressor.compress(path, metadata);
+    ASSERT_EQ(result.error.code, ExportErrorCode::None);
+    ASSERT_EQ(result.program.commands.size(), 1u);
+    const auto& out = result.program.commands[0];
+    ASSERT_TRUE(out.parsed.has_value());
+    EXPECT_EQ(out.parsed->code, "SET_PRESSURE_ADVANCE");
+    EXPECT_TRUE(out.parsed->isExtendedCommand());
+    EXPECT_EQ(out.parsed->getNamed("ADVANCE"), "0.04");
+    EXPECT_EQ(out.parsed->getNamed("SMOOTH_TIME"), "0.04");
+    // Verbatim text stays authoritative for re-emission.
+    EXPECT_EQ(out.text, cmd.text);
+}
+
 TEST(OptimalCompressorTest, CommandsSortBySourceSThenInputOrder) {
     auto path = gcode_export_test::makePolylinePath(
         {{0, 0, 0}, {5, 0, 0}, {10, 0, 0}});

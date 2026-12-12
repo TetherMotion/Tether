@@ -29,8 +29,10 @@
 #pragma once
 
 #include "GCodeTypes.hpp"
+#include "ParsedCommandLine.hpp"
 #include "motion/InterpolationStrategy.hpp"
 
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -64,6 +66,12 @@ struct PlanningCommand {
     int32_t lineNumber = -1;          ///< 1-based source line number
     std::string text;                 ///< verbatim line text, trimmed
     std::size_t afterSegmentIndex = 0;///< segments emitted before this line
+    /**
+     * Optional structured parse of `text`, populated by a dialect
+     * parser (e.g. the Klipper bridge in tether_klipper). `text`
+     * remains the authoritative verbatim line for re-emission.
+     */
+    std::optional<ParsedCommandLine> parsed;
 };
 
 /**@brief Result of building PlanningSegments from G-code text. */

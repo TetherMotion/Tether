@@ -145,6 +145,7 @@ PlanningSegmentNurbsResult piecewiseNurbsFromSegments(
             pc.arcLength = cumulativeArcLength;
             pc.sourceOrder = cmds[cmdPos].lineNumber;
             pc.text = cmds[cmdPos].text;
+            pc.parsed = cmds[cmdPos].parsed;
             passthroughOut.push_back(std::move(pc));
             passthroughBreakPieces.push_back(curves.size());
             ++cmdPos;

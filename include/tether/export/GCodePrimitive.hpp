@@ -10,11 +10,13 @@
 #pragma once
 
 #include "GCodeCompressionTypes.hpp"
+#include "tether/gcode/ParsedCommandLine.hpp"
 #include "tether/motion_planner/geometry/PiecewiseNurbsPath.hpp"
 #include "tether/motion_planner/geometry/Vector.hpp"
 
 #include <cstddef>
 #include <limits>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -107,6 +109,13 @@ struct ExportedCommand {
     double sourceS = 0.0;       ///< source arc-length position
     std::string text;           ///< verbatim line text (no newline)
     std::size_t inputOrder = 0; ///< stable ordering among zero-length events
+    /**
+     * Optional structured parse of `text` carried through from the
+     * builder/converter (populated by a dialect parser such as the
+     * Klipper bridge in tether_klipper). `text` remains authoritative
+     * for verbatim re-emission.
+     */
+    std::optional<GCode::ParsedCommandLine> parsed;
 };
 
 /** @brief Optional metadata describing input semantics beyond raw geometry. */

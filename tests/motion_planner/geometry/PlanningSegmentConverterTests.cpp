@@ -325,6 +325,31 @@ TEST(PlanningSegmentConverterTest, PassthroughCommandForcesRecompressionBreak) {
     EXPECT_GE(result.path.numPieces(), 2u);
 }
 
+TEST(PlanningSegmentConverterTest, PassthroughCommandCarriesParsedMetadata) {
+    // A structured parse attached to a PlanningCommand (e.g. by the
+    // Klipper bridge) must survive conversion onto the PassthroughCommand.
+    Position a{}, b{};
+    b[0] = 10.0;
+    std::vector<PlanningSegment> segs;
+    segs.push_back(makeLineSegment(a, b));
+
+    GCode::PlanningCommand cmd;
+    cmd.lineNumber = 5;
+    cmd.text = "SET_PRESSURE_ADVANCE ADVANCE=0.04";
+    cmd.afterSegmentIndex = 1;
+    cmd.parsed.emplace();
+    cmd.parsed->code = "SET_PRESSURE_ADVANCE";
+    cmd.parsed->namedParams["ADVANCE"] = "0.04";
+    std::vector<GCode::PlanningCommand> cmds{cmd};
+
+    auto result = piecewiseNurbsFromSegments(
+        segs, SegmentRecompressOptions{}, &cmds);
+    ASSERT_EQ(result.commands.size(), 1u);
+    ASSERT_TRUE(result.commands[0].parsed.has_value());
+    EXPECT_EQ(result.commands[0].parsed->code, "SET_PRESSURE_ADVANCE");
+    EXPECT_EQ(result.commands[0].parsed->getNamed("ADVANCE"), "0.04");
+}
+
 TEST(PlanningSegmentConverterTest, NoCommandsKeepsLegacyBehaviour) {
     Position a{}, b{};
     b[0] = 10.0;

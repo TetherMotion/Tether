@@ -78,6 +78,12 @@ struct PassthroughCommand {
     double arcLength = 0.0;       ///< arc length along the path at the command
     std::int64_t sourceOrder = 0; ///< source line number (stable ordering)
     std::string text;             ///< verbatim line text
+    /**
+     * Optional structured parse of `text` carried over from
+     * PlanningCommand::parsed (populated by a dialect parser such as
+     * the Klipper bridge). `text` remains authoritative for re-emission.
+     */
+    std::optional<GCode::ParsedCommandLine> parsed;
 };
 
 /**@brief Result of converting PlanningSegments to a NURBS path. */

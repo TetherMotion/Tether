@@ -24,6 +24,7 @@
 #include <tether/export/GCodeExecutionModel.hpp>
 #include <tether/export/MotionPlanGCodeExport.hpp>
 #include <tether/export/SVGExporter.hpp>
+#include <tether/klipper/klippy/GCodeExportBridge.hpp>
 
 #include <algorithm>
 #include <cctype>
@@ -199,6 +200,12 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    // Parse every preserved non-motion line with the klippy G-code
+    // parser so consumers receive the full command metadata (command
+    // word, params, named params) as objects — the verbatim text stays
+    // authoritative for re-emission.
+    tether::klipper::klippy::attachParsedCommands(parseResult.commands);
+
     // 5-6. Convert to NURBS path, carrying the builder's passthrough
     //     commands through at their source arc-length positions.
     auto nurbsResult =
@@ -299,6 +306,7 @@ int main(int argc, char** argv) {
         cmd.sourceS = c.arcLength;
         cmd.text = c.text;
         cmd.inputOrder = static_cast<std::size_t>(c.sourceOrder);
+        cmd.parsed = c.parsed;
         commands.push_back(std::move(cmd));
     }
 
