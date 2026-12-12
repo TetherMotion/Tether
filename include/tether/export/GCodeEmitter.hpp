@@ -11,7 +11,19 @@
 
 namespace GCodeExport {
 
-/** @brief Target G-code dialect. */
+/**
+ * @brief Target G-code dialect.
+ *
+ * `RS274Tether` is Tether's RS274-flavored subset — it round-trips through
+ * Tether's own interpreter, but is NOT fully LinuxCNC-compatible:
+ * dwells are emitted as `G4 S<seconds>`, while RS274-NGC/LinuxCNC defines
+ * dwell only as `G4 P<seconds>` and has no `S` parameter for `G4`.
+ * (Tether's interpreter additionally reads `G4 P` as *milliseconds* — the
+ * Klipper/Marlin convention — so the two sides cannot share one letter.)
+ * The dialect is also geometry-only: programs carrying auxiliary E
+ * channels are rejected up front. If LinuxCNC-compatible output is ever
+ * required, add a separate dialect value rather than overloading this one.
+ */
 enum class GCodeDialect {
     Klipper,
     RS274Tether,  // Tether interpreter-compatible RS274-like subset

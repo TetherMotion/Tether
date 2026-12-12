@@ -357,6 +357,10 @@ Error Interpreter::dispatchGCode(double gcode, const Block& block,
         case ModalGroup::NON_MODAL: {
             switch (gnum) {
                 case 4: { // G4 — Dwell
+                    // NOTE: this is the Klipper/Marlin convention, not
+                    // RS274-NGC — here P is MILLISECONDS and S is seconds.
+                    // Do not "fix" P to seconds: LinuxCNC-style files are
+                    // out of scope for this interpreter.
                     double seconds = 0;
                     if (block.hasWord(WordLetter::P))
                         seconds = block.getWord(WordLetter::P) / 1000.0;

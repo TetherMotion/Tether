@@ -490,12 +490,20 @@ EmitResult GCodeEmitter::emit(const ExportProgram& program) const {
                         a == 0 ? &lastX : (a == 1 ? &lastY : &lastZ);
                     *last = q;
                 }
+                const double qFeed =
+                    quantize(ev.feedMmPerMin, options_.feedPrecision);
                 out << " E" << formatFixed(qDelta, options_.extrusionPrecision)
-                    << " F"
-                    << formatFixed(quantize(ev.feedMmPerMin,
-                                            options_.feedPrecision),
-                                   options_.feedPrecision)
+                    << " F" << formatFixed(qFeed, options_.feedPrecision)
                     << "\n";
+                // Invariant: every line the emitter writes that changes
+                // machine modal state must update the corresponding
+                // tracker (lastX/Y/Z above; modalMotion/lastF here). The
+                // explicit G1 latches the motion mode and the F word the
+                // feedrate — omitting the updates would make later blocks
+                // wrongly modal-omit words they need (F800 executing at a
+                // retraction feed of 3000).
+                modalMotion = "G1";
+                lastF = qFeed;
                 activeMotion = "G1";
             }
             ++nextZero;

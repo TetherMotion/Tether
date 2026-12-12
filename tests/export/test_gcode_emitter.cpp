@@ -405,6 +405,77 @@ TEST(GCodeEmitterTest, AuxEventsRemainEmittableWithoutContinuousProvider) {
     EXPECT_NE(result.text.find("E0.25"), std::string::npos);
 }
 
+TEST(GCodeEmitterTest, AuxEventFeedDoesNotDesynchronizeMotionFeed) {
+    // Regression: an aux line's F word sets the machine feedrate, so the
+    // modal tracker must adopt it. Otherwise a later block whose feed
+    // equals the STALE pre-aux value gets F omitted and executes at the
+    // auxiliary event's feedrate (e.g. a 3000 mm/min retraction).
+    const auto programWithFeeds = [](double feed2) {
+        ExportProgram program;
+        program.auxChannelNames = {"E"};
+        auto p1 = linePrim(v3(0, 0, 0), v3(10, 0, 0), 800.0,
+                           MotionRole::Feed, 0.0, 10.0);
+        p1.auxBegin = {0.0};
+        p1.auxEnd = {0.5};
+        program.primitives.push_back(p1);
+        ExportedAuxEvent ev;
+        ev.sourceS = 10.0;
+        ev.position = v3(10, 0, 0);
+        ev.auxDelta = {-0.8};
+        ev.feedMmPerMin = 3000.0;
+        ev.inputOrder = 0;
+        program.auxEvents.push_back(ev);
+        auto p2 = linePrim(v3(10, 0, 0), v3(30, 0, 0), feed2,
+                           MotionRole::Feed, 10.0, 30.0);
+        p2.auxBegin = {-0.3};
+        p2.auxEnd = {0.7};
+        program.primitives.push_back(p2);
+        return program;
+    };
+    const auto secondMotionLine = [](const std::string& text) {
+        const auto x30 = text.find("X30");
+        EXPECT_NE(x30, std::string::npos);
+        if (x30 == std::string::npos) return std::string();
+        const auto eol = text.find('\n', x30);
+        return text.substr(x30, eol == std::string::npos
+                                       ? std::string::npos
+                                       : eol - x30);
+    };
+
+    // Variant 1: block 2 feed equals the stale pre-aux feed (F800). The
+    // machine is at F3000 after the aux line, so F800 must be re-emitted.
+    {
+        GCodeEmitter emitter(quietOptions());
+        const auto result = emitter.emit(programWithFeeds(800.0));
+        ASSERT_EQ(result.error.code, ExportErrorCode::None);
+        const std::string line = secondMotionLine(result.text);
+        ASSERT_FALSE(line.empty());
+        EXPECT_NE(line.find("F800"), std::string::npos)
+            << "aux event changed machine feedrate but F was modal-omitted";
+    }
+    // Variant 2: block 2 feed differs from both stale values (F900) —
+    // must still be emitted.
+    {
+        GCodeEmitter emitter(quietOptions());
+        const auto result = emitter.emit(programWithFeeds(900.0));
+        ASSERT_EQ(result.error.code, ExportErrorCode::None);
+        const std::string line = secondMotionLine(result.text);
+        ASSERT_FALSE(line.empty());
+        EXPECT_NE(line.find("F900"), std::string::npos);
+    }
+    // Variant 3: minimization disabled — every word emitted regardless.
+    {
+        EmitterOptions options = quietOptions();
+        options.minimizeModalWords = false;
+        GCodeEmitter emitter(options);
+        const auto result = emitter.emit(programWithFeeds(800.0));
+        ASSERT_EQ(result.error.code, ExportErrorCode::None);
+        const std::string line = secondMotionLine(result.text);
+        ASSERT_FALSE(line.empty());
+        EXPECT_NE(line.find("F800"), std::string::npos);
+    }
+}
+
 TEST(GCodeEmitterTest, Rs274RejectsAuxiliaryChannels) {
     ExportProgram program;
     auto p = linePrim(v3(0, 0, 0), v3(10, 0, 0), 6000.0);

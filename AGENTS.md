@@ -1139,20 +1139,35 @@ into lines or lines+arcs with an analytical Bernstein certificate
 - Parser limitation: E-only moves without any XYZ word (`G1 E-0.8`) produce
   no `MotionSegment`, so they cannot become auxiliary events. A zero-length
   extrusion move that repeats an axis word (`G1 X10 Y0 E-0.8`) is captured.
+- Dialect limits: `RS274Tether` emits `G4 S<seconds>` dwells (LinuxCNC
+  knows only `G4 P<seconds>`) and rejects auxiliary E channels entirely —
+  it is geometry-only and round-trips only through Tether's interpreter.
+  The interpreter reads `G4 P` as milliseconds (Klipper convention), not
+  RS274-NGC seconds; see `GCodeInterpreter_gcodes.cpp` case 4.
 - The line certificate's transition-zone union bound is restricted to the
   regions reachable across the sign roots in that zone (Before/Interior vs
   Interior/After); the unrestricted three-way bound is catastrophically loose
   near endpoints.
 - Pruning is conservative and sound: the compressor only skips candidates
   proven impossible (arc chord > 2*maxArcRadius; line interval midpoint farther
-  than the emission-reserved tolerance from the candidate segment). Full
-  Gribov combinatorial FW/BW reach arrays are deliberately NOT used because
-  they cannot be made sound for the general candidate model; the randomized
-  equivalence test pins that pruning never changes the optimum.
-- Lines+arcs `exactOptimalWithinDeclaredModel` stays false: the §8.4.3 gate
-  (a complete certified fixed-end continuous-edge existence proof with
-  angular-sector constraints) is not implemented, and the plan forbids
-  claiming exact optimality before it is. Lines-only strict mode is exact.
+  than the emission-reserved tolerance from the candidate segment; per-plane
+  vertex-annulus probe for arcs). Full Gribov combinatorial FW/BW reach
+  arrays are deliberately NOT used because they cannot be made sound for the
+  general candidate model; the randomized equivalence test pins that pruning
+  never changes the optimum. `disableReachPruning` disables the probes for
+  A/B comparison.
+- The §8.4.3 fixed-end arc existence gate IS implemented: a certified
+  1-D branch-and-bound over the chord-bisector parameter λ in
+  `fitArc` (per-edge radial containment, angular sign, sweep bound,
+  interval-arithmetic pruning, certificate-authoritative witnesses). It is
+  exact only for piecewise-linear input — its necessary conditions are
+  chord-based — and resolution-limited at `lambdaFloor` (~1e-12·scale), so
+  arcs certifiable only inside tiny λ-intervals or exactly at the
+  tolerance boundary can be missed.
+- Lines+arcs `exactOptimalWithinDeclaredModel` is `true` only when every
+  input piece is degree-1 (the gate then proves candidate-family
+  completeness); input containing curved pieces reports `false` with the
+  piecewise-linear-only explanation. Lines-only strict mode is exact.
 
 ## Building with Klipper in this tree
 
