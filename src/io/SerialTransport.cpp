@@ -10,8 +10,39 @@
 #include <termios.h>
 #include <unistd.h>
 #include <sys/select.h>
+#include <sys/ioctl.h>
 #include <cerrno>
 #include <cstring>
+#endif
+
+#if defined(__linux__)
+// Kernel UAPI termios2 layout (stable ABI, asm-generic/termbits.h). The
+// legacy TCSETS termios has no c_ispeed/c_ospeed fields, so arbitrary baud
+// rates can only round-trip through TCGETS2/TCSETS2 — cfsetspeed()/
+// cfsetospeed() reject non-B* rates on glibc < 2.42. The tag name matches
+// the kernel's so the TCGETS2/TCSETS2 ioctl macros resolve to the same
+// 44-byte ABI. Defined locally because <asm/termbits.h> conflicts with
+// glibc's struct termios.
+struct termios2 {
+    tcflag_t c_iflag;
+    tcflag_t c_oflag;
+    tcflag_t c_cflag;
+    tcflag_t c_lflag;
+    cc_t c_line;
+    cc_t c_cc[19];
+    speed_t c_ispeed;
+    speed_t c_ospeed;
+};
+
+#ifndef BOTHER
+// BOTHER selects c_ispeed/c_ospeed for non-standard baud rates. On Linux
+// BOTHER == CBAUDEX; both live only in kernel headers glibc does not
+// expose via <termios.h>.
+#ifndef CBAUDEX
+#define CBAUDEX 000000010000
+#endif
+#define BOTHER CBAUDEX
+#endif
 #endif
 
 namespace tether { namespace io {
@@ -95,10 +126,11 @@ bool PosixSerialDriver::open(const char* port, uint32_t baudRate) {
     }
 
     speed_t spd = baudToSpeed(baudRate);
-    if (spd == B0) {
-        // Non-standard baud rate (e.g. 250000 for Klipper): use cfsetspeed
-        // which accepts arbitrary numeric rates on Linux.
-        cfsetspeed(&tty, static_cast<speed_t>(baudRate));
+    const bool customBaud = (spd == B0);
+    if (customBaud) {
+        // Non-standard baud rate (e.g. 250000 for Klipper). cfsetspeed()
+        // rejects non-B* rates on glibc < 2.42; the termios2 ioctl path
+        // below carries the real rate. c_cflag baud bits are fixed there.
     } else {
         cfsetospeed(&tty, spd);
         cfsetispeed(&tty, spd);
@@ -116,6 +148,38 @@ bool PosixSerialDriver::open(const char* port, uint32_t baudRate) {
 
     tty.c_cc[VMIN]  = 0;
     tty.c_cc[VTIME] = 1;  // 100ms timeout
+
+#if defined(__linux__) && defined(TCSETS2)
+    if (customBaud) {
+        struct termios2 t2 {};
+        if (::ioctl(fd_, TCGETS2, &t2) != 0) {
+            ::close(fd_);
+            fd_ = -1;
+            return false;
+        }
+        t2.c_iflag = tty.c_iflag;
+        t2.c_oflag = tty.c_oflag;
+        t2.c_lflag = tty.c_lflag;
+        t2.c_line = tty.c_line;
+        std::memcpy(t2.c_cc, tty.c_cc, sizeof(t2.c_cc));
+        t2.c_cflag =
+            (tty.c_cflag & ~static_cast<tcflag_t>(CBAUD)) | BOTHER;
+        t2.c_ispeed = baudRate;
+        t2.c_ospeed = baudRate;
+        if (::ioctl(fd_, TCSETS2, &t2) != 0) {
+            ::close(fd_);
+            fd_ = -1;
+            return false;
+        }
+        return true;
+    }
+#endif
+    if (customBaud) {
+        // Non-Linux fallback: no portable way to express arbitrary baud.
+        ::close(fd_);
+        fd_ = -1;
+        return false;
+    }
 
     if (tcsetattr(fd_, TCSANOW, &tty) != 0) {
         ::close(fd_);
