@@ -379,6 +379,21 @@ public:
                                               capPiece, aCent, limits));
                     }
                 }
+                // Authority probe at the midpoint: the per-axis
+                // accel/jerk constraint coefficients (T, κ=0, jounce=0)
+                // are position-invariant along a straight piece, so one
+                // interior probe represents the entire piece exactly.
+                // Without it a straight piece contributes no interior
+                // evaluation point at all — endpoints are honoured by
+                // boundary speeds, not the interior authority pass —
+                // and per-axis accel/jerk limits (plus feedforward-
+                // coupled constraints such as pressure advance) would
+                // go unevaluated on the most common piece type.
+                const double uMid = 0.5 * (piece.knotMin() + piece.knotMax());
+                const double sMid = sLo + piece.arcLengthTo(uMid);
+                if (sMid > sL + 1e-9 && sMid < sR - 1e-9) {
+                    res.authorityProbes.push_back(sMid);
+                }
             }
         }
 

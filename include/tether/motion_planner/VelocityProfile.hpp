@@ -66,6 +66,47 @@ struct AxisLimits {
     /**Maximum snap (jerk derivative) per axis (units/second⁴) - optional */
     std::array<T, NumAxes> maxSnap;
 
+    /**
+     * @brief Per-axis velocity-feedforward coupling coefficient [seconds].
+     *
+     * Models a feedforward position offset applied downstream of the
+     * velocity planner — pressure advance being the canonical example:
+     * the physical axis position is `p_phys(t) = p(t) + c·v(t)` where
+     * `c` is this coefficient and `v(t)` the nominal axis velocity.
+     *
+     * Differentiating the offset chain gives the physical demand the
+     * hardware actually executes:
+     *
+     *   v_phys = v + c·a      (velocity demand)
+     *   a_phys = a + c·j      (acceleration demand)
+     *   j_phys = j + c·s      (jerk demand)
+     *
+     * When the coefficient is non-zero the planner tightens this axis's
+     * constraint evaluation so that the *physical* quantities — not the
+     * nominal ones — stay within maxVelocity/maxAcceleration/maxJerk.
+     * Zero (the default) reproduces the classical uncoupled behaviour.
+     *
+     * Any axis may carry a coupling: multiple extruders in a multi-tool
+     * machine each get their own coefficient, and non-extruder auxiliary
+     * axes (A/B/C, syringe pumps, ...) couple identically. Axes that are
+     * stationary on a piece (tangent/curvature/jounce ≈ 0) contribute no
+     * coupling terms there, so inactive tools self-exempt.
+     */
+    std::array<T, NumAxes> velocityFeedforward;
+
+    /**
+     * @brief Per-axis flag: coupling applies only when other axes move.
+     *
+     * When true, the feedforward coupling for this axis is only
+     * enforced at path points where at least one *other* axis has a
+     * significant tangent component. This reproduces the classic
+     * pressure-advance gate (PA applies to printing moves with X/Y
+     * motion, not to extrusion-only retractions) and avoids the
+     * near-infeasibility the coupling would otherwise impose on
+     * single-axis moves of the coupled axis itself.
+     */
+    std::array<bool, NumAxes> feedforwardRequiresOtherAxes;
+
     /**Whether jerk limits are enabled */
     bool jerkLimitEnabled = false;
 
@@ -80,6 +121,8 @@ struct AxisLimits {
         maxAcceleration.fill(T(500));   // 500 units/sec²
         maxJerk.fill(T(5000));          // 5000 units/sec³
         maxSnap.fill(T(50000));         // 50000 units/sec⁴
+        velocityFeedforward.fill(T(0));
+        feedforwardRequiresOtherAxes.fill(false);
     }
 
     /**
@@ -94,8 +137,18 @@ struct AxisLimits {
         maxAcceleration.fill(accel);
         maxJerk.fill(jerk);
         maxSnap.fill(snap);
+        velocityFeedforward.fill(T(0));
+        feedforwardRequiresOtherAxes.fill(false);
         jerkLimitEnabled = (jerk > T(0));
         snapLimitEnabled = (snap > T(0));
+    }
+
+    /**True when any axis carries a non-zero feedforward coupling. */
+    bool hasFeedforwardCoupling() const {
+        for (const T& c : velocityFeedforward) {
+            if (c != T(0)) return true;
+        }
+        return false;
     }
 };
 

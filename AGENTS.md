@@ -791,6 +791,69 @@ New test files are automatically picked up by CMake on re-configure.
 - `test_klipper_tier_features.cpp` is the largest test file (1092 lines) and
   could be split for better parallelization
 
+## Pressure advance and feedforward-coupled velocity planning
+
+Pressure advance (PA) offsets the extruder position by `PA·v_e`, so the
+physical extruder demand is the nominal kinematics amplified by the PA
+derivative chain: velocity demand `v + c·a`, accel demand `a + c·j`, jerk
+demand `j + c·s`. PA is applied post-planning in all application paths
+(host trapq port, `MotionTranslator` analytical/sampled), so without
+planner coupling the physical demand can exceed configured extruder
+limits invisibly (measured +13% velocity / +32% accel at PA=0.1).
+
+Tether implements planner-side **coupled constraints** in the Pareto
+analytical planner (`AxisLimits::velocityFeedforward[i]` per axis +
+`feedforwardRequiresOtherAxes[i]` gate reproducing the classic PA-on-print-
+moves-only semantics). Any axis can couple — multiple extruders, A/B/C
+axes — stationary axes self-exempt on pieces they don't move. The
+constraint evaluation applies physical-demand algebra in
+`accelBoundsFromCoeffs`/`etaBoundsFromCoeffs`/`coupledVelocityFeasible`:
+the accel constraint's effective tangent coefficient becomes
+`T + 3c·κ·v`, the uncontrolled jerk term is worst-cased by the
+**pulse-realizable jerk** `min(j, √(a·snap))` (NOT the raw jerk limit —
+that makes realistic configs infeasible), jerk constraints are tightened
+by `|c·T|·snapBudget` (geometric snap neglected — needs 4th-order path
+derivatives, same limitation as per-axis snap generally). Sound but
+conservative (worst-case sign alignment) — measured ~1.5× duration cost
+where 5% would physically suffice; use the certifier for exact feedback.
+
+`PhysicalDemandCertifier.hpp` (`certifyPhysicalDemand(plan, limits)`)
+evaluates the FINISHED profile exactly — instantaneous v/a/j per axis —
+and reports physical peaks, utilization, violations. Complements the
+conservative planning with exact measurement; regression-tests its
+soundness.
+
+CRITICAL structural fix that came with this: degree-1 (straight) pieces
+previously had NO interior authority evaluation points (envelope
+candidates are endpoints only, excluded from the interior pass), so
+per-axis accel/jerk limits were never enforced on straight moves at all.
+`ExactEnvelope` now emits a midpoint authority probe for degree-1 pieces
+(coefficients are position-invariant there — one probe exactly represents
+the piece).
+
+Limitations: coupling only in the Pareto planner (SCurve is path-level
+only); non-linear PA models use the linear coefficient as linearization
+anchor. Full docs: `docs/extrusion/PressureAdvance.md`. Tests:
+`CoupledFeedforwardConstraintTests.cpp` (9 tests in the integration
+binary, incl. curved-geometry soundness).
+
+Klipper-layer integration (`KlippyInstance` + `MotionDispatcher`):
+`max_extrude_only_velocity`/`max_extrude_only_accel` wire as real E-axis
+per-axis limits (upstream applies them to extrusion-only moves only and
+leaves printing moves unconstrained; Tether treats them as the hardware
+limits they physically are). `MotionDispatcher::setPressureAdvanceConfig`
+centralizes the coupling sync — while PA is active it sets
+`velocityFeedforward[3]` + the gate AND switches the profiler to
+ParetoTimeEnergy (SCurve is path-level only and would silently ignore
+coupling); disabling PA restores the caller-configured profiler. Applies
+at construction AND runtime SET_PRESSURE_ADVANCE — each move builds its
+MotionPlanBuilder from the live config, so sync takes effect next move.
+Inspect via `activeProfilerType()`/`activeLimits()`. PA-gated tests:
+`KlipperDispatcherCoupling.*` in test_klipper_extrusion_compensation.cpp
+(compile only when TETHER_ENABLE_PRESSURE_ADVANCE=ON — note this build
+has it OFF, so they need a PA-enabled build or standalone compile to
+actually run).
+
 ## Non-Newtonian Extrusion Compensation
 
 Tether extends Klipper's pressure advance with non-Newtonian rheology models

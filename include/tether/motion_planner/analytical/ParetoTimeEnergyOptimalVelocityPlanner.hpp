@@ -2690,12 +2690,31 @@ private:
                 static_cast<T>(s), T(0), T(0), path_));
         }
 
+        // Worst-case jerk the pulse construction can command. The
+        // coupling reserve for the c·T·η term must cover the jerk that
+        // can physically coincide with high acceleration inside a pulse.
+        // The pulse construction itself caps peak jerk at
+        // min(jerkBound, sqrt(accel·snap)) — see makePulse() — so the
+        // reserve uses that pulse-realizable jerk rather than the raw
+        // configured jerk limit (which no pulse ever reaches, and whose
+        // use would make realistic extruder configurations infeasible
+        // outright). Because the pulse-realizable jerk depends on the
+        // accel bound and the reserve is computed before the pass, the
+        // initial (largest) accel budget is used — the piece accel bound
+        // only shrinks from here, so the reserve stays sound throughout.
+        const double etaBudgetShared = std::min(
+            bounds.jerk,
+            std::sqrt(std::max(bounds.acceleration, 1.0) * bounds.snap));
+        // Worst-case snap budget for the c·snap jerk-coupling reserve.
+        const double snapBudget = bounds.snap;
         const auto accelBoundsAt = [&](size_t i, double velocity) {
-            return accelBoundsFromCoeffs(authCoeffs[i], velocity);
+            return accelBoundsFromCoeffs(authCoeffs[i], velocity,
+                                         etaBudgetShared);
         };
         const auto etaBoundsAt = [&](size_t i, double velocity,
                                      double accel) -> EtaBounds {
-            return etaBoundsFromCoeffs(authCoeffs[i], velocity, accel);
+            return etaBoundsFromCoeffs(authCoeffs[i], velocity, accel,
+                                       snapBudget);
         };
 
         // Acceleration constraints depend on speed. The symmetric
@@ -2759,9 +2778,21 @@ private:
                 const auto [aMin, aMax] = accelBoundsAt(pi, v);
                 return std::min(aMax, -aMin);
             };
+            // Coupled velocity feasibility: the physical velocity demand
+            // of feedforward-coupled axes (v + c·a in the worst-case
+            // sign alignment) must fit the axis velocity limit. The
+            // trial accel is the piece's own symmetric authority at v,
+            // capped by the running accel bound — consistent with what
+            // the pulse can actually command here.
+            const auto coupledVelOk = [&](double v, double aSym) {
+                return coupledVelocityFeasible(
+                    authCoeffs[pi], v,
+                    std::min(aSym, bounds.acceleration));
+            };
 
             double symmetric = symmetricAt(vLocal);
             if (symmetric < accelHeadroom ||
+                !coupledVelOk(vLocal, symmetric) ||
                 !pulseFits(vLocal,
                            std::min(symmetric, bounds.acceleration),
                            bounds.jerk)) {
@@ -2770,6 +2801,7 @@ private:
                     const double mid = 0.5 * (lo + hi);
                     const double sym = symmetricAt(mid);
                     if (sym >= accelHeadroom &&
+                        coupledVelOk(mid, sym) &&
                         pulseFits(mid,
                                   std::min(sym, bounds.acceleration),
                                   bounds.jerk)) lo = mid;
@@ -3542,26 +3574,77 @@ private:
         return std::max(limit, 0.0);
     }
 
-    /**Acceleration bounds [a_min, a_max] from point coefficients. */
+    /**
+     * @brief Effective feedforward coupling for an axis at a point.
+     *
+     * Returns the configured coefficient, or zero when the
+     * `feedforwardRequiresOtherAxes` gate applies and no other axis has
+     * a significant tangent component here (the classic pressure-
+     * advance gate: no coupling on extrusion-only motion).
+     */
+    double couplingAtPoint(const KinematicCoefficients& c,
+                           std::size_t axis) const {
+        const double ci =
+            static_cast<double>(limits_.axis.velocityFeedforward[axis]);
+        if (ci == 0.0) return 0.0;
+        if (!limits_.axis.feedforwardRequiresOtherAxes[axis]) return ci;
+        for (std::size_t j = 0; j < c.dim; ++j) {
+            if (j != axis && std::abs(c.tangent[j]) > 1e-3) return ci;
+        }
+        return 0.0;
+    }
+
+    /**
+     * @brief Acceleration bounds [a_min, a_max] from point coefficients.
+     *
+     * For axes with a feedforward coupling c (pressure advance), the
+     * constraint applies to the *physical* acceleration the hardware
+     * executes, not the nominal one:
+     *
+     *   a_phys,i = T_i·a + κ_i·v²                       (nominal)
+     *            + c·(T_i·η + jounce_i·v³ + 3κ_i·v·a)   (coupling)
+     *
+     * Collecting the control variable a:
+     *
+     *   |(T_i + 3c·κ_i·v)·a + (κ_i·v² + c·jounce_i·v³) + c·T_i·η| ≤ amax_i
+     *
+     * The jerk η is not yet bounded when acceleration authority is
+     * evaluated (bounds are computed acceleration-first), so its
+     * contribution is worst-cased over ±etaBudget — the operational
+     * jerk ceiling the eta pass can command. Since the piece jerk bound
+     * only shrinks from there, the reserve is sound (conservative).
+     * With c = 0 the expression collapses to the classical uncoupled
+     * form exactly.
+     */
     std::pair<double, double> accelBoundsFromCoeffs(
-        const KinematicCoefficients& c, double v) const {
+        const KinematicCoefficients& c, double v, double etaBudget = 0.0) const {
         double a_min = -static_cast<double>(limits_.path.maxPathAcceleration);
         double a_max =  static_cast<double>(limits_.path.maxPathAcceleration);
 
         double v2 = v * v;
+        double v3 = v2 * v;
         for (size_t i = 0; i < Dim && i < c.tangent.size(); ++i) {
             double Ti = c.tangent[i];
             double kappai_v2 = c.curvature[i] * v2;
             double axMaxI = static_cast<double>(limits_.axis.maxAcceleration[i]);
 
-            if (std::abs(Ti) > static_cast<double>(MathConstants::EPSILON)) {
-                double a_lo = (-axMaxI - kappai_v2) / Ti;
-                double a_hi = ( axMaxI - kappai_v2) / Ti;
+            const double ci = couplingAtPoint(c, i);
+            // Coefficient of a and the constant term of the physical
+            // acceleration; identical to the uncoupled form when ci = 0.
+            const double coeffA = Ti + 3.0 * ci * c.curvature[i] * v;
+            const double constTerm = kappai_v2 + ci * c.jounce[i] * v3;
+            // Worst-case reserve for the uncontrolled jerk contribution.
+            const double reserve = std::abs(ci * Ti) * etaBudget;
+            const double budget = axMaxI - reserve;
+
+            if (std::abs(coeffA) > static_cast<double>(MathConstants::EPSILON)) {
+                double a_lo = (-budget - constTerm) / coeffA;
+                double a_hi = ( budget - constTerm) / coeffA;
                 if (a_lo > a_hi) std::swap(a_lo, a_hi);
                 a_min = std::max(a_min, a_lo);
                 a_max = std::min(a_max, a_hi);
             } else {
-                if (std::abs(kappai_v2) > axMaxI) {
+                if (std::abs(constTerm) > budget) {
                     return {1.0, -1.0};  // infeasible
                 }
             }
@@ -3569,9 +3652,24 @@ private:
         return {a_min, a_max};
     }
 
-    /**Eta bounds [eta_min, eta_max] from point coefficients. */
+    /**
+     * @brief Eta bounds [eta_min, eta_max] from point coefficients.
+     *
+     * For coupled axes the physical jerk is
+     *
+     *   j_phys,i = j_nom,i + c·snap_nom,i
+     *
+     * and the constraint |j_phys,i| ≤ jmax_i is enforced as a tightened
+     * nominal bound |j_nom,i| ≤ jmax_i − |c·T_i|·snapBudget. The
+     * tangential snap component T_i·σ is exact for straight-line motion
+     * (the dominant extrusion case); geometric snap contributions would
+     * require fourth-order arc-length derivatives, which the path
+     * interface does not expose — the same documented limitation that
+     * makes per-axis snap limits infeasible in this solver generally.
+     */
     EtaBounds etaBoundsFromCoeffs(
-        const KinematicCoefficients& c, double v, double a) const {
+        const KinematicCoefficients& c, double v, double a,
+        double snapBudget = 0.0) const {
         EtaBounds b;
         b.eta_min = -static_cast<double>(limits_.path.maxPathJerk);
         b.eta_max =  static_cast<double>(limits_.path.maxPathJerk);
@@ -3598,6 +3696,15 @@ private:
 
             if (!limits_.axis.jerkLimitEnabled || jMaxI <= 0.0) continue;
 
+            // Coupling reserve: worst-case c·snap contribution.
+            const double ci = couplingAtPoint(c, i);
+            jMaxI -= std::abs(ci * alpha) * snapBudget;
+            if (jMaxI <= 0.0) {
+                b.eta_min = 1.0;
+                b.eta_max = -1.0;
+                return b;
+            }
+
             if (std::abs(alpha) > static_cast<double>(MathConstants::EPSILON)) {
                 double eta_lo = (-jMaxI - beta) / alpha;
                 double eta_hi = ( jMaxI - beta) / alpha;
@@ -3613,6 +3720,42 @@ private:
             }
         }
         return b;
+    }
+
+    /**
+     * @brief Coupled velocity feasibility at (coeffs, v, aBudget).
+     *
+     * The physical velocity demand of a coupled axis is
+     *
+     *   v_phys,i = T_i·v + c·(T_i·a + κ_i·v²)
+     *
+     * which the planner must keep within ±vmax_i. Since the velocity
+     * envelope is evaluated before the pulse shape is known, the accel
+     * contribution is worst-cased over ±aBudget with sign alignment:
+     *
+     *   |T_i|·v + |c·T_i|·aBudget + |c·κ_i|·v² ≤ vmax_i
+     *
+     * This is conservative during cruise (where a = 0 and the coupling
+     * term vanishes) but sound everywhere. Purely geometric for
+     * uncoupled axes — with c = 0 the check reduces to the classical
+     * per-axis velocity limit already present in the envelope.
+     */
+    bool coupledVelocityFeasible(const KinematicCoefficients& c, double v,
+                                 double aBudget) const {
+        if (!limits_.axis.hasFeedforwardCoupling()) return true;
+        const double v2 = v * v;
+        for (size_t i = 0; i < Dim && i < c.tangent.size(); ++i) {
+            const double ci = couplingAtPoint(c, i);
+            if (ci == 0.0) continue;
+            const double Ti = std::abs(c.tangent[i]);
+            const double demand = Ti * v +
+                                  std::abs(ci * c.tangent[i]) * aBudget +
+                                  std::abs(ci * c.curvature[i]) * v2;
+            if (demand > static_cast<double>(limits_.axis.maxVelocity[i])) {
+                return false;
+            }
+        }
+        return true;
     }
 
 
