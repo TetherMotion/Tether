@@ -90,6 +90,75 @@ TEST(OptimalCompressorTest, CollinearPiecesBecomeOneLine) {
     EXPECT_EQ(result.program.stats.outputLines, 1u);
 }
 
+TEST(OptimalCompressorTest, CommandsReachProgramAndForceBreaks) {
+    // Collinear pieces compress to a single line — but a command anchored
+    // mid-path must (a) survive into program.commands at its snapped
+    // position and (b) prevent any primitive from spanning its position.
+    auto path = gcode_export_test::makePolylinePath(
+        {{0, 0, 0}, {1, 0, 0}, {2, 0, 0}, {3, 0, 0}, {4, 0, 0}});
+
+    ExportInputMetadata metadata;
+    ExportedCommand cmd;
+    cmd.sourceS = 2.0; // midpoint of the 4 mm path
+    cmd.text = "M106 S200";
+    cmd.inputOrder = 11;
+    metadata.commands.push_back(cmd);
+
+    GCodeOptimalCompressor compressor(optionsWithTolerance(0.02));
+    const auto result = compressor.compress(path, metadata);
+    ASSERT_EQ(result.error.code, ExportErrorCode::None);
+
+    // The command survives verbatim at (approximately) its source
+    // position — node snapping may move it by < piece length.
+    ASSERT_EQ(result.program.commands.size(), 1u);
+    EXPECT_EQ(result.program.commands[0].text, "M106 S200");
+    EXPECT_NEAR(result.program.commands[0].sourceS, 2.0, 1e-9);
+    EXPECT_EQ(result.program.stats.outputCommands, 1u);
+
+    // No primitive may span the command position: every primitive's
+    // source interval lies strictly on one side of sourceS ≈ 2.
+    const double s = result.program.commands[0].sourceS;
+    for (const auto& p : result.program.primitives) {
+        const bool before = p.sourceS1 <= s + 1e-9;
+        const bool after = p.sourceS0 >= s - 1e-9;
+        EXPECT_TRUE(before || after)
+            << "primitive spans command position: [" << p.sourceS0 << ","
+            << p.sourceS1 << "] vs " << s;
+    }
+    // And the break actually split the output (otherwise the test would
+    // be vacuous — collinear input compresses to one line without it).
+    EXPECT_GE(result.program.primitives.size(), 2u);
+}
+
+TEST(OptimalCompressorTest, CommandsSortBySourceSThenInputOrder) {
+    auto path = gcode_export_test::makePolylinePath(
+        {{0, 0, 0}, {5, 0, 0}, {10, 0, 0}});
+
+    ExportInputMetadata metadata;
+    // Deliberately out of order in the input vector.
+    ExportedCommand c2;
+    c2.sourceS = 10.0;
+    c2.text = "M84";
+    c2.inputOrder = 30;
+    ExportedCommand c1;
+    c1.sourceS = 5.0;
+    c1.text = "M106 S100";
+    c1.inputOrder = 20;
+    ExportedCommand c1b;
+    c1b.sourceS = 5.0;
+    c1b.text = "; same-position comment";
+    c1b.inputOrder = 21;
+    metadata.commands = {c2, c1, c1b};
+
+    GCodeOptimalCompressor compressor(optionsWithTolerance(0.02));
+    const auto result = compressor.compress(path, metadata);
+    ASSERT_EQ(result.error.code, ExportErrorCode::None);
+    ASSERT_EQ(result.program.commands.size(), 3u);
+    EXPECT_EQ(result.program.commands[0].text, "M106 S100");
+    EXPECT_EQ(result.program.commands[1].text, "; same-position comment");
+    EXPECT_EQ(result.program.commands[2].text, "M84");
+}
+
 TEST(OptimalCompressorTest, RectangularPathPreservesCornersAtTinyTolerance) {
     auto path = gcode_export_test::makePolylinePath(
         {{0, 0, 0}, {10, 0, 0}, {10, 10, 0}, {0, 10, 0}, {0, 0, 0}});

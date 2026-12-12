@@ -125,6 +125,10 @@ CompressionResult exportMotionPlanGeometry(
         maxOrder = std::max(maxOrder, e.inputOrder);
         anyOrder = true;
     }
+    for (const auto& c : mergedMetadata.commands) {
+        maxOrder = std::max(maxOrder, c.inputOrder);
+        anyOrder = true;
+    }
 
     for (const auto& dp : plan.path().dwellPoints()) {
         const double s = dp.first;

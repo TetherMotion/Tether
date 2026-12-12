@@ -753,3 +753,161 @@ TEST(GCodeEmitterTest, RoundTripHelperValidatesProgram) {
     EXPECT_FALSE(gcode_export_test::emittedProgramParsesBackWithinTolerance(
         result.text, other, GCodeDialect::Klipper, 1e-6));
 }
+
+// ---------------------------------------------------------------------------
+// Passthrough command emission
+// ---------------------------------------------------------------------------
+
+TEST(GCodeEmitterTest, CommandEmittedVerbatimBetweenBlocks) {
+    ExportProgram program = twoLineProgram();
+    ExportedCommand cmd;
+    cmd.sourceS = 10.0;
+    cmd.text = "M106 S255 ; fan on";
+    cmd.inputOrder = 42;
+    program.commands.push_back(cmd);
+
+    GCodeEmitter emitter(quietOptions());
+    const auto result = emitter.emit(program);
+    ASSERT_EQ(result.error.code, ExportErrorCode::None);
+
+    const auto firstMove = result.text.find("G1 X10");
+    const auto cmdPos = result.text.find("M106 S255 ; fan on\n");
+    // Second block re-states all modal words after the command, so it
+    // starts with G1 X10 — locate it by its Y word instead.
+    const auto secondMove = result.text.find("Y10", cmdPos);
+    ASSERT_NE(firstMove, std::string::npos);
+    ASSERT_NE(cmdPos, std::string::npos);
+    ASSERT_NE(secondMove, std::string::npos);
+    EXPECT_LT(firstMove, cmdPos);
+    EXPECT_LT(cmdPos, secondMove);
+}
+
+TEST(GCodeEmitterTest, CommandAtPathStartAndEnd) {
+    ExportProgram program = twoLineProgram();
+    ExportedCommand head;
+    head.sourceS = 0.0;
+    head.text = "; file header comment";
+    head.inputOrder = 1;
+    ExportedCommand tail;
+    tail.sourceS = 20.0;
+    tail.text = "M84";
+    tail.inputOrder = 99;
+    program.commands.push_back(head);
+    program.commands.push_back(tail);
+
+    GCodeEmitter emitter(quietOptions());
+    const auto result = emitter.emit(program);
+    ASSERT_EQ(result.error.code, ExportErrorCode::None);
+
+    const auto headerPos = result.text.find("; file header comment\n");
+    const auto firstMove = result.text.find("G1 X10");
+    const auto tailPos = result.text.find("M84\n");
+    ASSERT_NE(headerPos, std::string::npos);
+    ASSERT_NE(firstMove, std::string::npos);
+    ASSERT_NE(tailPos, std::string::npos);
+    EXPECT_LT(headerPos, firstMove);
+    EXPECT_LT(firstMove, tailPos);
+}
+
+TEST(GCodeEmitterTest, CommandInvalidatesModalState) {
+    // After a passthrough command the machine state is unknown (G28 may
+    // have homed, SET_* may have moved axes): the next block must
+    // re-state absolute XYZ, F and its motion mode even when nothing
+    // "changed" from the emitter's point of view.
+    ExportProgram program;
+    program.primitives.push_back(
+        linePrim(v3(0, 0, 0), v3(10, 0, 0), 6000.0, MotionRole::Feed, 0.0,
+                 10.0));
+    program.primitives.push_back(
+        linePrim(v3(10, 0, 0), v3(10, 10, 0), 6000.0, MotionRole::Feed, 10.0,
+                 20.0));
+    ExportedCommand cmd;
+    cmd.sourceS = 10.0;
+    cmd.text = "G28";
+    cmd.inputOrder = 7;
+    program.commands.push_back(cmd);
+
+    EmitterOptions options = quietOptions();
+    options.minimizeModalWords = true;
+    GCodeEmitter emitter(options);
+    const auto result = emitter.emit(program);
+    ASSERT_EQ(result.error.code, ExportErrorCode::None);
+
+    const auto cmdPos = result.text.find("G28\n");
+    ASSERT_NE(cmdPos, std::string::npos);
+    const std::string after = result.text.substr(cmdPos + 4);
+    // The block after G28 must carry explicit XYZ AND F words — modal
+    // omission would execute at stale/wrong state.
+    EXPECT_NE(after.find("X10"), std::string::npos) << after;
+    EXPECT_NE(after.find("Y10"), std::string::npos) << after;
+    EXPECT_NE(after.find("Z0"), std::string::npos) << after;
+    EXPECT_NE(after.find("F6000"), std::string::npos) << after;
+}
+
+TEST(GCodeEmitterTest, CommandOrdersWithDwellAndAuxAtSameS) {
+    // All three zero-length event kinds anchored at the same source
+    // position must emit in inputOrder.
+    ExportProgram program = twoLineProgram();
+    program.auxChannelNames = {"E"};
+
+    ExportedCommand cmd;
+    cmd.sourceS = 10.0;
+    cmd.text = "M106 S100";
+    cmd.inputOrder = 1;
+
+    ExportedDwell dwell;
+    dwell.sourceS = 10.0;
+    dwell.durationSeconds = 0.25;
+    dwell.position = v3(10, 0, 0);
+    dwell.inputOrder = 2;
+
+    ExportedAuxEvent ev;
+    ev.sourceS = 10.0;
+    ev.position = v3(10, 0, 0);
+    ev.auxDelta = {0.5};
+    ev.feedMmPerMin = 600.0;
+    ev.inputOrder = 3;
+
+    program.commands.push_back(cmd);
+    program.dwells.push_back(dwell);
+    program.auxEvents.push_back(ev);
+
+    GCodeEmitter emitter(quietOptions());
+    const auto result = emitter.emit(program);
+    ASSERT_EQ(result.error.code, ExportErrorCode::None);
+
+    const auto cmdPos = result.text.find("M106 S100\n");
+    const auto dwellPos = result.text.find("G4 P250\n");
+    const auto auxPos = result.text.find("E0.5");
+    ASSERT_NE(cmdPos, std::string::npos);
+    ASSERT_NE(dwellPos, std::string::npos);
+    ASSERT_NE(auxPos, std::string::npos);
+    EXPECT_LT(cmdPos, dwellPos);
+    EXPECT_LT(dwellPos, auxPos);
+}
+
+TEST(GCodeEmitterTest, RejectsCommandWithNewline) {
+    ExportProgram program = twoLineProgram();
+    ExportedCommand cmd;
+    cmd.sourceS = 5.0;
+    cmd.text = "M106 S255\nG91";
+    cmd.inputOrder = 1;
+    program.commands.push_back(cmd);
+
+    GCodeEmitter emitter(quietOptions());
+    const auto result = emitter.emit(program);
+    EXPECT_EQ(result.error.code, ExportErrorCode::MetadataMismatch);
+}
+
+TEST(GCodeEmitterTest, RejectsEmptyCommandText) {
+    ExportProgram program = twoLineProgram();
+    ExportedCommand cmd;
+    cmd.sourceS = 5.0;
+    cmd.text = "";
+    cmd.inputOrder = 1;
+    program.commands.push_back(cmd);
+
+    GCodeEmitter emitter(quietOptions());
+    const auto result = emitter.emit(program);
+    EXPECT_EQ(result.error.code, ExportErrorCode::MetadataMismatch);
+}

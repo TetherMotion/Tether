@@ -164,6 +164,7 @@ struct CompressionStats {
     std::size_t outputArcs = 0;
     std::size_t outputMotionBlocks = 0;      // spatial compressed primitives only
     std::size_t outputAuxEvents = 0;         // zero-length auxiliary moves preserved verbatim
+    std::size_t outputCommands = 0;          // verbatim non-motion lines preserved
     double maxCertifiedDeviationMm = 0.0;
     double compressionRatio = 0.0;
     double optimizationTimeSeconds = 0.0;

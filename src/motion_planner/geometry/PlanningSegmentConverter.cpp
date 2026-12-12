@@ -98,7 +98,8 @@ NurbsCurve splineNurbsFromSegment(const PlanningSegment& seg)
 
 PlanningSegmentNurbsResult piecewiseNurbsFromSegments(
     const std::vector<PlanningSegment>& segments,
-    const SegmentRecompressOptions& opts)
+    const SegmentRecompressOptions& opts,
+    const std::vector<GCode::PlanningCommand>* passthroughCommands)
 {
     std::vector<NurbsCurve> curves;
     std::vector<float> deviations;
@@ -108,7 +109,25 @@ PlanningSegmentNurbsResult piecewiseNurbsFromSegments(
     std::vector<std::size_t> sourceSegmentIndices;
     std::vector<std::size_t> dwellSourceSegmentIndices;
     std::vector<ZeroLengthAuxMotion> zeroLengthAuxMotions;
+    std::vector<PassthroughCommand> passthroughOut;
+    // Parallel to passthroughOut: source-piece index each command is
+    // anchored at — a recompression hard break, like dwellBreakPieces.
+    std::vector<std::size_t> passthroughBreakPieces;
     curves.reserve(segments.size());
+
+    // Order passthrough commands by (segment index, source line) — the
+    // builder emits them in line order already, but afterSegmentIndex is
+    // the authoritative anchor.
+    std::vector<GCode::PlanningCommand> cmds;
+    if (passthroughCommands) cmds = *passthroughCommands;
+    std::stable_sort(cmds.begin(), cmds.end(),
+        [](const GCode::PlanningCommand& a,
+           const GCode::PlanningCommand& b) {
+            if (a.afterSegmentIndex != b.afterSegmentIndex)
+                return a.afterSegmentIndex < b.afterSegmentIndex;
+            return a.lineNumber < b.lineNumber;
+        });
+    std::size_t cmdPos = 0;
 
     // Track cumulative arc length to record dwell positions.
     double cumulativeArcLength = 0.0;
@@ -116,7 +135,24 @@ PlanningSegmentNurbsResult piecewiseNurbsFromSegments(
     // recompression must not merge across them.
     std::vector<std::size_t> dwellBreakPieces;
 
+    // Emit every command anchored at or before input segment `segIndex`
+    // at the CURRENT cumulative arc length — i.e. exactly where the
+    // source line sat between the surrounding motion segments.
+    auto flushCommands = [&](std::size_t segIndex) {
+        while (cmdPos < cmds.size() &&
+               cmds[cmdPos].afterSegmentIndex <= segIndex) {
+            PassthroughCommand pc;
+            pc.arcLength = cumulativeArcLength;
+            pc.sourceOrder = cmds[cmdPos].lineNumber;
+            pc.text = cmds[cmdPos].text;
+            passthroughOut.push_back(std::move(pc));
+            passthroughBreakPieces.push_back(curves.size());
+            ++cmdPos;
+        }
+    };
+
     for (std::size_t segIndex = 0; segIndex < segments.size(); ++segIndex) {
+        flushCommands(segIndex);
         const auto& seg = segments[segIndex];
         // Extract 3D start/end positions (XYZ only)
         RVec start{seg.start[0], seg.start[1], seg.start[2]};
@@ -328,6 +364,10 @@ PlanningSegmentNurbsResult piecewiseNurbsFromSegments(
         }
     }
 
+    // Commands anchored past the last segment (e.g. trailing comments or
+    // end-G-code lines) land at the path end.
+    flushCommands(segments.size());
+
     // ── Outside circle blend (negative G64 P) ──
     // When any segment has a negative blendTolerance (G64 P < 0), apply
     // the outside circle blend: place a circle of radius |P| at each
@@ -379,6 +419,7 @@ PlanningSegmentNurbsResult piecewiseNurbsFromSegments(
                 std::move(zeroLengthAuxMotions);
             blendedResult.dwellSourceSegmentIndices =
                 std::move(dwellSourceSegmentIndices);
+            blendedResult.commands = std::move(passthroughOut);
             return blendedResult;
         }
         // Blend didn't apply — return the original path
@@ -392,6 +433,7 @@ PlanningSegmentNurbsResult piecewiseNurbsFromSegments(
             std::move(zeroLengthAuxMotions);
         unchangedResult.dwellSourceSegmentIndices =
             std::move(dwellSourceSegmentIndices);
+        unchangedResult.commands = std::move(passthroughOut);
         return unchangedResult;
     }
 
@@ -406,7 +448,16 @@ PlanningSegmentNurbsResult piecewiseNurbsFromSegments(
         rcfg.degree = opts.degree;
         rcfg.cornerAngleDeg = opts.cornerAngleDeg;
         rcfg.maxControlPoints = opts.maxControlPoints;
-        auto rc = recompressPiecewiseNurbs(path, rcfg, dwellBreakPieces);
+        // Union of hard breaks: dwells and command anchors must both
+        // survive recompression as piece boundaries.
+        std::vector<std::size_t> hardBreaks = dwellBreakPieces;
+        hardBreaks.insert(hardBreaks.end(),
+                          passthroughBreakPieces.begin(),
+                          passthroughBreakPieces.end());
+        std::sort(hardBreaks.begin(), hardBreaks.end());
+        hardBreaks.erase(std::unique(hardBreaks.begin(), hardBreaks.end()),
+                         hardBreaks.end());
+        auto rc = recompressPiecewiseNurbs(path, rcfg, hardBreaks);
 
         // Remap per-piece attributes over each output piece's source
         // range: feedRate → min positive (tightest cap wins), deviation
@@ -432,29 +483,34 @@ PlanningSegmentNurbsResult piecewiseNurbsFromSegments(
         extruderSpeeds = std::move(newExt);
         feedRates = std::move(newFeed);
 
-        // Remap dwell arc lengths: a dwell at source-piece boundary k
-        // sits at the start of the output piece whose source range
-        // begins at k (guaranteed — dwells are hard breaks). A dwell at
-        // the path end maps to the total length. Skipped entirely when
-        // there are no dwells — piece(j).length() is adaptive
+        // Remap dwell/command arc lengths: an event at source-piece
+        // boundary k sits at the start of the output piece whose source
+        // range begins at k (guaranteed — both are hard breaks). An event
+        // at the path end maps to the total length. Skipped entirely
+        // when there are no events — piece(j).length() is adaptive
         // quadrature on non-line pieces and costs ~µs·100 each.
-        if (!dwellPoints.empty()) {
+        if (!dwellPoints.empty() || !passthroughOut.empty()) {
             std::vector<double> outPrefix(nOut + 1, 0.0);
             for (std::size_t j = 0; j < nOut; ++j)
                 outPrefix[j + 1] = outPrefix[j] + rc.path.piece(j).length();
             const std::size_t nSrc = path.numPieces();
-            for (std::size_t d = 0; d < dwellPoints.size(); ++d) {
-                const std::size_t k = dwellBreakPieces[d];
-                if (k >= nSrc) {
-                    dwellPoints[d].arcLength = outPrefix[nOut];
-                    continue;
-                }
+            auto remapBoundary = [&](std::size_t k, double fallback) {
+                if (k >= nSrc) return outPrefix[nOut];
                 for (std::size_t j = 0; j < nOut; ++j) {
-                    if (rc.sourceMap[j].srcBegin == k) {
-                        dwellPoints[d].arcLength = outPrefix[j];
-                        break;
-                    }
+                    if (rc.sourceMap[j].srcBegin == k)
+                        return outPrefix[j];
                 }
+                return fallback; // unreachable with hard breaks
+            };
+            for (std::size_t d = 0; d < dwellPoints.size(); ++d) {
+                dwellPoints[d].arcLength =
+                    remapBoundary(dwellBreakPieces[d],
+                                  dwellPoints[d].arcLength);
+            }
+            for (std::size_t c = 0; c < passthroughOut.size(); ++c) {
+                passthroughOut[c].arcLength =
+                    remapBoundary(passthroughBreakPieces[c],
+                                  passthroughOut[c].arcLength);
             }
         }
 
@@ -473,6 +529,7 @@ PlanningSegmentNurbsResult piecewiseNurbsFromSegments(
         recompressed.zeroLengthAuxMotions = std::move(zeroLengthAuxMotions);
         recompressed.dwellSourceSegmentIndices =
             std::move(dwellSourceSegmentIndices);
+        recompressed.commands = std::move(passthroughOut);
         return recompressed;
     }
 
@@ -482,6 +539,7 @@ PlanningSegmentNurbsResult piecewiseNurbsFromSegments(
     result.sourceSegmentIndices = std::move(sourceSegmentIndices);
     result.zeroLengthAuxMotions = std::move(zeroLengthAuxMotions);
     result.dwellSourceSegmentIndices = std::move(dwellSourceSegmentIndices);
+    result.commands = std::move(passthroughOut);
     return result;
 }
 

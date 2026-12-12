@@ -258,6 +258,7 @@ struct PlanningSegment {
     double segmentTime = 0.0; /**< Segment duration (seconds) */
 
     int32_t blockIndex = -1; /**< Source G-code block */
+    int32_t sourceLineNumber = -1; /**< 1-based source line number, -1 if unknown */
     bool isRapid = false; /**< True for G0 moves */
 
     /**

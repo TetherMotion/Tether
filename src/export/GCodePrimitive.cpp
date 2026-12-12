@@ -106,6 +106,22 @@ ExportError validateExportInputMetadata(
         }
     }
 
+    for (const auto& cmd : metadata.commands) {
+        if (!inRange(cmd.sourceS, 0.0, total)) {
+            return ExportError{ExportErrorCode::MetadataMismatch,
+                               "command position outside [0,totalLength]"};
+        }
+        if (cmd.text.empty()) {
+            return ExportError{ExportErrorCode::MetadataMismatch,
+                               "command text must not be empty"};
+        }
+        if (cmd.text.find('\n') != std::string::npos ||
+            cmd.text.find('\r') != std::string::npos) {
+            return ExportError{ExportErrorCode::MetadataMismatch,
+                               "command text must not contain newlines"};
+        }
+    }
+
     // inputOrder must be unique across the combined zero-length event list.
     std::set<std::size_t> orders;
     for (const auto& dwell : metadata.dwells) {
@@ -117,6 +133,13 @@ ExportError validateExportInputMetadata(
     }
     for (const auto& ev : metadata.auxEvents) {
         if (!orders.insert(ev.inputOrder).second) {
+            return ExportError{ExportErrorCode::MetadataMismatch,
+                               "duplicate inputOrder among zero-length "
+                               "events"};
+        }
+    }
+    for (const auto& cmd : metadata.commands) {
+        if (!orders.insert(cmd.inputOrder).second) {
             return ExportError{ExportErrorCode::MetadataMismatch,
                                "duplicate inputOrder among zero-length "
                                "events"};

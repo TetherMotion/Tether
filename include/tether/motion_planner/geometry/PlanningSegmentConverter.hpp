@@ -25,12 +25,15 @@
 
 #pragma once
 
+#include "tether/gcode/PlanningSegmentBuilder.hpp"
 #include "tether/gcode/motion/InterpolationStrategy.hpp"
 #include "tether/motion_planner/geometry/NurbsCurve.hpp"
 #include "tether/motion_planner/geometry/PiecewiseNurbsPath.hpp"
 
 #include <cstddef>
+#include <cstdint>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -62,6 +65,21 @@ struct ZeroLengthAuxMotion {
     double feedRateMmPerMin = 0.0;      ///< original commanded feed
 };
 
+/**
+ * @brief A non-motion command anchored at a path arc-length.
+ *
+ * Carried through conversion so a downstream exporter can re-emit the
+ * verbatim source line at the position where it appeared in the input
+ * (between the motion segments that precede/follow it). Commands never
+ * move with blended or recompressed geometry — `arcLength` stays on the
+ * source path's arc-length coordinate (same convention as dwell points).
+ */
+struct PassthroughCommand {
+    double arcLength = 0.0;       ///< arc length along the path at the command
+    std::int64_t sourceOrder = 0; ///< source line number (stable ordering)
+    std::string text;             ///< verbatim line text
+};
+
 /**@brief Result of converting PlanningSegments to a NURBS path. */
 struct PlanningSegmentNurbsResult {
     PiecewiseNurbsPath path; /**< The assembled NURBS path */
@@ -80,6 +98,9 @@ struct PlanningSegmentNurbsResult {
 
     // Parallel to dwellPoints: source PlanningSegment index for each dwell.
     std::vector<std::size_t> dwellSourceSegmentIndices;
+
+    // Non-motion commands in path order (arcLength non-decreasing).
+    std::vector<PassthroughCommand> commands;
 };
 
 /**
@@ -122,11 +143,18 @@ struct SegmentRecompressOptions {
  * take the minimum positive value (a fitted piece never gets a looser
  * cap than its tightest source segment), deviations and extruder speeds
  * take the maximum (conservative for colour-map/planner inspection),
- * and dwell points keep their piece-boundary positions remapped onto
- * the output path's arc-length coordinate.
+ * and dwell points / passthrough commands keep their piece-boundary
+ * positions remapped onto the output path's arc-length coordinate.
+ *
+ * @param commands optional non-motion commands from
+ *        PlanningSegmentBuilder::fromText; each is anchored at the
+ *        cumulative arc length where its source line appeared and also
+ *        forces a recompression break so commands can never be merged
+ *        across.
  */
 PlanningSegmentNurbsResult piecewiseNurbsFromSegments(
     const std::vector<GCode::PlanningSegment>& segments,
-    const SegmentRecompressOptions& opts);
+    const SegmentRecompressOptions& opts,
+    const std::vector<GCode::PlanningCommand>* commands = nullptr);
 
 } // namespace tether::motion

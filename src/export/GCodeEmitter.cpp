@@ -355,6 +355,25 @@ EmitResult GCodeEmitter::emit(const ExportProgram& program) const {
         }
     }
 
+    for (const auto& cmd : program.commands) {
+        if (cmd.text.empty()) {
+            result.error = {ExportErrorCode::MetadataMismatch,
+                            "command text must not be empty"};
+            return result;
+        }
+        if (cmd.text.find('\n') != std::string::npos ||
+            cmd.text.find('\r') != std::string::npos) {
+            result.error = {ExportErrorCode::MetadataMismatch,
+                            "command text must not contain newlines"};
+            return result;
+        }
+        if (!std::isfinite(cmd.sourceS)) {
+            result.error = {ExportErrorCode::MetadataMismatch,
+                            "command position must be finite"};
+            return result;
+        }
+    }
+
     // ---- Header -------------------------------------------------------
     std::ostringstream out;
     if (options_.emitComments) {
@@ -412,21 +431,27 @@ EmitResult GCodeEmitter::emit(const ExportProgram& program) const {
     std::string modalMotion;
 
     // ---- Zero-length item list ---------------------------------------
+    // kind: 0 = dwell, 1 = auxiliary move, 2 = verbatim command.
     struct ZeroItem {
         double s = 0.0;
         std::size_t order = 0;
-        bool isDwell = false;
+        int kind = 0;
         std::size_t index = 0;
     };
     std::vector<ZeroItem> zeroItems;
-    zeroItems.reserve(program.dwells.size() + program.auxEvents.size());
+    zeroItems.reserve(program.dwells.size() + program.auxEvents.size() +
+                      program.commands.size());
     for (std::size_t i = 0; i < program.dwells.size(); ++i) {
         zeroItems.push_back({program.dwells[i].sourceS,
-                             program.dwells[i].inputOrder, true, i});
+                             program.dwells[i].inputOrder, 0, i});
     }
     for (std::size_t i = 0; i < program.auxEvents.size(); ++i) {
         zeroItems.push_back({program.auxEvents[i].sourceS,
-                             program.auxEvents[i].inputOrder, false, i});
+                             program.auxEvents[i].inputOrder, 1, i});
+    }
+    for (std::size_t i = 0; i < program.commands.size(); ++i) {
+        zeroItems.push_back({program.commands[i].sourceS,
+                             program.commands[i].inputOrder, 2, i});
     }
     std::sort(zeroItems.begin(), zeroItems.end(),
               [](const ZeroItem& a, const ZeroItem& b) {
@@ -436,11 +461,26 @@ EmitResult GCodeEmitter::emit(const ExportProgram& program) const {
 
     std::size_t nextZero = 0;
 
+    // A verbatim passthrough command may move the machine or change
+    // controller state in ways the emitter cannot model (G28 homing,
+    // Klipper SET_* commands, probes). Invalidate every tracked modal
+    // word so the next motion block re-states absolute XYZ, F and its
+    // motion mode instead of wrongly omitting unchanged values.
+    // activePlane is kept: consumed G17/G18/G19 never reach passthrough,
+    // and aux-event lines re-state XYZ explicitly anyway.
+    const auto invalidateModalState = [&]() {
+        lastX = std::numeric_limits<double>::quiet_NaN();
+        lastY = std::numeric_limits<double>::quiet_NaN();
+        lastZ = std::numeric_limits<double>::quiet_NaN();
+        lastF = std::numeric_limits<double>::quiet_NaN();
+        modalMotion.clear();
+    };
+
     const auto emitZerosUpTo = [&](double boundary) {
         while (nextZero < zeroItems.size() &&
                zeroItems[nextZero].s <= boundary + 1e-12) {
             const ZeroItem& zi = zeroItems[nextZero];
-            if (zi.isDwell) {
+            if (zi.kind == 0) {
                 const auto& dwell = program.dwells[zi.index];
                 if (options_.dialect == GCodeDialect::Klipper) {
                     out << "G4 P"
@@ -459,6 +499,13 @@ EmitResult GCodeEmitter::emit(const ExportProgram& program) const {
                 // G4 may latch the dwell mode in the motion group on some
                 // interpreters; force the next block to re-state its mode.
                 modalMotion.clear();
+            } else if (zi.kind == 2) {
+                // Verbatim non-motion command: write the source line
+                // exactly as captured, then drop every modal assumption —
+                // the command may have moved the machine (G28, probes)
+                // or changed controller state the emitter cannot model.
+                out << program.commands[zi.index].text << "\n";
+                invalidateModalState();
             } else {
                 const auto& ev = program.auxEvents[zi.index];
                 const double delta =

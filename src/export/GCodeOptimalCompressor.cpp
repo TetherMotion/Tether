@@ -684,6 +684,7 @@ CompressionResult GCodeOptimalCompressor::compress(
     // Normalized metadata copies.
     std::vector<ExportedDwell> normalizedDwells = metadata.dwells;
     std::vector<ExportedAuxEvent> normalizedAux = metadata.auxEvents;
+    std::vector<ExportedCommand> normalizedCommands = metadata.commands;
 
     const auto attachMetadataNode = [&](double s, int flag) -> double {
         const std::size_t bi = boundaryIndex(s);
@@ -717,6 +718,11 @@ CompressionResult GCodeOptimalCompressor::compress(
     }
     for (auto& ev : normalizedAux) {
         ev.sourceS = attachMetadataNode(ev.sourceS, 2);
+    }
+    // Verbatim commands are hard semantic boundaries: they force a node
+    // (flag 0 = hard) so no primitive can be fitted across them.
+    for (auto& cmd : normalizedCommands) {
+        cmd.sourceS = attachMetadataNode(cmd.sourceS, 0);
     }
 
     std::sort(nodes.begin(), nodes.end(), [](const Node& a, const Node& b) {
@@ -1205,9 +1211,16 @@ CompressionResult GCodeOptimalCompressor::compress(
     result.program.primitives = std::move(primitives);
     result.program.dwells = std::move(normalizedDwells);
     result.program.auxEvents = std::move(normalizedAux);
+    result.program.commands = std::move(normalizedCommands);
     std::sort(result.program.dwells.begin(), result.program.dwells.end(),
               [](const ExportedDwell& a, const ExportedDwell& b) {
                   return a.sourceS < b.sourceS;
+              });
+    std::sort(result.program.commands.begin(),
+              result.program.commands.end(),
+              [](const ExportedCommand& a, const ExportedCommand& b) {
+                  if (a.sourceS != b.sourceS) return a.sourceS < b.sourceS;
+                  return a.inputOrder < b.inputOrder;
               });
 
     if (!result.program.auxEvents.empty()) {
@@ -1234,6 +1247,7 @@ CompressionResult GCodeOptimalCompressor::compress(
     }
     stats.outputMotionBlocks = stats.outputLines + stats.outputArcs;
     stats.outputAuxEvents = result.program.auxEvents.size();
+    stats.outputCommands = result.program.commands.size();
     stats.compressionRatio =
         stats.outputMotionBlocks == 0
             ? 0.0

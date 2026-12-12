@@ -91,6 +91,24 @@ struct ExportedAuxEvent {
     std::size_t inputOrder = 0;
 };
 
+/**
+ * @brief One verbatim non-motion source line re-emitted at a source
+ *        arc-length position (fan/temperature commands, Klipper `SET_*`
+ *        module commands, comments such as `;LAYER_CHANGE`, and action
+ *        commands like `G28` whose modelled segments were suppressed).
+ *
+ * `text` is the trimmed source line INCLUDING any trailing comment; it
+ * must not contain a newline. Like dwells/aux events, a command is a
+ * hard semantic boundary: compression cannot merge primitives across
+ * its position, and the emitter writes it verbatim between motion
+ * blocks, invalidating its tracked modal XYZ/F state afterwards.
+ */
+struct ExportedCommand {
+    double sourceS = 0.0;       ///< source arc-length position
+    std::string text;           ///< verbatim line text (no newline)
+    std::size_t inputOrder = 0; ///< stable ordering among zero-length events
+};
+
 /** @brief Optional metadata describing input semantics beyond raw geometry. */
 struct ExportInputMetadata {
     // Optional role per input PiecewiseNurbsPath piece. Empty means all Feed.
@@ -102,6 +120,9 @@ struct ExportInputMetadata {
     // Dwells and zero-length auxiliary moves in global source arc-length coordinates.
     std::vector<ExportedDwell> dwells;
     std::vector<ExportedAuxEvent> auxEvents;
+
+    // Verbatim non-motion commands in global source arc-length coordinates.
+    std::vector<ExportedCommand> commands;
 };
 
 /** @brief Backend-neutral exported program. */
@@ -109,6 +130,7 @@ struct ExportProgram {
     std::vector<ExportedPrimitive> primitives;
     std::vector<ExportedDwell> dwells;
     std::vector<ExportedAuxEvent> auxEvents;
+    std::vector<ExportedCommand> commands;
     // Parallel channel metadata copied from AuxChannelProvider. Empty means
     // geometry-only output. v1 emitter supports exactly {"E"}.
     std::vector<std::string> auxChannelNames;

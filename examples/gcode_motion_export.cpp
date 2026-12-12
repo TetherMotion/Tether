@@ -43,101 +43,6 @@ using GCode::PlanningSegment;
 using tether::motion::NurbsCurve;
 using tether::motion::RVec;
 
-bool isKlipperCommand(std::string_view line) {
-    size_t i = 0;
-    while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) i++;
-    if (i >= line.size()) return false;
-    if (line[i] == ';' || line[i] == '(') return false;
-    char c0 = line[i];
-    if (i + 1 < line.size()) {
-        char c1 = line[i + 1];
-        if (std::isdigit(static_cast<unsigned char>(c1)) || c1 == ' ' ||
-            c1 == '\t' || c1 == '\r' || c1 == '\n') {
-            return false;
-        }
-    }
-    if (c0 < 'A' || c0 > 'Z') return false;
-    size_t cmdEnd = i;
-    while (cmdEnd < line.size() &&
-           ((line[cmdEnd] >= 'A' && line[cmdEnd] <= 'Z') ||
-            line[cmdEnd] == '_')) {
-        cmdEnd++;
-    }
-    if (cmdEnd - i < 2) return false;
-    if (cmdEnd < line.size()) {
-        char after = line[cmdEnd];
-        if (after != ' ' && after != '\t' && after != '\r' && after != '\n' &&
-            after != '=') {
-            return false;
-        }
-    }
-    return true;
-}
-
-bool hasAxisWordsWithoutValues(std::string_view line) {
-    size_t commentPos = line.find_first_of(";(");
-    if (commentPos != std::string_view::npos) line = line.substr(0, commentPos);
-    size_t i = 0;
-    while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) i++;
-    if (i >= line.size()) return false;
-    if (line[i] != 'M' && line[i] != 'G') return false;
-    i++;
-    while (i < line.size() && std::isdigit(static_cast<unsigned char>(line[i]))) i++;
-    bool foundWordWithoutValue = false;
-    while (i < line.size()) {
-        char c = line[i];
-        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
-            if (c == 'E' || c == 'X' || c == 'Y' || c == 'Z' || c == 'F' ||
-                c == 'S' || c == 'P' || c == 'R' || c == 'T') {
-                i++;
-                if (i < line.size() &&
-                    (std::isdigit(static_cast<unsigned char>(line[i])) ||
-                     line[i] == '.' || line[i] == '-' || line[i] == '+')) {
-                    while (i < line.size() &&
-                           (std::isdigit(static_cast<unsigned char>(line[i])) ||
-                            line[i] == '.' || line[i] == '-' || line[i] == '+' ||
-                            line[i] == 'e' || line[i] == 'E')) {
-                        i++;
-                    }
-                } else {
-                    foundWordWithoutValue = true;
-                }
-            } else {
-                i++;
-            }
-        } else {
-            i++;
-        }
-    }
-    return foundWordWithoutValue;
-}
-
-std::string filterKlipperCommands(const std::string& gcodeText) {
-    std::string result;
-    result.reserve(gcodeText.size());
-    size_t pos = 0;
-    while (pos < gcodeText.size()) {
-        size_t lineEnd = gcodeText.find('\n', pos);
-        std::string_view line =
-            (lineEnd == std::string::npos)
-                ? std::string_view(gcodeText.data() + pos)
-                : std::string_view(gcodeText.data() + pos, lineEnd - pos);
-        if (isKlipperCommand(line) || hasAxisWordsWithoutValues(line)) {
-            result += "; [filtered] ";
-            result += line;
-        } else {
-            result += line;
-        }
-        if (lineEnd != std::string::npos) {
-            result += '\n';
-            pos = lineEnd + 1;
-        } else {
-            break;
-        }
-    }
-    return result;
-}
-
 /**
  * Canonicalize Klipper XZ arcs for Tether's parser: Klipper uses (X,Z) for
  * G18 while Tether's canonical cyclic order is (Z,X), which reverses angular
@@ -270,15 +175,17 @@ int main(int argc, char** argv) {
     ss << file.rdbuf();
     std::string gcodeText = ss.str();
 
-    // 2. Filter unsupported Klipper extended commands.
-    std::string filtered = filterKlipperCommands(gcodeText);
-
-    // 3. Canonicalize XZ arcs if the input is Klipper.
+    // 2. Canonicalize XZ arcs if the input is Klipper. Non-motion lines
+    //    (fan/temperature commands, Klipper SET_* commands, comments,
+    //    action commands like G28) are NOT filtered anymore: the builder
+    //    preserves them as passthrough commands that are re-emitted
+    //    verbatim at their source position.
+    std::string filtered = gcodeText;
     if (inputDialect == "klipper") {
         filtered = canonicalizeKlipperXZArcs(filtered);
     }
 
-    // 4. Parse.
+    // 3. Parse.
     auto parseResult = GCode::PlanningSegmentBuilder::fromText(filtered);
     if (!parseResult.error.ok()) {
         GCode::InterpreterConfig retryConfig;
@@ -292,10 +199,12 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // 5-6. Convert to NURBS path (no blending / recompression).
+    // 5-6. Convert to NURBS path, carrying the builder's passthrough
+    //     commands through at their source arc-length positions.
     auto nurbsResult =
-        tether::motion::piecewiseNurbsFromSegments(segments,
-                                                   tether::motion::SegmentRecompressOptions{});
+        tether::motion::piecewiseNurbsFromSegments(
+            segments, tether::motion::SegmentRecompressOptions{},
+            &parseResult.commands);
 
     // 7. Validate provenance.
     if (nurbsResult.sourceSegmentIndices.size() !=
@@ -331,6 +240,30 @@ int main(int argc, char** argv) {
         }
     }
 
+    // Stable ordering domain for zero-length events: the 1-based source
+    // line number, shared with passthrough commands' inputOrder so
+    // dwells/aux events/commands interleave exactly as in the input.
+    auto sourceLineOfSegment = [&](std::size_t segIdx) -> std::size_t {
+        if (segIdx < segments.size()) {
+            if (segments[segIdx].sourceLineNumber > 0) {
+                return static_cast<std::size_t>(
+                    segments[segIdx].sourceLineNumber);
+            }
+            const int32_t bi = segments[segIdx].blockIndex;
+            if (bi >= 0 &&
+                static_cast<std::size_t>(bi) < parseResult.blocks.size() &&
+                parseResult.blocks[static_cast<std::size_t>(bi)]
+                        .lineNumber > 0) {
+                return static_cast<std::size_t>(
+                    parseResult.blocks[static_cast<std::size_t>(bi)]
+                        .lineNumber);
+            }
+        }
+        // Fallback for synthetic segments (discontinuity bridges): keep
+        // the ordering unique and after all real line numbers.
+        return std::numeric_limits<std::size_t>::max() - segIdx;
+    };
+
     // 10. Auxiliary events.
     std::vector<GCodeExport::ExportedAuxEvent> auxEvents;
     for (const auto& zl : nurbsResult.zeroLengthAuxMotions) {
@@ -340,7 +273,7 @@ int main(int argc, char** argv) {
         ev.auxDelta = {zl.extrusionDelta};
         ev.feedMmPerMin = zl.feedRateMmPerMin > 0.0 ? zl.feedRateMmPerMin
                                                     : 60.0 * maxVelocity;
-        ev.inputOrder = zl.sourceSegmentIndex;
+        ev.inputOrder = sourceLineOfSegment(zl.sourceSegmentIndex);
         auxEvents.push_back(std::move(ev));
     }
 
@@ -353,9 +286,20 @@ int main(int argc, char** argv) {
         dwell.position = nurbsResult.path.evaluatePosition(dwell.sourceS);
         dwell.inputOrder =
             d < nurbsResult.dwellSourceSegmentIndices.size()
-                ? nurbsResult.dwellSourceSegmentIndices[d]
+                ? sourceLineOfSegment(
+                      nurbsResult.dwellSourceSegmentIndices[d])
                 : d;
         dwells.push_back(std::move(dwell));
+    }
+
+    // Passthrough commands (non-motion lines preserved verbatim).
+    std::vector<GCodeExport::ExportedCommand> commands;
+    for (const auto& c : nurbsResult.commands) {
+        GCodeExport::ExportedCommand cmd;
+        cmd.sourceS = c.arcLength;
+        cmd.text = c.text;
+        cmd.inputOrder = static_cast<std::size_t>(c.sourceOrder);
+        commands.push_back(std::move(cmd));
     }
 
     // 11. PathAdapter.
@@ -430,6 +374,7 @@ int main(int argc, char** argv) {
     metadata.pieceRoles = pieceRoles;
     metadata.dwells = dwells;
     metadata.auxEvents = auxEvents;
+    metadata.commands = commands;
 
     // 20. Aux provider (only when extrusion is semantically present).
     bool anyExtrusion = false;
