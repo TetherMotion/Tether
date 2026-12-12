@@ -42,8 +42,107 @@ std::string txDiagSysfsLine(const std::string& path)
     std::getline(f, s);
     return s;
 }
+
+struct TxIfaceProbe {
+    bool socket_valid{false};  ///< bound AF_PACKET socket with an ifindex
+    bool valid{false};         ///< interface probing completed
+    int ifindex{0};
+    int ioctl_open_errno{0};
+    char ifname[IFNAMSIZ]{};
+    bool flags_valid{false};
+    bool admin_up{false};
+    bool running{false};
+    long ethtool_link{-1};
+    long sys_carrier{-1};
+    long tx_errors{-1};
+    long tx_dropped{-1};
+    long rx_dropped{-1};
+    std::string operstate;
+};
+
+TxIfaceProbe probeTxInterface(int fd)
+{
+    TxIfaceProbe p{};
+    if (fd < 0) return p;
+
+    sockaddr_ll sll{};
+    socklen_t sll_len = sizeof(sll);
+    if (getsockname(fd, reinterpret_cast<sockaddr*>(&sll), &sll_len) < 0 ||
+        sll.sll_family != AF_PACKET || sll.sll_ifindex == 0) {
+        return p;
+    }
+    p.socket_valid = true;
+    p.ifindex = sll.sll_ifindex;
+
+    int ctl = ::socket(AF_INET, SOCK_DGRAM, 0);
+    if (ctl < 0) {
+        p.ioctl_open_errno = errno;
+        return p;
+    }
+
+    ifreq ifr{};
+    ifr.ifr_ifindex = p.ifindex;
+    if (ioctl(ctl, SIOCGIFNAME, &ifr) == 0) {
+        std::strncpy(p.ifname, ifr.ifr_name, IFNAMSIZ - 1);
+    }
+
+    if (p.ifname[0] && ioctl(ctl, SIOCGIFFLAGS, &ifr) == 0) {
+        p.flags_valid = true;
+        p.admin_up = (ifr.ifr_flags & IFF_UP) != 0;
+        p.running  = (ifr.ifr_flags & IFF_RUNNING) != 0;
+    }
+
+    if (p.ifname[0]) {
+        ethtool_value eval{};
+        eval.cmd = ETHTOOL_GLINK;
+        std::memset(&ifr, 0, sizeof(ifr));
+        std::strncpy(ifr.ifr_name, p.ifname, IFNAMSIZ - 1);
+        ifr.ifr_data = reinterpret_cast<char*>(&eval);
+        if (ioctl(ctl, SIOCETHTOOL, &ifr) == 0) {
+            p.ethtool_link = static_cast<long>(eval.data);
+        }
+    }
+    close(ctl);
+
+    const std::string base = std::format("/sys/class/net/{}", p.ifname);
+    p.sys_carrier = txDiagSysfsLong(base + "/carrier");
+    p.tx_errors   = txDiagSysfsLong(base + "/statistics/tx_errors");
+    p.tx_dropped  = txDiagSysfsLong(base + "/statistics/tx_dropped");
+    p.rx_dropped  = txDiagSysfsLong(base + "/statistics/rx_dropped");
+    p.operstate   = txDiagSysfsLine(base + "/operstate");
+    p.valid = true;
+    return p;
+}
 } // namespace
 #endif
+
+WireLinkState TxFailureDiagnostics::linkState(int fd)
+{
+#ifdef __linux__
+    const TxIfaceProbe p = probeTxInterface(fd);
+    if (!p.valid) return WireLinkState::Unknown;
+
+    // Administratively down is unambiguous.  For carrier loss require one
+    // of the direct link indicators (ethtool/sysfs carrier/operstate):
+    // IFF_RUNNING alone is not reliable across NIC drivers and virtual
+    // interface types, so it is only an up hint, never the sole down vote.
+    if (p.flags_valid && !p.admin_up) return WireLinkState::Down;
+    if (p.ethtool_link == 0 || p.sys_carrier == 0 ||
+        p.operstate == "down" || p.operstate == "lowerlayerdown" ||
+        p.operstate == "notpresent") {
+        return WireLinkState::Down;
+    }
+
+    const bool positive_up =
+        (p.flags_valid && p.admin_up && p.running) ||
+        p.ethtool_link == 1 || p.sys_carrier == 1 ||
+        p.operstate == "up";
+    return positive_up ? WireLinkState::Up : WireLinkState::Unknown;
+#else
+    (void)fd;
+    return WireLinkState::Unknown;
+#endif
+}
 
 std::string TxFailureDiagnostics::probe(int fd)
 {
@@ -52,42 +151,14 @@ std::string TxFailureDiagnostics::probe(int fd)
         return "no TX socket fd available — cannot diagnose (router stub?)";
     }
 
-    sockaddr_ll sll{};
-    socklen_t sll_len = sizeof(sll);
-    if (getsockname(fd, reinterpret_cast<sockaddr*>(&sll), &sll_len) < 0 ||
-        sll.sll_family != AF_PACKET || sll.sll_ifindex == 0) {
+    const TxIfaceProbe p = probeTxInterface(fd);
+    if (!p.socket_valid) {
         return std::format("tx fd {} is not a bound AF_PACKET socket — "
                            "no interface to diagnose", fd);
     }
-
-    int ctl = ::socket(AF_INET, SOCK_DGRAM, 0);
-    if (ctl < 0) {
-        return std::format("cannot open ioctl socket: {}", strerror(errno));
-    }
-
-    char ifname[IFNAMSIZ] = {};
-    ifreq ifr{};
-    ifr.ifr_ifindex = sll.sll_ifindex;
-    if (ioctl(ctl, SIOCGIFNAME, &ifr) == 0) {
-        std::strncpy(ifname, ifr.ifr_name, IFNAMSIZ - 1);
-    }
-
-    bool admin_up = false, running = false;
-    if (ifname[0] && ioctl(ctl, SIOCGIFFLAGS, &ifr) == 0) {
-        admin_up = (ifr.ifr_flags & IFF_UP) != 0;
-        running  = (ifr.ifr_flags & IFF_RUNNING) != 0;
-    }
-
-    long ethtool_link = -1;
-    if (ifname[0]) {
-        ethtool_value eval{};
-        eval.cmd = ETHTOOL_GLINK;
-        std::memset(&ifr, 0, sizeof(ifr));
-        std::strncpy(ifr.ifr_name, ifname, IFNAMSIZ - 1);
-        ifr.ifr_data = reinterpret_cast<char*>(&eval);
-        if (ioctl(ctl, SIOCETHTOOL, &ifr) == 0) {
-            ethtool_link = static_cast<long>(eval.data);
-        }
+    if (p.ioctl_open_errno != 0) {
+        return std::format("cannot open ioctl socket: {}",
+                           strerror(p.ioctl_open_errno));
     }
 
     // Pending asynchronous error on the TX socket itself — a wedged
@@ -95,30 +166,25 @@ std::string TxFailureDiagnostics::probe(int fd)
     int so_error = 0;
     socklen_t so_len = sizeof(so_error);
     getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_error, &so_len);
-    close(ctl);
-
-    const std::string base = std::format("/sys/class/net/{}", ifname);
-    const long sys_carrier = txDiagSysfsLong(base + "/carrier");
-    const long tx_errors   = txDiagSysfsLong(base + "/statistics/tx_errors");
-    const long tx_dropped  = txDiagSysfsLong(base + "/statistics/tx_dropped");
-    const long rx_dropped  = txDiagSysfsLong(base + "/statistics/rx_dropped");
-    const std::string oper = txDiagSysfsLine(base + "/operstate");
 
     std::string report = std::format(
         "if={} idx={} admin_up={} running(IFF_RUNNING)={} ethtool_link={} "
         "operstate={} sysfs_carrier={} so_error={}({}) tx_errors={} "
         "tx_dropped={} rx_dropped={}",
-        ifname[0] ? ifname : "?", sll.sll_ifindex,
-        admin_up ? 1 : 0, running ? 1 : 0, ethtool_link,
-        oper.empty() ? "?" : oper.c_str(), sys_carrier,
+        p.ifname[0] ? p.ifname : "?", p.ifindex,
+        p.admin_up ? 1 : 0, p.running ? 1 : 0, p.ethtool_link,
+        p.operstate.empty() ? "?" : p.operstate.c_str(), p.sys_carrier,
         so_error, so_error ? strerror(so_error) : "none",
-        tx_errors, tx_dropped, rx_dropped);
+        p.tx_errors, p.tx_dropped, p.rx_dropped);
 
-    if (!admin_up) {
+    if (p.flags_valid && !p.admin_up) {
         report += " | DIAGNOSIS: interface administratively down — "
                   "'ip link set <if> up'; check NetworkManager is not "
                   "managing it";
-    } else if (!running || ethtool_link == 0 || sys_carrier == 0) {
+    } else if ((p.flags_valid && !p.running) || p.ethtool_link == 0 ||
+               p.sys_carrier == 0 || p.operstate == "down" ||
+               p.operstate == "lowerlayerdown" ||
+               p.operstate == "notpresent") {
         report += " | DIAGNOSIS: link/carrier lost — TX ring cannot "
                   "drain; check cable and slave link state";
     } else if (so_error != 0) {
@@ -137,9 +203,11 @@ std::string TxFailureDiagnostics::probe(int fd)
 
 TxFailureDiagnostics::TxFailureDiagnostics(ProbeFn probe, ErrnoFn errno_fn,
                                            EscalationFn escalation,
-                                           const char* log_tag)
+                                           const char* log_tag,
+                                           TxPausedFn tx_paused)
     : probe_(std::move(probe)), errno_fn_(std::move(errno_fn)),
-      escalation_fn_(std::move(escalation)), log_tag_(log_tag)
+      escalation_fn_(std::move(escalation)), log_tag_(log_tag),
+      tx_paused_fn_(std::move(tx_paused))
 {
 }
 
@@ -255,8 +323,22 @@ void TxFailureDiagnostics::workerMain()
             consec_send_fails_.load(std::memory_order_relaxed);
         const uint32_t ct =
             consec_timeouts_.load(std::memory_order_relaxed);
+        const bool tx_paused =
+            tx_paused_fn_ && tx_paused_fn_();
+        if (tx_paused) {
+            // The outage is already explained by the link monitor.  Do not
+            // replay thousands of expected cycle failures when the link
+            // returns, and never run probes that would transmit themselves.
+            // Drop the streaks too: they are evidence of the known outage,
+            // not of a fresh post-recovery problem.
+            sf_pending = ns_pending = to_pending = st_pending = wk_pending = 0;
+            consec_send_fails_.store(0, std::memory_order_relaxed);
+            consec_timeouts_.store(0, std::memory_order_relaxed);
+            last_escalated_ct = 0;
+            probed_this_streak = false;
+        }
 
-        if (sf_pending && now - last_send_log >= kRateLimit) {
+        if (!tx_paused && sf_pending && now - last_send_log >= kRateLimit) {
             const int e = errno_fn_ ? errno_fn_() : 0;
             const uint32_t mask =
                 last_send_fail_mask_.load(std::memory_order_relaxed);
@@ -275,7 +357,7 @@ void TxFailureDiagnostics::workerMain()
             sf_pending = 0;
             last_send_log = now;
         }
-        if (ns_pending && now - last_noslot_log >= kRateLimit) {
+        if (!tx_paused && ns_pending && now - last_noslot_log >= kRateLimit) {
             TETHER_LOGE(log_tag_,
                 "exchangeLRW: no free response slot — all async waiters "
                 "busy{}{}",
@@ -287,7 +369,7 @@ void TxFailureDiagnostics::workerMain()
             ns_pending = 0;
             last_noslot_log = now;
         }
-        if (to_pending && now - last_timeo_log >= kRateLimit) {
+        if (!tx_paused && to_pending && now - last_timeo_log >= kRateLimit) {
             const char* what =
                 last_timeout_op_.load(std::memory_order_relaxed);
             if (to_pending > 1) {
@@ -300,7 +382,7 @@ void TxFailureDiagnostics::workerMain()
             to_pending = 0;
             last_timeo_log = now;
         }
-        if (wk_pending && now - last_wkc_log >= kRateLimit) {
+        if (!tx_paused && wk_pending && now - last_wkc_log >= kRateLimit) {
             const char* what = last_wkc_op_.load(std::memory_order_relaxed);
             if (wk_pending > 1) {
                 TETHER_LOGW(log_tag_, "{}: WKC=0 ({} suppressed since last log)",
@@ -311,7 +393,7 @@ void TxFailureDiagnostics::workerMain()
             wk_pending = 0;
             last_wkc_log = now;
         }
-        if (st_pending && now - last_stall_log >= kRateLimit) {
+        if (!tx_paused && st_pending && now - last_stall_log >= kRateLimit) {
             if (st_pending > 1) {
                 TETHER_LOGW(log_tag_,
                     "exchangeLRW: host stall ({:.1f} ms since last call) — "
@@ -331,7 +413,7 @@ void TxFailureDiagnostics::workerMain()
         const uint32_t esc = escalate_after_.load(std::memory_order_relaxed);
         if (ct == 0) {
             last_escalated_ct = 0;
-        } else if (esc && ct / esc > last_escalated_ct / esc) {
+        } else if (!tx_paused && esc && ct / esc > last_escalated_ct / esc) {
             last_escalated_ct = ct;
             if (escalation_fn_) {
                 const std::string verdict = escalation_fn_();
@@ -345,7 +427,7 @@ void TxFailureDiagnostics::workerMain()
 
         // Wire probe once the send-failure streak hits 10 — first emit
         // per streak, then verdict-change or 1 s heartbeat.
-        if (csf >= 10) {
+        if (!tx_paused && csf >= 10) {
             if (!probed_this_streak || now - last_probe >=
                     std::chrono::seconds(1)) {
                 const std::string report = probe_ ? probe_() : "";

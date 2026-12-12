@@ -63,6 +63,17 @@ struct MasterConfig {
     uint32_t max_frame_size = 1514;
 
     /**
+     * Pause wire transmission while Linux positively reports the interface
+     * carrier as down (default true).  A non-RT monitor polls the bound
+     * AF_PACKET interface at 20 Hz and updates a cached atomic flag, so the
+     * cyclic path pays only one atomic load.  Transmission resumes
+     * automatically when the carrier returns.  Disable only for drivers that
+     * report carrier state incorrectly; the legacy behavior then is to keep
+     * transmitting into ENOBUFS/drop errors.
+     */
+    bool pause_tx_when_link_down = true;
+
+    /**
      * Wire encapsulation the cyclic datapath must honour — see
      * setWireEncap().  Read once by CyclicDatapath::setup().
      */

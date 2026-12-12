@@ -25,6 +25,7 @@
  */
 
 #include <atomic>
+#include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <deque>
@@ -34,6 +35,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <type_traits>
 #include <array>
 #include <vector>
@@ -628,6 +630,18 @@ public:
      */
     int lastTxErrno() const {
         return last_tx_errno_.load(std::memory_order_relaxed);
+    }
+
+    /**
+     * @return true while transmission is paused because the non-RT link
+     * monitor positively detects the wire carrier as down.
+     *
+     * RT-safe: one cached atomic load.  The monitor thread performs the
+     * ioctl/sysfs probing; unknown/indeterminate link state never pauses,
+     * and a paused master resumes only on a positive link-up reading.
+     */
+    bool wireTxPaused() const {
+        return wire_tx_paused_.load(std::memory_order_relaxed);
     }
 
     /**
@@ -1581,6 +1595,9 @@ private:
 
     void ensureRxQueues();
     void flushRxQueue();
+    /**Start/stop the non-RT wire-carrier monitor feeding wire_tx_paused_. */
+    void startWireLinkMonitor();
+    void stopWireLinkMonitor();
     void parseEtherCATFrame(const uint8_t* frame, size_t length);
     /**
      * Deposit a fastpath response (cyclic slot OR PDO-slice idx) into
@@ -1627,6 +1644,14 @@ private:
 #else
     /**Without UDP encapsulation, sendWithEncapsulation delegates to transport_. */
     bool sendWithEncapsulation(const uint8_t* frame, size_t len) {
+        if (wireTxPaused()) {
+#ifdef ENETDOWN
+            errno = ENETDOWN;
+#else
+            errno = EIO;
+#endif
+            return false;
+        }
         if (!transport_) return iface_.send ? iface_.send(frame, len) : false;
         return transport_->send(frame, len);
     }
@@ -1733,6 +1758,12 @@ private:
     std::atomic<bool>     running_{false};
     std::atomic<bool>     cancel_requested_{false};
     std::atomic<bool>     cancel_warn_logged_{false};  // log cancellation only once
+
+    // Cached wire-carrier pause state.  Written only by the non-RT
+    // monitor thread; read on the RT send path as one atomic load.
+    std::atomic<bool>     wire_tx_paused_{false};
+    std::atomic<bool>     wire_link_monitor_stop_{false};
+    std::thread           wire_link_monitor_thread_;
     // (discovered slave count lives on slaves_ — SlaveRegistry::discovered_count)
     MotionControlCallback motion_control_callback_;
     std::unique_ptr<IMotionControlLoop> motion_control_loop_;

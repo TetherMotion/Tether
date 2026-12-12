@@ -100,6 +100,9 @@ public:
     int lastSendErrno() const override {
         return master_.lastTxErrno();
     }
+    bool wireTxPaused() const override {
+        return master_.wireTxPaused();
+    }
 
     bool isCancelRequested() const override {
         return master_.isCancelRequested();

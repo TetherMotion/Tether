@@ -31,6 +31,7 @@
 #include "raw/MotionLoops.hpp"
 #include "raw/WatchdogController.hpp"
 #include "raw/MailboxRecovery.hpp"
+#include "raw/TxFailureDiagnostics.hpp"
 #include "tether/platform/Platform.hpp"
 #include "tether/platform/RtMemory.hpp"
 #include "tether/platform/CpuIsolation.hpp"
@@ -146,6 +147,65 @@ Master::~Master()
     packet_router_.shutdown();
 }
 
+// ============================================================================
+// Wire-link TX pause monitor
+// ============================================================================
+
+void Master::startWireLinkMonitor()
+{
+    stopWireLinkMonitor();
+    wire_tx_paused_.store(false, std::memory_order_release);
+
+    if (!config_.pause_tx_when_link_down) return;
+    const int fd = proxyWireFd();
+    if (fd < 0) return;   // router-stub transports have no carrier to poll
+
+#ifdef __linux__
+    // Test doubles and UDP/router transports sometimes carry a non-wire
+    // native handle.  Do not spend a thread polling a socket that can never
+    // yield carrier state.
+    sockaddr_ll sll{};
+    socklen_t sll_len = sizeof(sll);
+    if (::getsockname(fd, reinterpret_cast<sockaddr*>(&sll), &sll_len) < 0 ||
+        sll.sll_family != AF_PACKET || sll.sll_ifindex == 0) {
+        return;
+    }
+#else
+    return;
+#endif
+
+    wire_link_monitor_stop_.store(false, std::memory_order_release);
+    try {
+        wire_link_monitor_thread_ = std::thread([this, fd] {
+            while (!wire_link_monitor_stop_.load(std::memory_order_acquire)) {
+                const WireLinkState state = TxFailureDiagnostics::linkState(fd);
+                const bool paused =
+                    wire_tx_paused_.load(std::memory_order_relaxed);
+                if (!paused && state == WireLinkState::Down) {
+                    wire_tx_paused_.store(true, std::memory_order_release);
+                    TETHER_LOGW(TAG, "wire carrier lost — pausing EtherCAT "
+                                     "transmission until the link returns");
+                } else if (paused && state == WireLinkState::Up) {
+                    wire_tx_paused_.store(false, std::memory_order_release);
+                    TETHER_LOGI(TAG, "wire carrier restored — resuming "
+                                     "EtherCAT transmission");
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+        });
+    } catch (...) {
+        wire_link_monitor_stop_.store(true, std::memory_order_release);
+        TETHER_LOGW(TAG, "wire link monitor unavailable — TX pause disabled");
+    }
+}
+
+void Master::stopWireLinkMonitor()
+{
+    wire_link_monitor_stop_.store(true, std::memory_order_release);
+    if (wire_link_monitor_thread_.joinable()) {
+        wire_link_monitor_thread_.join();
+    }
+}
 
 // ============================================================================
 // Lifecycle
@@ -198,6 +258,7 @@ void Master::start(const NetworkInterface& iface, const uint8_t src_mac[6])
     }
 
     running_.store(true, std::memory_order_release);
+    startWireLinkMonitor();
 
     // External-source proxy forwarding (armed via setProxyForwarding) —
     // brings the forwarder up if the config requested it.
@@ -214,6 +275,7 @@ void Master::stop()
     stopAsyncLoop();
     stopCyclicLoop();
     stopProxyForwarder();
+    stopWireLinkMonitor();
     if (slave_supervisor_) {
         slave_supervisor_->stop();
     }

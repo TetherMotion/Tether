@@ -43,7 +43,8 @@ LogicalAddressManager::LogicalAddressManager(IPDOTransport& transport)
                       alive ? "ALIVE" : "FAILED — ring likely broken",
                       al_status);
           },
-          TAG))
+          TAG,
+          [this] { return transport_.wireTxPaused(); }))
 {
     std::memset(addr_map_, 0, sizeof(addr_map_));
     expected_wkc_.fill(kWkcUnknown);

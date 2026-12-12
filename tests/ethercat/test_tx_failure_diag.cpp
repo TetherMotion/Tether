@@ -59,6 +59,16 @@ TEST(TxDiagCov, ProbePacketSocketIfAvailable) {
 #endif
 }
 
+TEST(TxDiagCov, LinkStateUndiagnosableIsUnknown) {
+    EXPECT_EQ(TxFailureDiagnostics::linkState(-1), WireLinkState::Unknown);
+#ifdef __linux__
+    int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+    ASSERT_GE(fd, 0);
+    EXPECT_EQ(TxFailureDiagnostics::linkState(fd), WireLinkState::Unknown);
+    ::close(fd);
+#endif
+}
+
 // ============================================================================
 // Lifecycle
 // ============================================================================
@@ -181,6 +191,38 @@ TEST(TxDiagCov, SendOkResetsStreakBelowThreshold) {
     std::this_thread::sleep_for(std::chrono::milliseconds(60));
     d.stop();
     EXPECT_EQ(probe_calls.load(), 0);
+}
+
+TEST(TxDiagCov, TxPausedSuppressesFailureLoggingAndProbes) {
+    std::atomic<bool> paused{true};
+    std::atomic<int> probe_calls{0};
+    std::atomic<int> errno_calls{0};
+    std::atomic<int> esc_calls{0};
+    TxFailureDiagnostics d(
+        [&] { ++probe_calls; return std::string("report | DIAGNOSIS: x"); },
+        [&] { ++errno_calls; return 111; },
+        [&] { ++esc_calls; return std::string("ALIVE"); },
+        "test",
+        [&] { return paused.load(std::memory_order_relaxed); });
+    d.setEscalateAfterTimeouts(1);
+    d.start();
+
+    for (int i = 0; i < 12; ++i) d.noteSendFailure(0);
+    d.noteTimeout("xchg");
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    EXPECT_EQ(probe_calls.load(), 0);
+    EXPECT_EQ(errno_calls.load(), 0);
+    EXPECT_EQ(esc_calls.load(), 0);
+
+    // After the pause ends the drained outage streak must not retroactively
+    // fire probes; a fresh failure is diagnosed normally.
+    paused.store(false, std::memory_order_relaxed);
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    EXPECT_EQ(probe_calls.load(), 0);
+    d.noteSendFailure(0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    d.stop();
+    EXPECT_GE(errno_calls.load(), 1);
 }
 
 TEST(TxDiagCov, NullCallbacksSafe) {

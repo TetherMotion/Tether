@@ -36,6 +36,14 @@ bool Master::encapsulateFrame(const uint8_t* in_frame, size_t in_len,
 
 bool Master::sendWithEncapsulation(const uint8_t* frame, size_t len)
 {
+    if (wireTxPaused()) {
+#ifdef ENETDOWN
+        errno = ENETDOWN;
+#else
+        errno = EIO;
+#endif
+        return false;
+    }
     std::lock_guard lock(send_mutex_);
     if (!transport_) {
         // Fallback before start() — direct send without encapsulation

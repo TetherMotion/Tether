@@ -29,6 +29,8 @@
 #include <string>
 #include <thread>
 
+#include "tether/ethercat/Types.hpp"
+
 namespace EtherCAT {
 
 class TxFailureDiagnostics {
@@ -40,8 +42,18 @@ public:
      */
     static std::string probe(int fd);
 
+    /**
+     * Classify the carrier state of a bound AF_PACKET `fd` without logging.
+     * The classifier is deliberately conservative: only explicit carrier/operstate
+     * down indications return Down; unsupported drivers and undiagnosable sockets
+     * return Unknown so legacy best-effort transmission remains unchanged.
+     */
+    static WireLinkState linkState(int fd);
+
     using ProbeFn       = std::function<std::string()>; /**< wire probe → report */
     using ErrnoFn       = std::function<int()>; /**< last sendto errno */
+    /**Cached TX-pause state — atomic read only, runs on the monitor thread. */
+    using TxPausedFn    = std::function<bool()>;
     /**
      * Ring probe on consecutive timeouts — returns a short verdict like
      * "ALIVE (AL_STATUS=0x0002)", or "" to emit nothing.  Runs a transport
@@ -54,10 +66,15 @@ public:
      * @param errno_fn    errno of the last failed sendto (may be null)
      * @param escalation  ring probe for timeout streaks (may be null)
      * @param log_tag     logging tag used when emitting
+     * @param tx_paused   cached link-down TX pause state (may be null).
+     *                    While true the worker suppresses send-failure
+     *                    logging, the wire probe, and the ring probe —
+     *                    the latter would itself transmit.
      */
     TxFailureDiagnostics(ProbeFn probe, ErrnoFn errno_fn,
                          EscalationFn escalation,
-                         const char* log_tag = "ethercat");
+                         const char* log_tag = "ethercat",
+                         TxPausedFn tx_paused = {});
     ~TxFailureDiagnostics();
 
     TxFailureDiagnostics(const TxFailureDiagnostics&) = delete;
@@ -115,6 +132,7 @@ private:
     ErrnoFn       errno_fn_;
     EscalationFn  escalation_fn_;
     const char*   log_tag_;
+    TxPausedFn    tx_paused_fn_;
 
     // Pending counts — incremented by the RT thread, drained by the worker.
     std::atomic<uint32_t>    send_fails_{0};
