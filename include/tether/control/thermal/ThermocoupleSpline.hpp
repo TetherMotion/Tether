@@ -55,11 +55,15 @@ inline const TcSplineTable& tcSplineTable(ThermocoupleType type) noexcept {
 
 template <typename Real>
 inline Real tcSplineEval(const TcSplineTable& tbl, Real e) noexcept {
-    if (!(e >= static_cast<Real>(tbl.eMin) &&
-          e <= static_cast<Real>(tbl.eMax))) {
+    // nanovolt-scale margin: absorbs endpoint representation noise
+    // (the exact-corner emf can land a few ulp outside the fitted edge
+    // depending on evaluation order); far below any ADC resolution
+    constexpr Real eps = static_cast<Real>(1e-6);
+    if (!(e >= static_cast<Real>(tbl.eMin) - eps &&
+          e <= static_cast<Real>(tbl.eMax) + eps)) {
         return std::numeric_limits<Real>::quiet_NaN();
     }
-    // linear scan (2-7 elements per type); pick the element whose range
+    // linear scan (2-4 elements per type); pick the element whose range
     // contains e, clamping microscopic tiling gaps to the nearest piece
     const TcSplineElem* el = &tbl.elems[tbl.nElems - 1];
     for (std::size_t i = 0; i < tbl.nElems; ++i) {
