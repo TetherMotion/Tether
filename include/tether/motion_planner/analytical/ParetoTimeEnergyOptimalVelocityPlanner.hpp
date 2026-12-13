@@ -1056,13 +1056,23 @@ public:
     T timeAtArcLength(T s_query) const override {
         double s = static_cast<double>(s_query);
         if (arcs_.empty()) return T(0);
-        for (const auto& arc : arcs_) {
-            if (s <= arc.s1) {
-                if (arc.type == WeightedArcType::DWELL) {
-                    return static_cast<T>(arc.t0);
-                }
-                return static_cast<T>(arc.t0 + invertNonzeroArcAtPosition(arc, s));
+        // Binary search for the first arc with s1 >= s. The arcs tile the
+        // path consecutively (a forward-moving trajectory), so the s1
+        // sequence is non-decreasing — zero-length dwells share their
+        // position key, which the partition point tolerates. This finds
+        // exactly the arc the former linear scan would return.
+        std::size_t lo = 0, hi = arcs_.size();
+        while (lo < hi) {
+            const std::size_t mid = (lo + hi) / 2;
+            if (arcs_[mid].s1 < s) lo = mid + 1;
+            else hi = mid;
+        }
+        if (lo < arcs_.size()) {
+            const auto& arc = arcs_[lo];
+            if (arc.type == WeightedArcType::DWELL) {
+                return static_cast<T>(arc.t0);
             }
+            return static_cast<T>(arc.t0 + invertNonzeroArcAtPosition(arc, s));
         }
         return static_cast<T>(totalTime_);
     }
@@ -1076,20 +1086,37 @@ public:
         const double eps = std::max(
             1e-12, static_cast<double>(this->totalLength()) * 1e-12);
         if (q <= eps) return T(0);
-        for (const auto& arc : arcs_) {
+        // Binary search for the first arc with s1 >= q - eps, then scan
+        // forward with the original windowed condition. Arcs before the
+        // partition point have s1 < q - eps and so fail q <= s1 + eps —
+        // they can never match, hence skipping them is exact. The forward
+        // scan only traverses the local dwell cluster before the matching
+        // nonzero-length arc.
+        std::size_t lo = 0, hi = arcs_.size();
+        while (lo < hi) {
+            const std::size_t mid = (lo + hi) / 2;
+            if (arcs_[mid].s1 < q - eps) lo = mid + 1;
+            else hi = mid;
+        }
+        for (std::size_t i = lo; i < arcs_.size(); ++i) {
+            const auto& arc = arcs_[i];
             if (arc.s1 > arc.s0 + eps && q >= arc.s0 - eps &&
                 q <= arc.s1 + eps) {
                 return static_cast<T>(arc.t0 +
                                       invertNonzeroArcAtPosition(arc, q));
             }
+            // Once s0 passes q + eps the window can never match again
+            // (s0 is non-decreasing along the consecutive tiling).
+            if (arc.s0 > q + eps) break;
         }
         // Beyond the last nonzero-progress motion: return its end time
-        // (this excludes trailing dwells).
-        double t = 0.0;
-        for (const auto& arc : arcs_) {
-            if (arc.s1 > arc.s0 + eps) t = arc.t0 + arc.duration;
+        // (this excludes trailing dwells). Scan backwards — the first
+        // nonzero-length arc from the end is the last one overall.
+        for (std::size_t i = arcs_.size(); i-- > 0;) {
+            if (arcs_[i].s1 > arcs_[i].s0 + eps)
+                return static_cast<T>(arcs_[i].t0 + arcs_[i].duration);
         }
-        return static_cast<T>(t);
+        return T(0);
     }
 
     /**
@@ -1111,7 +1138,16 @@ public:
             }
             return static_cast<T>(t);
         }
-        for (std::size_t i = 0; i < arcs_.size(); ++i) {
+        // Same binary-search + local scan acceleration as
+        // timeAtArcLengthLeft — exact because arcs before the partition
+        // point cannot satisfy the window condition.
+        std::size_t lo = 0, hi = arcs_.size();
+        while (lo < hi) {
+            const std::size_t mid = (lo + hi) / 2;
+            if (arcs_[mid].s1 < q - eps) lo = mid + 1;
+            else hi = mid;
+        }
+        for (std::size_t i = lo; i < arcs_.size(); ++i) {
             const auto& arc = arcs_[i];
             if (arc.s1 > arc.s0 + eps && q >= arc.s0 - eps &&
                 q <= arc.s1 + eps) {
@@ -1129,6 +1165,7 @@ public:
                 }
                 return static_cast<T>(t);
             }
+            if (arc.s0 > q + eps) break;
         }
         return static_cast<T>(totalTime_);
     }
