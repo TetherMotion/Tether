@@ -727,22 +727,31 @@ std::optional<RunRecord> RunStore::get(uint64_t runId) const {
     const auto& e = it->second;
     RunRecord r = e.meta;  // copies header/events/metrics
     r.samples.reserve(e.flushedRows + e.pending.size());
-    // Read flushed rows from .bin.
+    // Read flushed rows from .bin (retried — see exportSamples).
     {
-        std::ifstream f(impl_->binPath(runId), std::ios::binary);
-        if (f) {
-            BinHeader bh{};
+        const fs::path bp = impl_->binPath(runId);
+        std::ifstream f;
+        BinHeader bh{};
+        bool binOk = false;
+        for (int attempt = 0; attempt < 4 && !binOk; ++attempt) {
+            if (attempt)
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            if (f.is_open()) f.close();
+            f.clear();
+            f.open(bp, std::ios::binary);
+            if (!f) continue;
             f.read(reinterpret_cast<char*>(&bh), sizeof bh);
-            if (f && std::memcmp(bh.magic, kBinMagic, 8) == 0 &&
-                bh.version == kBinVersion) {
-                // Runs are capped ~512 MiB of rows (~3.3M); 4M is a
-                // corruption guard, not a working limit.
-                uint64_t rows = std::min<uint64_t>(bh.rowCount, 4'000'000);
-                r.samples.resize(size_t(rows));
-                f.read(reinterpret_cast<char*>(r.samples.data()),
-                       std::streamsize(rows * sizeof(RunSample)));
-                if (!f) r.samples.clear();
-            }
+            binOk = bool(f) && std::memcmp(bh.magic, kBinMagic, 8) == 0 &&
+                    bh.version == kBinVersion;
+        }
+        if (binOk) {
+            // Runs are capped ~512 MiB of rows (~3.3M); 4M is a
+            // corruption guard, not a working limit.
+            uint64_t rows = std::min<uint64_t>(bh.rowCount, 4'000'000);
+            r.samples.resize(size_t(rows));
+            f.read(reinterpret_cast<char*>(r.samples.data()),
+                   std::streamsize(rows * sizeof(RunSample)));
+            if (!f) r.samples.clear();
         }
     }
     r.samples.insert(r.samples.end(), e.pending.begin(), e.pending.end());
@@ -757,20 +766,29 @@ bool RunStore::exportSamples(uint64_t runId, size_t offset, size_t maxRows,
     auto it = impl_->runs.find(runId);
     if (it == impl_->runs.end()) return false;
 
-    auto bp = impl_->binPath(runId);
-    std::ifstream f(bp, std::ios::binary);
-    uint64_t rows = 0;
+    // The .bin read is retried a few times: under sanitizer builds the
+    // test suite runs many binaries in parallel and a transient open or
+    // short read (fd/fs pressure) must not fail an otherwise valid
+    // export — run.info's tolerant path masks exactly this flake.
+    const fs::path bp = impl_->binPath(runId);
+    std::ifstream f;
+    BinHeader bh{};
     bool binOk = false;
-    if (f) {
-        BinHeader bh{};
+    for (int attempt = 0; attempt < 4 && !binOk; ++attempt) {
+        if (attempt)
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        if (f.is_open()) f.close();
+        f.clear();
+        f.open(bp, std::ios::binary);
+        if (!f) continue;
         f.read(reinterpret_cast<char*>(&bh), sizeof bh);
-        if (f && std::memcmp(bh.magic, kBinMagic, 8) == 0 &&
-            bh.version == kBinVersion) {
-            rows = bh.rowCount;
-            binOk = true;
-        }
+        binOk = bool(f) && std::memcmp(bh.magic, kBinMagic, 8) == 0 &&
+                bh.version == kBinVersion;
     }
-    if (!binOk) {
+    uint64_t rows = 0;
+    if (binOk)
+        rows = bh.rowCount;
+    else {
         // A missing/unreadable .bin only loses data once rows have been
         // flushed; with flushedRows == 0 every sample still lives in
         // pending, so export can proceed without the file. (createRun
