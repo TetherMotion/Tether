@@ -237,6 +237,12 @@ private:
      */
     void homogeneousDerivatives(double u, int k, std::vector<HomPoint>& out) const;
 
+    /**
+     * Allocation-free overload writing k+1 entries into caller storage.
+     * Preferred on hot query paths; the vector overload delegates here.
+     */
+    void homogeneousDerivatives(double u, int k, HomPoint* out) const;
+
     double clampToDomain(double u) const;
 
     // Degree-1 exact arc-length helpers.

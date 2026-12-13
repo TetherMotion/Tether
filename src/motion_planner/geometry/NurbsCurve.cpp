@@ -224,7 +224,19 @@ NurbsCurve::HomPoint NurbsCurve::evaluateHomogeneous(double u) const {
     const int p = degree_;
     const int span = findSpan(u);
 
-    std::vector<HomPoint> d(p + 1, HomPoint{});
+    // Stack storage for production degrees (≤ 10) — this function is on
+    // the hot query path (velocity limits, inversion, quadrature) and the
+    // per-call vector allocation dominated the planner's runtime cost.
+    constexpr int kStackDegree = 10;
+    HomPoint dStack[kStackDegree + 1];
+    std::vector<HomPoint> dHeap;
+    HomPoint* d = dStack;
+    if (p > kStackDegree) {
+        dHeap.assign(p + 1, HomPoint{});
+        d = dHeap.data();
+    } else {
+        for (int j = 0; j <= p; ++j) dStack[j] = HomPoint{};
+    }
     for (int j = 0; j <= p; ++j) {
         const int idx = span - p + j;
         const double w = weights_[idx];
@@ -267,79 +279,118 @@ RVec NurbsCurve::evaluate(double u) const {
 
 void NurbsCurve::homogeneousDerivatives(double u, int k,
                                         std::vector<HomPoint>& out) const {
+    out.assign(k + 1, HomPoint{});
+    homogeneousDerivatives(u, k, out.data());
+}
+
+void NurbsCurve::homogeneousDerivatives(double u, int k,
+                                        HomPoint* out) const {
     // Basis function derivatives, Piegl & Tiller Algorithm A2.3, applied to
     // the homogeneous control points. Orders above the degree are zero.
+    //
+    // All temporaries use fixed stack storage for degrees up to 10 — the
+    // vector-of-vectors formulation allocated ~10 heap blocks per call and
+    // dominated the velocity planner's runtime (quadrature/inversion call
+    // this at high frequency). Higher degrees fall back to heap storage.
     const int p = degree_;
     const int span = findSpan(u);
     const int nd = std::min(k, p);
 
-    // --- A2.3: ders[kk][j] = d^kk N_{span-p+j,p} / du^kk at u -------------
-    std::vector<std::vector<double>> ndu(p + 1, std::vector<double>(p + 1, 0.0));
-    std::vector<double> left(p + 1), right(p + 1);
+    constexpr int kStackDegree = 10;
+    const bool useStack = (p <= kStackDegree);
 
-    ndu[0][0] = 1.0;
+    // --- A2.3: ders[kk][j] = d^kk N_{span-p+j,p} / du^kk at u -------------
+    // ndu/partial indexing: [i*(p+1) + j], sizes (p+1)^2 etc.
+    double nduStack[(kStackDegree + 1) * (kStackDegree + 1)];
+    double lrStack[2 * (kStackDegree + 1)];
+    double dersStack[4 * (kStackDegree + 1)];
+    double aStack[2 * (kStackDegree + 1)];
+    std::vector<double> heap;
+    double* ndu = nduStack;
+    double* left = lrStack;
+    double* right = lrStack + (kStackDegree + 1);
+    double* ders = dersStack;
+    double* a = aStack;
+    const int stride = useStack ? (kStackDegree + 1) : (p + 1);
+    if (!useStack) {
+        const std::size_t row = static_cast<std::size_t>(p + 1);
+        heap.assign((p + 1) * row + 2 * row + 4 * row + 2 * row, 0.0);
+        ndu = heap.data();
+        left = ndu + (p + 1) * row;
+        right = left + row;
+        ders = right + row;
+        a = ders + 4 * row;
+    } else {
+        const std::size_t row = static_cast<std::size_t>(stride);
+        std::fill(ndu, ndu + (p + 1) * row, 0.0);
+        std::fill(ders, ders + 4 * row, 0.0);
+        std::fill(a, a + 2 * row, 0.0);
+    }
+    auto NDU = [&](int i, int j) -> double& { return ndu[i * stride + j]; };
+    auto DERS = [&](int i, int j) -> double& { return ders[i * stride + j]; };
+    auto AA = [&](int i, int j) -> double& { return a[i * stride + j]; };
+
+    NDU(0, 0) = 1.0;
     for (int j = 1; j <= p; ++j) {
         left[j] = u - knots_[span + 1 - j];
         right[j] = knots_[span + j] - u;
         double saved = 0.0;
         for (int r = 0; r < j; ++r) {
-            ndu[j][r] = right[r + 1] + left[j - r];
+            NDU(j, r) = right[r + 1] + left[j - r];
             const double temp =
-                (ndu[j][r] != 0.0) ? ndu[r][j - 1] / ndu[j][r] : 0.0;
-            ndu[r][j] = saved + right[r + 1] * temp;
+                (NDU(j, r) != 0.0) ? NDU(r, j - 1) / NDU(j, r) : 0.0;
+            NDU(r, j) = saved + right[r + 1] * temp;
             saved = left[j - r] * temp;
         }
-        ndu[j][j] = saved;
+        NDU(j, j) = saved;
     }
 
-    std::vector<std::vector<double>> ders(nd + 1, std::vector<double>(p + 1, 0.0));
-    for (int j = 0; j <= p; ++j) ders[0][j] = ndu[j][p];
+    for (int j = 0; j <= p; ++j) DERS(0, j) = NDU(j, p);
 
-    std::vector<std::vector<double>> a(2, std::vector<double>(p + 1, 0.0));
     for (int r = 0; r <= p; ++r) {
         int s1 = 0, s2 = 1;
-        a[0][0] = 1.0;
+        AA(0, 0) = 1.0;
         for (int kk = 1; kk <= nd; ++kk) {
             double d = 0.0;
             const int rk = r - kk;
             const int pk = p - kk;
             if (r >= kk) {
-                const double denom = ndu[pk + 1][rk];
-                a[s2][0] = (denom != 0.0) ? a[s1][0] / denom : 0.0;
-                d = a[s2][0] * ndu[rk][pk];
+                const double denom = NDU(pk + 1, rk);
+                AA(s2, 0) = (denom != 0.0) ? AA(s1, 0) / denom : 0.0;
+                d = AA(s2, 0) * NDU(rk, pk);
             }
             const int j1 = (rk >= -1) ? 1 : -rk;
             const int j2 = (r - 1 <= pk) ? kk - 1 : p - r;
             for (int j = j1; j <= j2; ++j) {
-                const double denom = ndu[pk + 1][rk + j];
-                a[s2][j] = (denom != 0.0)
-                               ? (a[s1][j] - a[s1][j - 1]) / denom
+                const double denom = NDU(pk + 1, rk + j);
+                AA(s2, j) = (denom != 0.0)
+                               ? (AA(s1, j) - AA(s1, j - 1)) / denom
                                : 0.0;
-                d += a[s2][j] * ndu[rk + j][pk];
+                d += AA(s2, j) * NDU(rk + j, pk);
             }
             if (r <= pk) {
-                const double denom = ndu[pk + 1][r];
-                a[s2][kk] = (denom != 0.0) ? -a[s1][kk - 1] / denom : 0.0;
-                d += a[s2][kk] * ndu[r][pk];
+                const double denom = NDU(pk + 1, r);
+                AA(s2, kk) = (denom != 0.0) ? -AA(s1, kk - 1) / denom : 0.0;
+                d += AA(s2, kk) * NDU(r, pk);
             }
-            ders[kk][r] = d;
+            DERS(kk, r) = d;
             std::swap(s1, s2);
         }
     }
 
     double factor = static_cast<double>(p);
     for (int kk = 1; kk <= nd; ++kk) {
-        for (int j = 0; j <= p; ++j) ders[kk][j] *= factor;
+        for (int j = 0; j <= p; ++j) DERS(kk, j) *= factor;
         factor *= static_cast<double>(p - kk);
     }
 
     // --- Combine with homogeneous control points ---------------------------
-    out.assign(k + 1, HomPoint{});
+    for (int kk = 0; kk <= k; ++kk) out[kk] = HomPoint{};
     for (int kk = 0; kk <= nd; ++kk) {
         for (int j = 0; j <= p; ++j) {
             const int idx = span - p + j;
             const double w = weights_[idx];
-            const double coeff = ders[kk][j];
+            const double coeff = DERS(kk, j);
             for (std::size_t c = 0; c < dim_; ++c) {
                 out[kk].c[c] += coeff * w * controlPoints_[idx].unchecked(c);
             }
@@ -363,7 +414,7 @@ RVec NurbsCurve::derivative(double u, int order) const {
     // (w ≡ 1) the quotient rule naturally yields zero, so removing the
     // check is safe for both cases.
 
-    std::vector<HomPoint> hd;
+    HomPoint hd[4];
     homogeneousDerivatives(u, order, hd);
 
     // Quotient rule on C = A/w with A = w·C, eq. (G.14)–(G.16).
