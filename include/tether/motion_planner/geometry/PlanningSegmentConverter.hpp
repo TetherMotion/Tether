@@ -27,8 +27,10 @@
 
 #include "tether/gcode/PlanningSegmentBuilder.hpp"
 #include "tether/gcode/motion/InterpolationStrategy.hpp"
+#include "tether/motion_planner/geometry/AttributeMergePolicy.hpp"
 #include "tether/motion_planner/geometry/NurbsCurve.hpp"
 #include "tether/motion_planner/geometry/PiecewiseNurbsPath.hpp"
+#include "tether/motion_planner/geometry/SemanticBoundaries.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -97,7 +99,30 @@ struct PlanningSegmentNurbsResult {
 
     // One source PlanningSegment index per output spatial path piece. Empty means
     // provenance unavailable (blending or recompression restructures pieces).
+    // After recompression this holds the FIRST source segment of each output
+    // piece's range — consumers that need exact provenance must use
+    // `sourcePieceRanges`.
     std::vector<std::size_t> sourceSegmentIndices;
+
+    /**
+     * Per output piece: half-open range of the ORIGINAL (pre-recompression)
+     * piece indices it replaces. Populated only when recompression ran and
+     * merged pieces; empty otherwise (the 1:1 `sourceSegmentIndices` map then
+     * applies).
+     *
+     * Because extrusion-rate changes are semantic hard breaks, the extrusion
+     * rate within a range is uniform, so `Σ extrusionDelta / pieceLength` is
+     * the exact original rate.
+     */
+    std::vector<std::pair<std::size_t, std::size_t>> sourcePieceRanges;
+
+    /**
+     * Original (pre-recompression) piece → source segment map, 1:1 with the
+     * piece vector before merging. Populated only when recompression ran, so
+     * consumers can resolve a `sourcePieceRanges` entry back to segments
+     * (e.g. to sum `extrusionDelta` over a merged range).
+     */
+    std::vector<std::size_t> originalPieceSourceSegments;
 
     // Ordered zero-spatial-length extrusion moves skipped by spatial conversion.
     std::vector<ZeroLengthAuxMotion> zeroLengthAuxMotions;
@@ -137,6 +162,16 @@ struct SegmentRecompressOptions {
     int degree = 3;                    ///< fitted piece degree
     double cornerAngleDeg = 10.0;      ///< junction break angle
     std::size_t maxControlPoints = 48; ///< per-piece CP cap before split
+
+    /// Insert the exact circular-arc pass before the B-spline pass (standard
+    /// 3-pass slicer pipeline: collinear → arcs → B-splines).
+    bool useArcFitting = true;
+    /// 0 = hardware concurrency, 1 = sequential (legacy behaviour).
+    std::size_t maxThreads = 1;
+    /// G-code-semantic span boundaries (feed/rapid/extrusion/commands/custom).
+    SemanticBoundaryConfig semantic;
+    /// Per-attribute merge policy for merged pieces.
+    AttributeMergePolicy attributes;
 };
 
 /**

@@ -692,6 +692,7 @@ set(MOTION_GEOMETRY_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/geometry/CertifiedCurvatureSamplerTests.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/geometry/PlanningSegmentConverterTests.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/geometry/PathRecompressorTests.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/geometry/SemanticBoundariesTests.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/geometry/recompress/SpanPartitionerTests.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/geometry/recompress/HausdorffCertifierTests.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/geometry/recompress/LeastSquaresBSplineFitterTests.cpp"

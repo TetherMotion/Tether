@@ -13,6 +13,7 @@ set(TETHER_MOTION_PLANNER_SOURCES
     ${TETHER_ROOT}/src/motion_planner/blend/SegmentConverter.cpp
     ${TETHER_ROOT}/src/motion_planner/blend/OutsideCircleBlender.cpp
     ${TETHER_ROOT}/src/motion_planner/geometry/PlanningSegmentConverter.cpp
+    ${TETHER_ROOT}/src/motion_planner/geometry/SemanticBoundaries.cpp
     ${TETHER_ROOT}/src/livetune/OnlineTuner.cpp
     ${TETHER_ROOT}/src/livetune/TrajectorySampleConverter.cpp
     ${TETHER_ROOT}/src/livetune/CertifiedContourError.cpp

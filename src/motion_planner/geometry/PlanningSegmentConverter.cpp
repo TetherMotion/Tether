@@ -4,12 +4,19 @@
  */
 
 #include "tether/motion_planner/geometry/PlanningSegmentConverter.hpp"
-#include "tether/motion_planner/geometry/PathRecompressor.hpp"
+#include "tether/motion_planner/geometry/recompress/CircularArcFitter.hpp"
+#include "tether/motion_planner/geometry/recompress/CollinearCollapseFitter.hpp"
+#include "tether/motion_planner/geometry/recompress/LeastSquaresBSplineFitter.hpp"
+#include "tether/motion_planner/geometry/recompress/RecompressionPipeline.hpp"
 #include "tether/motion_planner/blend/OutsideCircleBlender.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <limits>
+#include <memory>
+#include <string>
+#include <string_view>
 
 namespace tether::motion {
 
@@ -20,6 +27,14 @@ namespace {
 
 constexpr double kPi = M_PI;
 constexpr double kTwoPi = 2.0 * M_PI;
+
+/**Uppercase a command word for policy lookup. */
+std::string toUpperAscii(std::string_view s) {
+    std::string out(s);
+    for (auto& c : out)
+        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    return out;
+}
 
 /**
  * @brief Lift a planar arc NURBS into a helical arc.
@@ -92,6 +107,72 @@ NurbsCurve splineNurbsFromSegment(const PlanningSegment& seg)
     std::fill(knots.begin() + degree + 1, knots.end(), 1.0);
     return NurbsCurve(std::move(cps), std::move(weights),
                       std::move(knots), degree);
+}
+
+/**
+ * @brief Build and run the recompression pipeline for the converter.
+ *
+ * Two configurations:
+ * - `useArcFitting` (default): the standard 3-pass slicer pipeline —
+ *   collinear → exact circular arcs → B-splines.
+ * - otherwise: the legacy single B-spline pass.
+ *
+ * Both use the same geometric boundary composite (degree, discontinuity,
+ * corner angle) plus the caller's semantic hard breaks.
+ */
+recompress::PipelineResult runRecompressionPipeline(
+    const PiecewiseNurbsPath& path, const SegmentRecompressOptions& opts,
+    const std::vector<std::size_t>& hardBreaks)
+{
+    using namespace recompress;
+
+    PipelineConfig cfg;
+    cfg.maxThreads = opts.maxThreads;
+    cfg.boundaries = {
+        std::make_shared<DegreeBoundary>(),
+        std::make_shared<DiscontinuityBoundary>(opts.tolerance * 0.1),
+        std::make_shared<CornerAngleBoundary>(opts.cornerAngleDeg),
+    };
+    cfg.hardBreakPieces = hardBreaks;
+
+    PassConfig collinear;
+    collinear.name = "collinear";
+    collinear.tolerance = opts.tolerance;
+    collinear.fitterChain = {std::make_shared<CollinearCollapseFitter>()};
+    collinear.refine = {2, 2};
+
+    if (!opts.useArcFitting) {
+        PassConfig legacy;
+        legacy.name = "bspline-legacy";
+        legacy.tolerance = opts.tolerance;
+        legacy.fitterChain = {
+            std::make_shared<CollinearCollapseFitter>(),
+            std::make_shared<LeastSquaresBSplineFitter>(
+                BSplineFitConfig{opts.degree, opts.maxControlPoints, 0}),
+        };
+        legacy.refine = {10, 3};
+        cfg.passes = {legacy};
+    } else {
+        PassConfig arcs;
+        arcs.name = "arcs";
+        arcs.tolerance = opts.tolerance;
+        arcs.fitterChain = {std::make_shared<CircularArcFitter>()};
+        arcs.refine = {4, 3};
+
+        PassConfig bsplines;
+        bsplines.name = "bsplines";
+        bsplines.tolerance = opts.tolerance;
+        bsplines.fitterChain = {
+            std::make_shared<CollinearCollapseFitter>(),
+            std::make_shared<LeastSquaresBSplineFitter>(
+                BSplineFitConfig{opts.degree, opts.maxControlPoints, 0}),
+        };
+        bsplines.refine = {10, 3};
+        cfg.passes = {collinear, arcs, bsplines};
+    }
+
+    RecompressionPipeline pipeline;
+    return pipeline.run(path, cfg);
 }
 
 } // namespace
@@ -441,44 +522,64 @@ PlanningSegmentNurbsResult piecewiseNurbsFromSegments(
     PiecewiseNurbsPath path(std::move(curves));
 
     // ── Optional error-bounded geometric recompression ──
-    // Merges runs of tiny degree-1 pieces into fitted B-spline pieces
-    // certified within opts.tolerance of the source polyline.
+    // Merges runs of tiny degree-1 pieces into fitted / exact pieces
+    // certified within opts.tolerance of the source polyline. Semantic
+    // boundaries (feed changes, rapid transitions, extrusion-rate changes,
+    // dwells, hard-anchored commands) always survive as piece boundaries.
     if (opts.enabled && path.numPieces() > 1) {
-        RecompressConfig rcfg;
-        rcfg.tolerance = opts.tolerance;
-        rcfg.degree = opts.degree;
-        rcfg.cornerAngleDeg = opts.cornerAngleDeg;
-        rcfg.maxControlPoints = opts.maxControlPoints;
-        // Union of hard breaks: dwells and command anchors must both
-        // survive recompression as piece boundaries.
+        const std::size_t nSrcPieces = path.numPieces();
+
+        // segment index → piece index (skipped segments stay kNoPiece).
+        std::vector<std::size_t> pieceForSegment(segments.size(), kNoPiece);
+        for (std::size_t j = 0; j < sourceSegmentIndices.size(); ++j) {
+            const std::size_t seg = sourceSegmentIndices[j];
+            if (seg < pieceForSegment.size()) pieceForSegment[seg] = j;
+        }
+
+        // Semantic breaks (feed/rapid/extrusion/dwell/command/custom).
+        std::vector<std::size_t> semanticBreaks =
+            computeSemanticBreaks(segments, cmds, pieceForSegment,
+                                  opts.semantic);
+
+        // Split command anchors into hard breaks and floating ones per the
+        // command policy; floating commands are re-anchored afterwards.
+        std::vector<std::size_t> softCommandPieces;
         std::vector<std::size_t> hardBreaks = dwellBreakPieces;
-        hardBreaks.insert(hardBreaks.end(),
-                          passthroughBreakPieces.begin(),
-                          passthroughBreakPieces.end());
+        for (std::size_t c = 0; c < passthroughOut.size(); ++c) {
+            const std::string code =
+                (passthroughOut[c].parsed &&
+                 !passthroughOut[c].parsed->code.empty())
+                    ? toUpperAscii(passthroughOut[c].parsed->code)
+                    : firstWordOf(passthroughOut[c].text);
+            if (anchorPolicyForCode(code, opts.semantic.commands) ==
+                CommandAnchorPolicy::HardBreak) {
+                hardBreaks.push_back(passthroughBreakPieces[c]);
+            } else {
+                softCommandPieces.push_back(passthroughBreakPieces[c]);
+            }
+        }
+        hardBreaks.insert(hardBreaks.end(), semanticBreaks.begin(),
+                          semanticBreaks.end());
         std::sort(hardBreaks.begin(), hardBreaks.end());
         hardBreaks.erase(std::unique(hardBreaks.begin(), hardBreaks.end()),
                          hardBreaks.end());
-        auto rc = recompressPiecewiseNurbs(path, rcfg, hardBreaks);
 
-        // Remap per-piece attributes over each output piece's source
-        // range: feedRate → min positive (tightest cap wins), deviation
-        // and extruder speed → max (conservative for colour-map data).
+        // ── Run the recompression pipeline ──
+        recompress::PipelineResult rc = runRecompressionPipeline(
+            path, opts, hardBreaks);
         const std::size_t nOut = rc.path.numPieces();
+
+        // Remap per-piece attributes over each output piece's source range.
         std::vector<float> newDev(nOut, 0.0f);
         std::vector<float> newExt(nOut, 0.0f);
         std::vector<double> newFeed(nOut, 0.0);
+        std::size_t feedFallbacks = 0;
         for (std::size_t j = 0; j < nOut && j < rc.sourceMap.size(); ++j) {
             const auto [b, e] = rc.sourceMap[j];
-            double minFeed = 0.0;
-            for (std::size_t i = b; i < e && i < deviations.size(); ++i) {
-                newDev[j] = std::max(newDev[j], deviations[i]);
-                newExt[j] = std::max(newExt[j], extruderSpeeds[i]);
-                if (feedRates[i] > 0.0)
-                    minFeed = (minFeed > 0.0)
-                        ? std::min(minFeed, feedRates[i])
-                        : feedRates[i];
-            }
-            newFeed[j] = minFeed;
+            newDev[j] = mergeMax(deviations, b, e);
+            newExt[j] = mergeMax(extruderSpeeds, b, e);
+            newFeed[j] = mergeFeedRates(feedRates, b, e, opts.attributes,
+                                        &feedFallbacks);
         }
         deviations = std::move(newDev);
         extruderSpeeds = std::move(newExt);
@@ -486,47 +587,89 @@ PlanningSegmentNurbsResult piecewiseNurbsFromSegments(
 
         // Remap dwell/command arc lengths: an event at source-piece
         // boundary k sits at the start of the output piece whose source
-        // range begins at k (guaranteed — both are hard breaks). An event
-        // at the path end maps to the total length. Skipped entirely
-        // when there are no events — piece(j).length() is adaptive
-        // quadrature on non-line pieces and costs ~µs·100 each.
+        // range begins at k (guaranteed for hard breaks). A floating
+        // command is re-anchored to the nearer boundary of the output
+        // piece that covers it. An event at the path end maps to the
+        // total length. Skipped entirely when there are no events —
+        // piece(j).length() is adaptive quadrature on non-line pieces.
         if (!dwellPoints.empty() || !passthroughOut.empty()) {
             std::vector<double> outPrefix(nOut + 1, 0.0);
             for (std::size_t j = 0; j < nOut; ++j)
                 outPrefix[j + 1] = outPrefix[j] + rc.path.piece(j).length();
-            const std::size_t nSrc = path.numPieces();
+            std::vector<double> srcPrefix(nSrcPieces + 1, 0.0);
+            for (std::size_t j = 0; j < nSrcPieces; ++j)
+                srcPrefix[j + 1] = srcPrefix[j] + path.piece(j).length();
+
             auto remapBoundary = [&](std::size_t k, double fallback) {
-                if (k >= nSrc) return outPrefix[nOut];
-                for (std::size_t j = 0; j < nOut; ++j) {
-                    if (rc.sourceMap[j].srcBegin == k)
-                        return outPrefix[j];
-                }
+                if (k >= nSrcPieces) return outPrefix[nOut];
+                for (std::size_t j = 0; j < nOut; ++j)
+                    if (rc.sourceMap[j].first == k) return outPrefix[j];
                 return fallback; // unreachable with hard breaks
             };
-            for (std::size_t d = 0; d < dwellPoints.size(); ++d) {
-                dwellPoints[d].arcLength =
-                    remapBoundary(dwellBreakPieces[d],
-                                  dwellPoints[d].arcLength);
+            auto remapFloating = [&](std::size_t k, double fallback) {
+                if (k >= nSrcPieces) return outPrefix[nOut];
+                for (std::size_t j = 0; j < nOut; ++j) {
+                    const auto [b, e] = rc.sourceMap[j];
+                    if (k < b || k >= e) continue;
+                    const double s = srcPrefix[k];
+                    return (std::abs(s - outPrefix[j]) <=
+                            std::abs(s - outPrefix[j + 1]))
+                               ? outPrefix[j]
+                               : outPrefix[j + 1];
+                }
+                return fallback;
+            };
+
+            for (std::size_t d = 0; d < dwellPoints.size(); ++d)
+                dwellPoints[d].arcLength = remapBoundary(
+                    dwellBreakPieces[d], dwellPoints[d].arcLength);
+            for (std::size_t c = 0; c < passthroughOut.size(); ++c)
+                passthroughOut[c].arcLength = remapBoundary(
+                    passthroughBreakPieces[c], passthroughOut[c].arcLength);
+            for (const std::size_t k : softCommandPieces) {
+                for (std::size_t c = 0; c < passthroughOut.size(); ++c)
+                    if (passthroughBreakPieces[c] == k)
+                        passthroughOut[c].arcLength = remapFloating(
+                            k, passthroughOut[c].arcLength);
             }
-            for (std::size_t c = 0; c < passthroughOut.size(); ++c) {
-                passthroughOut[c].arcLength =
-                    remapBoundary(passthroughBreakPieces[c],
-                                  passthroughOut[c].arcLength);
-            }
+            // Stable re-ordering keeps commands at the same boundary in
+            // source order.
+            std::stable_sort(passthroughOut.begin(), passthroughOut.end(),
+                             [](const PassthroughCommand& a,
+                                const PassthroughCommand& b) {
+                                 if (a.arcLength != b.arcLength)
+                                     return a.arcLength < b.arcLength;
+                                 return a.sourceOrder < b.sourceOrder;
+                             });
         }
 
         RecompressionStats stats;
-        stats.sourcePieces = path.numPieces();
-        stats.runsFitted = rc.runsFitted;
-        stats.runsSplit = rc.runsSplit;
-        stats.piecesKeptVerbatim = rc.piecesKeptVerbatim;
+        stats.sourcePieces = nSrcPieces;
+        for (const auto& ps : rc.passStats) {
+            stats.runsFitted += ps.fits;
+            stats.runsSplit += ps.splits;
+            stats.piecesKeptVerbatim += ps.piecesVerbatim;
+        }
         stats.maxCertifiedDeviation = rc.maxCertifiedDeviation;
+
+        // Provenance: per-output-piece source ranges (composed across all
+        // passes) plus the first source segment of each range.
+        std::vector<std::size_t> newSourceSegments;
+        newSourceSegments.reserve(nOut);
+        for (std::size_t j = 0; j < nOut && j < rc.sourceMap.size(); ++j) {
+            const std::size_t b = rc.sourceMap[j].first;
+            newSourceSegments.push_back(
+                b < sourceSegmentIndices.size() ? sourceSegmentIndices[b]
+                                                : std::size_t{0});
+        }
 
         PlanningSegmentNurbsResult recompressed(
             std::move(rc.path), std::move(deviations),
             std::move(extruderSpeeds), std::move(feedRates),
             std::move(dwellPoints), std::move(stats));
-        // Recompression restructures pieces: one-to-one provenance is lost.
+        recompressed.sourcePieceRanges = std::move(rc.sourceMap);
+        recompressed.sourceSegmentIndices = std::move(newSourceSegments);
+        recompressed.originalPieceSourceSegments = std::move(sourceSegmentIndices);
         recompressed.zeroLengthAuxMotions = std::move(zeroLengthAuxMotions);
         recompressed.dwellSourceSegmentIndices =
             std::move(dwellSourceSegmentIndices);
