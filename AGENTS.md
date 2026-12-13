@@ -210,12 +210,17 @@ corner velocities + dwell points) →
   remap onto output boundaries via the returned `sourceMap` (skipped
   entirely when no dwells — piece.length() is quadrature per piece).
   `result.recompression` carries sourcePieces/fitted/split/verbatim and
-  the certified deviation. Measured on a real 69k-segment print: ~1.37×
-  fewer pieces at tol=0.02mm in ~2.3s (was 14.6s before the cert
-  optimizations — windowed distances + adaptive refinement fixed the
-  quadratic polylineDist scans); tessellated curves alone go 10–50×
-  (49-piece rounded-square loop → 9 pieces; 200-chord arc → 1 piece at
-  13 µm deviation). Pitfalls learned the hard way: `lsqKnots` needs
+  the certified deviation. The span fitters are self-segmenting: instead
+  of accepting/rejecting whole spans, `CircularArcFitter` and
+  `CollinearCollapseFitter` greedily emit maximal certified pieces and
+  exact lines around whatever does not fit (non-planar interruptions,
+  Z-moves, sharp corners), so the pipeline output is near the geometric
+  floor of the toolpath — measured on the 69k-segment kissen print at
+  tol=0.1 mm: 39,828 pieces (~1.7× fewer), of which 12,929 are intrinsic
+  perimeter-puncture Z hops and ~21k are scanline legs/connectors with
+  sharp corners (see RECOMPRESSOR-PLAN.md for the floor analysis);
+  tessellated curves alone go 10–50× (200-chord arc → 1 exact rational
+  arc piece). Pitfalls learned the hard way: `lsqKnots` needs
   strictly-increasing interior knots (duplicates → 0/0 basis → NaN CPs);
   and a boundary split hint must clamp to an interior vertex or the
   split never happens. Not applied to outside-circle-blended paths.
@@ -386,6 +391,21 @@ corner velocities + dwell points) →
   `etaBoundsFromCache`), `vLimGeoGrid_` (geometric velocity limit;
   `velocityLimitAt` = `min(cached, segLimit)` at grid-aligned queries),
   NURBS arc-length LUT, Newton inversion for `timeAtArcLength`.
+- **WSS arc-length queries are binary searches** (`timeAtArcLength`,
+  `...Left`, `...Right` — partition point over the non-decreasing arc
+  `s1` sequence, then a short local scan replicating the exact eps-windowed
+  semantics incl. dwell clusters). They were linear scans over the arc
+  list per query — the export FeedMapper does 2–3 queries per output
+  primitive, so dense stamped paths paid O(primitives × arcs): kissen
+  assignFeeds 131.8 s → 0.01 s, byte-identical output.
+- **NurbsCurve evaluation is allocation-free for degree ≤ 10**:
+  `homogeneousDerivatives`/`evaluateHomogeneous` use fixed stack storage
+  (the vector-of-vectors A2.3 temporaries allocated ~10 heap blocks per
+  call — malloc/free was ~37% of the planner's instructions on dense
+  paths). ~2× planner speedup. Remaining structural cost: ~95% of
+  derivative evaluations serve Gauss–Legendre quadrature inside
+  arc-length inversion on curved pieces — the exact-circular-arc closed
+  form is the documented future lever (RECOMPRESSOR-PLAN.md §1).
 - **Regression pins** (silent quality collapses the WSS-validity
   checks missed): `RoundedSquareGCodeTest` asserts dense feed-stepped
   paths produce many arcs and maxV stays off the ~4 mm/s global-min
@@ -1250,6 +1270,32 @@ into lines or lines+arcs with an analytical Bernstein certificate
   general candidate model; the randomized equivalence test pins that pruning
   never changes the optimum. `disableReachPruning` disables the probes for
   A/B comparison.
+- Junction-bridgeability splitting: when even the minimal two-piece pair
+  around a junction cannot be covered by any primitive within tolerance, no
+  longer candidate can bridge it (a certified primitive over a superset
+  restricts to one over the pair), so groups split there exactly.
+  `disableBridgeabilitySplit` A/Bs it; the randomized equivalence test
+  pins invariance.
+- Pieces no primitive can cover (genuinely curved degree-3 splines) are
+  subdivided at interior nodes up front (`coverabilitySplitPieces`/
+  `coverabilityInsertedNodes` stats) — nodes otherwise exist only at piece
+  boundaries, so without the subdivision the DP has no representation and
+  the whole group goes infeasible (the original kissen failure).
+- Fast mode is a direct greedy farthest-reach solver (exponential probe +
+  bisection, lines preferred) — the former continuous-enrichment mode is
+  gone (`continuousInsertedNodes` is vestigial, always 0). It also skips
+  the §8.4.3 branch-and-bound arc second chance (dominant cost; useless on
+  recompressed input whose arcs are exact — the direct three-point fit
+  certifies them). `enableArcSecondChanceInFastMode` re-enables it; strict
+  mode always runs the complete gate. Measured: compress stage on the
+  39.8k-piece kissen path 295 s → 2.2 s at +61 blocks (~0.16%).
+- `certifyArc` has a degree-1 bypass: for straight source pieces the
+  angular test is the constant 2D cross product and perpendicular constancy
+  is a linear endpoint problem — the generic Bernstein/root-isolation
+  machinery only runs for curved pieces.
+- `maxPrimitiveSpanNodes` (default 32) caps candidate spans in nodes —
+  optimal primitives in dense regions are 1–2 nodes long anyway; 0
+  disables the cap (quadratic risk).
 - The §8.4.3 fixed-end arc existence gate IS implemented: a certified
   1-D branch-and-bound over the chord-bisector parameter λ in
   `fitArc` (per-edge radial containment, angular sign, sweep bound,

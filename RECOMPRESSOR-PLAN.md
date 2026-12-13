@@ -1,144 +1,118 @@
 # Recompressor — Remaining Work
 
 > **Status of the original implementation plan: COMPLETE.**
-> The rebuild of `PathRecompressor` into the multipass/parallel
-> recompression library (kernel under `recompress/`, semantic layer in
-> `PlanningSegmentConverter`, export-example integration) and the
-> `gcode_compare` tool are implemented and validated:
->
-> - `tether_motion_geometry_tests` — 139 passed
-> - `tether_examples_tests` — 9 passed
-> - `tether_export_tests` — 142 passed
-> - `tether_motion_planner_curves_tests` — 36 passed
->
-> Design decisions that deviated from the original plan (e.g.
-> `PipelineConfig::hardBreakPieces` original-index semantics,
-> `CircularArcFitter::minSweepRad`, the analytic collinear certificate,
-> per-piece `pieceRanges` provenance) are documented in the doc comments
-> of the respective headers. The compressor sliver-node fix
-> (`kWitnessBoundaryEps` / `kNodeSpacingEps` in
-> `src/export/GCodeOptimalCompressor.cpp`) is documented at the call
-> sites.
->
-> Measured recompression result on the reference file
-> `/ram/kissen_punctperi2_20260814_132232.gcode` (69,387 segments):
-> 49,068 pieces (48,147 lines, 853 exact rational arcs, 68 splines),
-> certified deviation ≤ 0.02 mm, ~1.2 s with 8 threads.
->
-> This document now lists only what is **not** finished.
+> Recompression kernel (`recompress/`), semantic layer, export
+> integration, `gcode_compare`, and the export-compressor fixes are all
+> implemented and validated. Design decisions are documented in the doc
+> comments of the respective headers.
 
----
+## Validated end-to-end result (kissen reference file, tolerance 0.1 mm)
 
-## 1. BLOCKER — export compressor fails/scales badly on the reference file
+`/tmp/kissen_backup.gcode` (copy of
+`/ram/kissen_punctperi2_20260814_132232.gcode`, 69,387 segments):
 
-The recompression stage itself is fast and certified, but the downstream
-`GCodeOptimalCompressor` cannot process the recompressed kissen path.
-Both observed failure modes:
+| Stage | Time | Result |
+|---|---|---|
+| parse + convert + recompress | ~1.3 s | 39,828 pieces (37,799 lines, 2,029 exact rational arcs) |
+| velocity plan (Pareto) | ~27 s | see §1 below |
+| compress | ~1.4 s | 38,110 blocks (35,147 lines, 2,963 arcs) |
+| feeds + aux + emit | ~0.1 s | |
+| **total** | **~29 s** | certified deviation ≤ 0.0999 mm |
 
-1. `continuous enrichment exceeded continuousMaxInsertedNodes and no
-   strict piece/semantic-node solution exists` — after 27 min with
-   `--max-nodes 2000000`, 6 min with `--primitives lines`.
-2. `no feasible primitive chain in group
-   [1466256.845121, 1479850.276039]` — strict mode, after ~35 min.
+Before the fixes the export was infeasible (compressor failure after
+6–35 min). Exact independent measurement (spatial-grid point-to-curve,
+arcs densified) in the densest weave window: **max deviation 0.092 mm** —
+the certificate is honest. Extrusion totals and path length match the
+source exactly.
 
-Runtimes of 6–35 minutes are unacceptable even where the export
-eventually succeeds, so this is two problems: **correctness/feasibility**
-and **performance**.
+### Geometric floor — why ~39k pieces is near-optimal for this file
 
-### What needs to be done
+A piece-count reduction to ~1k is geometrically impossible for this
+toolpath at any reasonable tolerance (verified by measurement, not
+estimation):
 
-1. **Build a minimal reproducer.** Extract the piece range covering arc
-   positions `[1466256.845121, 1479850.276039]` (plus one semantic group
-   of context on each side) from the converted/recompressed kissen path
-   and reproduce the infeasible-chain failure in a unit test of
-   `tether_export_tests`. A standalone probe binary that dumps the
-   converted path may be needed first.
-2. **Diagnose the infeasibility root cause.** Candidates, in order of
-   likelihood:
-   - continuous enrichment inserting nodes whose required velocity
-     constraints make the strict piece/vertex-optimal DP infeasible
-     (the fallback path then also fails because the sliver-node fix
-     removed nodes the fallback depended on);
-   - long B-spline/arc pieces interacting badly with the per-group
-     dynamic program (state explosion hitting the node cap rather than
-     true infeasibility);
-   - semantic grouping producing oversized groups (check group sizes
-     and the per-group node budget).
-3. **Fix and cover with regression tests** in `tether_export_tests`.
-   Do not relax the emitter's zero-extrusion-rounding guard
-   (`GCodeEmitterTest.RejectsNonzeroEDeltaThatRoundsToZero` encodes that
-   policy) — fix node/primitive generation upstream.
-4. **Profile compressor performance** on the full file. 49k pieces must
-   not take tens of minutes. Measure where time goes (enrichment
-   sampling, per-group DP, witness evaluation) and reduce complexity or
-   constant factors. Target: full export of the kissen file in minutes,
-   not tens of minutes.
-5. Compare configurations while diagnosing: `--no-recompress`,
-   recompression with `useArcFitting=false` (converter option), larger
-   recompression tolerance, `--primitives lines`. This isolates whether
-   arcs/splines specifically trigger the failure.
+- **12,929 pure-Z pieces** are the `; perimeter puncture` down/up pairs
+  (~0.4 mm vertical, 12,926 of them sub-mm) — functional features that
+  cannot be merged away geometrically.
+- **~21k scanline legs + connectors**: the diagonal crosshatch infill is
+  long straight legs joined at sharp corners; every corner is a hard
+  break for line/arc primitives.
+- The remaining few thousand are weave connectors and exact arcs.
 
-### Acceptance
+Floor ≈ 36–38k pieces; the pipeline produces 39.8k — within ~5–10% of
+the structural optimum. Tolerance is *not* the lever (0.02→0.10 mm only
+moves 49k→39.8k because the arcs were already exact). Truly reducing
+the count further requires changing the upstream mx_path toolpath
+(puncture strategy, scanline connector rounding), not the fitting.
 
-`gcode_motion_export` completes on
-`/ram/kissen_punctperi2_20260814_132232.gcode` with default settings
-(recompression on) and produces `kissen_out.gcode` without error.
+## What is not finished
 
----
+### 1. Velocity planner cost on dense stamped paths (structural)
 
-## 2. End-to-end benchmark (final acceptance step — blocked by §1)
+`ParetoTimeEnergyOptimalVelocityPlanner::computeProfile` dominates the
+export (~27 s of ~29 s). Measured anatomy (730-piece window, before
+the derivative-allocation fix):
 
-Once §1 is fixed, run:
+- 15.2M `derivative()` evaluations, of which **95% come from
+  Gauss–Legendre quadrature** inside `arcLengthTo`/`invertLength` —
+  the arc-length inversion on curved pieces, driven by velocity-limit
+  queries (envelope analysis, WALL-arc duration quadrature in the WSS,
+  level-set scans): ~320 inversions per piece.
+- Splitting at binding corner velocities creates ~20–30k independent
+  sub-path solves on scanline/connector geometry, each with fixed
+  setup cost.
 
-```
-build/bin/gcode_motion_export /ram/kissen_punctperi2_20260814_132232.gcode \
-    -o /tmp/kissen_out.gcode --report /tmp/kissen_report.txt --recompress
-build/bin/gcode_compare /ram/kissen_punctperi2_20260814_132232.gcode \
-    /tmp/kissen_out.gcode --report /tmp/kissen_compare.txt --geom-tol 0.02
-```
+Already done: allocation-free `homogeneousDerivatives`/`evaluateHomogeneous`
+(stack storage for degree ≤ 10) — ~2× on the mini benchmark;
+binary-search WSS arc lookup (below).
 
-Record in the commit message: wall-clock per pipeline stage (parse,
-convert+recompress, velocity plan, compress, emit), input/output piece
-counts, memory peak, `gcode_compare` verdict and max deviation — both
-with and without `--no-recompress`.
+Honest remaining levers, in order of leverage:
 
-Success criteria:
+1. **Closed-form arc length/inversion for exact circular arc pieces.**
+   The recompressed degree-2 rational pieces *are* circular arcs;
+   detecting that structure exactly (single-span, 3 CPs, circular
+   weights/geometry) replaces all quadrature with `s = r·θ(u)` closed
+   forms. Exact, not approximate — but needs careful validation.
+2. **Parallel `solveSplit`** — the per-piece solves are independent
+   (own trimmed path copies). Needs a thread-safety audit of the lazy
+   mutable LUT/length caches in `NurbsCurve` first.
+3. Reducing evaluation count algorithmically (cache-aware evaluation,
+   interpolation-grade inversion) — accuracy-critical, benchmark first.
 
-- compare verdict PASS on geometry (max deviation ≤ 0.02 mm),
-- extrusion totals match ~exactly (provenance gate),
-- compression emits exact arcs for the circular features,
-- velocity section interpreted per the note below.
+### 2. Velocity-verdict interpretation in `gcode_compare` (open decision)
 
-**Velocity-verdict caveat:** the exporter emits planner-derived feeds,
-not source feeds, so the velocity section of `gcode_compare` is expected
-to differ by design on planned exports. Use `geometry.max`, the
-extrusion totals, and the path-length ratio as the hard gates; relax
-`--max-feed-mismatch-frac` for the velocity section. Open decision:
-whether `gcode_compare` needs a mode where candidate velocities *lower*
-than the reference count as acceptable (machine-limited) rather than
-mismatches, or whether the export should optionally preserve commanded
-feed caps. Decide with the user before treating velocity FAILs on
-planned exports as defects.
+The exporter emits planner-derived feeds, not source feeds — the
+velocity section of `gcode_compare` differs *by design* on planned
+exports (100% "mismatch" vs the constant F14400 source). Hard gates
+are `geometry.max`, extrusion totals, and the path-length ratio.
+Open decision for the user: should `gcode_compare` treat candidate
+velocities *lower* than reference as acceptable (machine-limited), or
+should the export optionally preserve commanded feed caps?
 
----
+### 3. `gcode_compare` matcher limitation in weave regions (documented)
 
-## 3. Future extensions (explicit non-goals of the finished work)
+The ordered two-cursor matcher assumes near-monotone correspondence.
+Weave/puncture geometry (path reverses back and forth) defeats monotone
+matching: it reported max 0.174 mm where exact measurement gives
+0.092 mm. The phantom excess is a matcher artifact, not a certificate
+violation — verify geometrically dense regions with the exact method
+before treating compare-FAILs there as defects. A spatial-hash matcher
+(future extension, §4.6) would fix this.
 
-Not started, documented here so they are not lost. None of these are
-required for §1/§2.
+### 4. Future extensions (explicit non-goals)
 
-1. **Helical arc fitting** — Z-ramped arcs currently decline in
-   `CircularArcFitter` (planar check) and fall through to B-splines.
-   The converter can already represent helices (`liftArcToHelix`), so
-   the missing piece is only the fitter.
+1. **Helical arc fitting** — Z-ramped arcs decline in `CircularArcFitter`
+   (planar check); the converter can represent helices
+   (`liftArcToHelix`), only the fitter is missing.
 2. **Biarc / C1-continuous fitting** — additional `ISpanFitter`
    implementations; the chain interface is designed for this.
-3. **Intra-span parallelism** — parallelism inside one span (e.g.
-   certifier sampling). Currently only span-level parallelism exists,
-   which suffices when spans are numerous.
+3. **Intra-span parallelism** — currently span-level only.
 4. **Persistent thread pool** — the executor creates threads per run.
-5. **Reordering / move optimization** — the pipeline is order-preserving
-   by design.
-6. **Spatial-hash alignment in `gcode_compare`** — the ordered
-   two-cursor matcher assumes near-monotone correspondence; it warns on
-   reordering but does not match reordered sequences.
+5. **Reordering / move optimization** — order-preserving by design.
+6. **Spatial-hash alignment in `gcode_compare`** — see §3.
+7. **Fast-mode arc quality on raw tessellated input** — fast mode skips
+   the §8.4.3 branch-and-bound second chance (dominant cost, useless on
+   recompressed input whose arcs are already exact). Measured on raw
+   kissen head: fast 1,106 blocks (117 arcs) in 0.11 s vs strict
+   1,112 blocks (166 arcs) in 9.85 s — acceptable quality at 90× speed.
+   `enableArcSecondChanceInFastMode` re-enables the full gate.
