@@ -203,9 +203,10 @@ std::unique_ptr<AnalyticTrajectory> makeTrapezoidal(const SingleAxisTestConfig& 
 //-----------------------------------------------------------------------------
 
 inline uint16_t multiMask(const MultiAxisTestConfig& c) {
-    return uint16_t{(validAxis(c.uAxis) ? 1u : 0u) << c.uAxis |
-                    (validAxis(c.vAxis) ? 1u : 0u) << c.vAxis |
-                    (validAxis(c.wAxis) ? 1u : 0u) << c.wAxis};
+    return static_cast<uint16_t>(
+        (validAxis(c.uAxis) ? 1u : 0u) << c.uAxis |
+        (validAxis(c.vAxis) ? 1u : 0u) << c.vAxis |
+        (validAxis(c.wAxis) ? 1u : 0u) << c.wAxis);
 }
 
 inline bool multiAxesValid(const MultiAxisTestConfig& c) {

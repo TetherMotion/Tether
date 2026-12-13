@@ -59,10 +59,11 @@ void noopLog(const char*, const char*, ...) {}
 // Fake clock shared by the simulated drive and the service tick.
 // ---------------------------------------------------------------------------
 
-const std::atomic<uint64_t>* g_fakeClock = nullptr;
+std::atomic<const std::atomic<uint64_t>*> g_fakeClock{nullptr};
 
 uint64_t fakeClockFn() {
-    return g_fakeClock ? g_fakeClock->load(std::memory_order_relaxed) : 0;
+    const auto* clock = g_fakeClock.load(std::memory_order_relaxed);
+    return clock ? clock->load(std::memory_order_relaxed) : 0;
 }
 
 // ---------------------------------------------------------------------------
