@@ -976,18 +976,61 @@ CompressionResult GCodeOptimalCompressor::compress(
         return roleOfPiece(path, metadata, piece);
     };
 
+    Context ctx;
+    ctx.path = &path;
+    ctx.options = &options_;
+    ctx.fitter = &fitter_;
+    ctx.dim = dim;
+    ctx.stats = &result.program.stats;
+
+    // Semantic groups are split at role changes, forced (metadata) breaks,
+    // and — optionally — at geometrically unbridgeable junctions. The
+    // bridgeability test fits the minimal junction-spanning candidate
+    // (the two node intervals adjacent to the junction) with every type;
+    // when no type can certify that pair, no longer candidate can span the
+    // junction either: any primitive covering a longer interval would also
+    // certify the contained pair within the same tolerance. Splitting is
+    // therefore sound for correctness — and can only affect compression
+    // ratio in the rare case the pair fit fails for numerical rather than
+    // geometric reasons. It collapses the quadratic DP cost on long
+    // scanline/connector groups where adjacent pieces meet at sharp
+    // corners and nothing can ever merge.
     const auto buildGroups = [&](const std::vector<Node>& nds) {
         std::vector<Group> groups;
         if (nds.size() < 2) return groups;
         std::size_t start = 0;
         MotionRole currentRole = intervalRole(nds, 0);
+        std::vector<CandType> types =
+            candidateTypes(options_, currentRole, dim);
         for (std::size_t j = 0; j + 1 < nds.size(); ++j) {
             if (j > start) {
                 const MotionRole role = intervalRole(nds, j);
-                if (role != currentRole || nds[j].forcedBreak()) {
+                bool boundary = role != currentRole || nds[j].forcedBreak();
+                if (!boundary && !options_.disableBridgeabilitySplit &&
+                    j > start && j + 1 < nds.size()) {
+                    // Junction at node j inside the group: test the minimal
+                    // spanning candidate. The getFit cache makes the DP's
+                    // later evaluation of the same candidate free.
+                    bool anyType = false;
+                    for (const CandType& type : types) {
+                        FitResult r;
+                        try {
+                            r = getFit(ctx, nds[j - 1], nds[j + 1], type);
+                        } catch (...) {
+                            r = FitResult{};
+                        }
+                        if (r.success) {
+                            anyType = true;
+                            break;
+                        }
+                    }
+                    if (!anyType) boundary = true;
+                }
+                if (boundary) {
                     groups.push_back({start, j});
                     start = j;
                     currentRole = role;
+                    types = candidateTypes(options_, currentRole, dim);
                 }
             }
         }
@@ -996,13 +1039,6 @@ CompressionResult GCodeOptimalCompressor::compress(
     };
 
     std::vector<Group> groups = buildGroups(nodes);
-
-    Context ctx;
-    ctx.path = &path;
-    ctx.options = &options_;
-    ctx.fitter = &fitter_;
-    ctx.dim = dim;
-    ctx.stats = &result.program.stats;
 
     result.program.stats.inputPieces = path.numPieces();
     result.program.stats.inputNodes = strictNodeCount;
@@ -1231,208 +1267,171 @@ CompressionResult GCodeOptimalCompressor::compress(
         return true;
     };
 
+    // ------------------------------------------------------------------
+    // Greedy farthest-reach solve (fast mode).
+    //
+    // Per group: from the current node i, probe exponentially increasing
+    // end nodes k and bisect the feasibility boundary, then emit the
+    // farthest feasible primitive and continue at k. Candidate count is
+    // O(M log M) per group instead of the strict DP's O(M^2) — for
+    // scanline-dominated geometry (reach 1) it degenerates to a linear
+    // scan. Not count-optimal in general — that is what the strict mode
+    // is for — but every emitted primitive carries the same exact
+    // certificate; only the block count may exceed the optimum slightly.
+    // Feasibility is treated as monotone in k, matching the semantics of
+    // the former continuous farthest-reach walk.
+    // ------------------------------------------------------------------
+    const auto solveGreedy = [&](const std::vector<Node>& nds,
+                                 const std::vector<Group>& grps,
+                                 std::vector<ExportedPrimitive>& out,
+                                 std::string& failMsg) {
+        out.clear();
+        for (const Group& g : grps) {
+            const MotionRole role = intervalRole(nds, g.start);
+            const std::size_t M = g.end - g.start + 1;
+            const std::vector<CandType> types =
+                candidateTypes(options_, role, dim);
+
+            std::vector<RVec> groupPos(M);
+            for (std::size_t j = 0; j < M; ++j)
+                groupPos[j] = path.evaluatePosition(nds[g.start + j].s);
+            ctx.groupPos = &groupPos;
+
+            // Reach pruning bounds identical to the strict solve.
+            ReachBounds reach;
+            if (!options_.disableReachPruning) {
+                reach = computeReachBounds(path, nds, g, M, types, options_,
+                                           fitter_, dim);
+            }
+            const auto reachAllows = [&](std::size_t i, std::size_t k,
+                                         const CandType& type) {
+                if (!reach.active) return true;
+                if (type.kind == PrimitiveKind::Line) {
+                    return static_cast<int>(k) <= reach.fwSeg[i] &&
+                           static_cast<int>(i) >= reach.bwSeg[k];
+                }
+                const int p = arcPlaneSlot(type.plane);
+                if (p < 0 || p >= 3 || reach.fwArc[p].empty()) return true;
+                return static_cast<int>(k) <= reach.fwArc[p][i] &&
+                       static_cast<int>(i) >= reach.bwArc[p][k];
+            };
+
+            const auto fitsAt = [&](std::size_t i, std::size_t k,
+                                    FitResult& fitOut) -> int {
+                // returns 1 feasible, 0 not feasible, -1 evaluation limit
+                for (const CandType& type : types) {
+                    if (!reachAllows(i, k, type)) continue;
+                    const FitResult fit =
+                        getFit(ctx, nds[g.start + i], nds[g.start + k],
+                               type, static_cast<int>(i),
+                               static_cast<int>(k));
+                    if (ctx.exceeded) return -1;
+                    if (fit.success) {
+                        fitOut = fit;
+                        return 1;
+                    }
+                }
+                return 0;
+            };
+
+            std::size_t i = 0;
+            while (i + 1 < M) {
+                FitResult stepFit;
+                const int first = fitsAt(i, i + 1, stepFit);
+                if (first < 0) {
+                    failMsg = "candidate evaluation limit exceeded";
+                    return false;
+                }
+                if (first == 0) {
+                    failMsg = "greedy stall: no feasible single-interval "
+                              "primitive in group";
+                    return false;
+                }
+
+                // Exponential probe for the farthest feasible end node.
+                std::size_t lastOk = i + 1;
+                FitResult bestFit = stepFit;
+                std::size_t step = 1;
+                std::size_t probeLimit = M - 1;
+                std::size_t firstFail = 0;  // 0 = none yet
+                while (true) {
+                    if (lastOk + step > probeLimit) step = probeLimit - lastOk;
+                    if (step == 0) break;
+                    const std::size_t k = lastOk + step;
+                    FitResult probeFit;
+                    const int r = fitsAt(i, k, probeFit);
+                    if (r < 0) {
+                        failMsg = "candidate evaluation limit exceeded";
+                        return false;
+                    }
+                    if (r == 1) {
+                        lastOk = k;
+                        bestFit = probeFit;
+                        step *= 2;
+                        if (lastOk >= probeLimit) break;
+                    } else {
+                        firstFail = k;
+                        break;
+                    }
+                }
+                // Bisect between lastOk (feasible) and firstFail (infeasible).
+                while (firstFail > lastOk + 1) {
+                    const std::size_t mid = (lastOk + firstFail) / 2;
+                    FitResult midFit;
+                    const int r = fitsAt(i, mid, midFit);
+                    if (r < 0) {
+                        failMsg = "candidate evaluation limit exceeded";
+                        return false;
+                    }
+                    if (r == 1) {
+                        lastOk = mid;
+                        bestFit = midFit;
+                    } else {
+                        firstFail = mid;
+                    }
+                }
+
+                ExportedPrimitive prim = bestFit.primitive;
+                prim.role = role;
+                out.push_back(std::move(prim));
+                i = lastOk;
+            }
+        }
+        return true;
+    };
+
     std::vector<ExportedPrimitive> primitives;
     std::string failMsg;
     bool usedFallback = false;
 
     if (options_.optimalityMode == OptimalityMode::FastGreedyContinuous) {
-        // The strict piece/semantic-node solve is ONLY a fallback in fast
-        // mode. Since the coverability subdivision made strict input
-        // essentially always feasible, but the enriched path almost never
-        // needs it, it is solved lazily on the pristine pre-enrichment
-        // node set — never upfront. On large inputs the strict solve is
-        // the dominant cost, so this halves fast-mode runtime in the
-        // common path.
-        // Snapshot strict groups by value. Enrichment mutates and re-sorts
-        // `nodes`, so positional group indices computed before enrichment
-        // would go stale; the walk needs only each group's arc-length span
-        // and role.
-        struct GroupSpan {
-            double startS = 0.0;
-            double endS = 0.0;
-            MotionRole role = MotionRole::Feed;
-        };
-        std::vector<GroupSpan> spans;
-        spans.reserve(groups.size());
-        for (const Group& g : groups) {
-            spans.push_back({nodes[g.start].s, nodes[g.end].s,
-                             intervalRole(nodes, g.start)});
+        // Fast mode: greedy farthest-reach compression over the piece and
+        // semantic nodes — O(M log M) candidate evaluations per group. The
+        // strict solve remains as the fallback for groups the greedy walk
+        // cannot complete (which coverability should make impossible, but
+        // the fallback keeps the failure path total). The former
+        // continuous-endpoint enrichment was removed: its bisection walk
+        // cost more than the strict DP it was meant to avoid, and with
+        // recompressed input — whose pieces already are primitives —
+        // node-aligned endpoints lose essentially nothing.
+        const bool greedyOk =
+            solveGreedy(nodes, groups, primitives, failMsg);
+        if (ctx.exceeded) {
+            result.error = {ExportErrorCode::ResourceLimitExceeded,
+                            "candidate evaluation limit exceeded"};
+            return result;
         }
-        const std::vector<Node> strictNodes = nodes;
-        const std::vector<Group> strictGroups = groups;
-
-        const auto fallbackToStrict = [&]() {
-            std::string strictMsg;
-            const bool ok = solveStrict(strictNodes, strictGroups,
-                                        primitives, strictMsg);
-            if (ok) usedFallback = true;
-            return ok;
-        };
-
-        // Greedy farthest-reach enrichment per group span.
-        std::size_t inserted = 0;
-        bool capExceeded = false;
-        for (const GroupSpan& span : spans) {
-            if (capExceeded) break;
-            double s = span.startS;
-            const double groupEndS = span.endS;
-            int guard = 0;
-            while (s < groupEndS && guard++ < 100000) {
-                const FarthestReach reach = farthestReachFrom(
-                    path, s, groupEndS, span.role, options_, fitter_);
-                const double bestEnd = reach.endS;
-                if (!reach.found || !(bestEnd > s)) break;
-
-                // Insert endpoint node. Exact equality is not enough: a
-                // certified reach endpoint can land arbitrarily close to an
-                // existing node (a piece boundary), and the resulting
-                // degenerate sliver primitive has an extrusion delta below the
-                // emitter's resolution — reachable with coarse (recompressed)
-                // paths at sub-micrometre distances. Skip anything within a
-                // numerical tolerance.
-                constexpr double kNodeSpacingEps = 1e-3;  // mm
-                bool alreadyExists = !(bestEnd - s > kNodeSpacingEps);
-                for (const auto& nd : nodes) {
-                    if (alreadyExists) break;
-                    if (std::abs(nd.s - bestEnd) <= kNodeSpacingEps) {
-                        alreadyExists = true;
-                        break;
-                    }
-                }
-                if (!alreadyExists) {
-                    if (inserted >= options_.continuousMaxInsertedNodes) {
-                        // §15.3: exceeding the cap must discard ALL
-                        // continuous enrichment, never keep a partial chain.
-                        capExceeded = true;
-                        break;
-                    }
-                    Node nd;
-                    nd.s = bestEnd;
-                    nd.id = nextId++;
-                    nodes.push_back(nd);
-                    ++inserted;
-                }
-                std::sort(nodes.begin(), nodes.end(),
-                          [](const Node& a, const Node& b) {
-                              if (a.s != b.s) return a.s < b.s;
-                              return a.id < b.id;
-                          });
-                s = bestEnd;
-            }
-        }
-
-        result.program.stats.continuousInsertedNodes = inserted;
-
-        // Rebuild groups over enriched nodes — skipped entirely when the
-        // insertion cap was hit, since the enrichment is discarded below.
-        if (!capExceeded) {
-            groups = buildGroups(nodes);
-        }
-        if (!capExceeded && nodes.size() > options_.maxNodes) {
-            if (!fallbackToStrict()) {
-                result.error = {ExportErrorCode::ResourceLimitExceeded,
-                                "enriched node count exceeds maxNodes"};
-                return result;
-            }
-        }
-
-        if (!usedFallback && !capExceeded) {
-            std::vector<ExportedPrimitive> enriched;
-            std::string msg;
-            const bool ok = solveStrict(nodes, groups, enriched, msg);
-            if (ctx.exceeded || !ok) {
-                if (!fallbackToStrict()) {
-                    result.error = {ctx.exceeded
-                                        ? ExportErrorCode::ResourceLimitExceeded
-                                        : ExportErrorCode::NoFeasiblePrimitive,
-                                    ctx.exceeded ? "candidate evaluation limit "
-                                                   "exceeded"
-                                                 : msg};
+        if (!greedyOk) {
+            if (!solveStrict(nodes, groups, primitives, failMsg)) {
+                if (ctx.exceeded) {
+                    result.error = {ExportErrorCode::ResourceLimitExceeded,
+                                    "candidate evaluation limit exceeded"};
                     return result;
                 }
-            } else {
-                primitives = std::move(enriched);
-
-                // Witness insertion iterations.
-                for (int iter = 0; iter < options_.continuousMaxIterations &&
-                                !capExceeded;
-                     ++iter) {
-                    std::vector<double> witnessPositions;
-                    for (const auto& p : primitives) {
-                        const double ws = p.certificate.witnessS;
-                        if (!(ws > 0.0) || !(ws < path.totalLength())) continue;
-                        const auto loc = path.locate(ws);
-                        const double pieceLen = path.piece(loc.piece).length();
-                        // A witness that sits (numerically) on a piece boundary
-                        // adds no information: the boundary is already a node.
-                        // It would create a degenerate sliver primitive whose
-                        // extrusion delta is below the emitter's resolution —
-                        // with coarse (recompressed) paths this is reachable at
-                        // sub-micrometre distances, so the guard is absolute.
-                        constexpr double kWitnessBoundaryEps = 1e-3;  // mm
-                        if (loc.localS <= kWitnessBoundaryEps ||
-                            loc.localS >= pieceLen - kWitnessBoundaryEps) {
-                            continue;
-                        }
-                        bool exists = false;
-                        for (const auto& nd : nodes) {
-                            if (nd.s == ws) {
-                                exists = true;
-                                break;
-                            }
-                        }
-                        if (!exists) witnessPositions.push_back(ws);
-                    }
-                    if (witnessPositions.empty()) break;
-
-                    const std::size_t before = primitives.size();
-                    std::size_t added = 0;
-                    bool capHit = false;
-                    for (double ws : witnessPositions) {
-                        if (inserted >= options_.continuousMaxInsertedNodes) {
-                            capHit = true;
-                            break;
-                        }
-                        Node nd;
-                        nd.s = ws;
-                        nd.id = nextId++;
-                        nodes.push_back(nd);
-                        ++inserted;
-                        ++added;
-                    }
-                    if (capHit) {
-                        capExceeded = true;
-                        break;
-                    }
-                    if (added == 0) break;
-                    std::sort(nodes.begin(), nodes.end(),
-                              [](const Node& a, const Node& b) {
-                                  if (a.s != b.s) return a.s < b.s;
-                                  return a.id < b.id;
-                              });
-                    groups = buildGroups(nodes);
-                    std::vector<ExportedPrimitive> next;
-                    std::string m2;
-                    if (!solveStrict(nodes, groups, next, m2)) break;
-                    primitives = std::move(next);
-                    result.program.stats.continuousInsertedNodes = inserted;
-                    if (primitives.size() >= before) break;
-                }
-            }
-        }
-
-        if (capExceeded) {
-            // §15.3 step 4: discard ALL continuous enrichment — restore the
-            // strict node list and solve result; never emit a partial chain.
-            nodes = strictNodes;
-            groups = strictGroups;
-            if (!fallbackToStrict()) {
-                result.error = {ExportErrorCode::ResourceLimitExceeded,
-                                "continuous enrichment exceeded "
-                                "continuousMaxInsertedNodes and no strict "
-                                "piece/semantic-node solution exists"};
+                result.error = {ExportErrorCode::NoFeasiblePrimitive, failMsg};
                 return result;
             }
+            usedFallback = true;
         }
     } else {
         const bool strictOk = solveStrict(nodes, groups, primitives, failMsg);
@@ -1554,10 +1553,9 @@ CompressionResult GCodeOptimalCompressor::compress(
         stats.optimalityExplanation =
             usedFallback
                 ? "strict piece/semantic-node result returned because the "
-                  "enriched solve did not complete; no optimality claim within "
-                  "the generated continuous node set"
-                : "optimal within the adaptively generated node set; no global "
-                  "continuous-breakpoint optimality proof";
+                  "greedy farthest-reach solve stalled; no optimality claim"
+                : "greedy farthest-reach compression; certified per primitive "
+                  "but not count-optimal in general";
     }
 
     result.error = ExportError{};

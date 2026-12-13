@@ -372,7 +372,7 @@ TEST(OptimalCompressorTest, FastModeReportDoesNotClaimGlobalContinuousOptimum) {
     ASSERT_EQ(result.error.code, ExportErrorCode::None);
     EXPECT_FALSE(result.program.stats.exactOptimalWithinDeclaredModel);
     EXPECT_NE(result.program.stats.optimalityExplanation.find(
-                  "no global continuous-breakpoint optimality proof"),
+                  "not count-optimal"),
               std::string::npos);
 }
 
@@ -567,14 +567,11 @@ TEST(OptimalCompressorTest, FarthestReachFromReportsCertifiedEndpoint) {
     EXPECT_TRUE(fitter.fitLine(view).success);
 }
 
-TEST(OptimalCompressorTest, FastModeEnrichesEverySemanticGroup) {
+TEST(OptimalCompressorTest, FastModeSolvesEverySemanticGroup) {
     // Three continuous circular-arc pieces on one circle, split into
-    // separate semantic groups by hard breaks. Strict mode now solves
-    // these via coverability subdivision (interior nodes make every arc
-    // fragment line-coverable), but only fast mode's continuous
-    // enrichment inserts nodes at non-piece-boundary positions — so
-    // continuousInsertedNodes > 0 still proves each group span was
-    // enriched independently.
+    // separate semantic groups by hard breaks. The greedy fast mode must
+    // solve each group independently: valid output in lines-only mode,
+    // and no primitive straddling a hard break.
     const tether::motion::RVec center = v3(0, 0, 0);
     const double radius = 10.0;
     const tether::motion::RVec axis1 = v3(1, 0, 0);
@@ -606,13 +603,19 @@ TEST(OptimalCompressorTest, FastModeEnrichesEverySemanticGroup) {
     const auto fastResult = fast.compress(path, metadata);
     ASSERT_EQ(fastResult.error.code, ExportErrorCode::None);
     EXPECT_GT(fastResult.program.stats.outputMotionBlocks, 0u);
-    EXPECT_GT(fastResult.program.stats.continuousInsertedNodes, 0u);
+    // Greedy farthest-reach must not produce more blocks than the strict
+    // optimum scaled by a generous slack factor — it matches exactly on
+    // symmetric fixtures, so 2x is a regression-proof quality gate.
+    EXPECT_LE(fastResult.program.stats.outputMotionBlocks,
+              2u * strictResult.program.stats.outputMotionBlocks);
     for (const auto& p : fastResult.program.primitives) {
         // No primitive may straddle a hard break.
         for (double hb : metadata.hardBreakS) {
             EXPECT_FALSE(p.sourceS0 < hb - 1e-9 &&
                          p.sourceS1 > hb + 1e-9);
         }
+        // Every emitted primitive remains exactly certified.
+        EXPECT_TRUE(p.certificate.feasible);
     }
 }
 
@@ -665,9 +668,10 @@ TEST(OptimalCompressorTest, FastModeExecutionTieBreakMultiGroup) {
     }
 }
 
-TEST(OptimalCompressorTest, ContinuousNodeCapFallsBackToStrictResult) {
-    // The insertion cap must discard ALL continuous enrichment and return
-    // the strict piece/semantic-node result — never a partial chain.
+TEST(OptimalCompressorTest, FastModeMatchesStrictOnSymmetricArc) {
+    // Greedy farthest-reach on a uniformly tessellated circle reaches the
+    // same block count as the strict optimum — the reach is symmetric, so
+    // greedy never loses. This pins the fast mode's compression quality.
     auto path = gcode_export_test::makeTessellatedArc(
         v3(0, 0, 0), 10.0, 0.0, 2.0 * std::numbers::pi, 64);
 
@@ -679,36 +683,37 @@ TEST(OptimalCompressorTest, ContinuousNodeCapFallsBackToStrictResult) {
 
     CompressionOptions options = strictOpts;
     options.optimalityMode = OptimalityMode::FastGreedyContinuous;
-    options.continuousMaxInsertedNodes = 1;
     GCodeOptimalCompressor fast(options);
     const auto fastResult = fast.compress(path);
     ASSERT_EQ(fastResult.error.code, ExportErrorCode::None);
     EXPECT_EQ(fastResult.program.stats.outputMotionBlocks,
               strictResult.program.stats.outputMotionBlocks);
     EXPECT_FALSE(fastResult.program.stats.exactOptimalWithinDeclaredModel);
-    EXPECT_NE(fastResult.program.stats.optimalityExplanation.find(
-                  "did not complete"),
-              std::string::npos);
 }
 
-TEST(OptimalCompressorTest, ContinuousNodeCapFallsBackToCoverabilityStrict) {
-    // Coverability subdivision gives even a single curved piece a strict
-    // lines-only solution, so exhausting the continuous insertion cap
-    // must fall back to that strict result and still succeed — the
-    // ResourceLimitExceeded path now requires strict itself to fail,
-    // which the coverability pass preempts with InvalidGeometry.
+TEST(OptimalCompressorTest, FastModeSolvesSingleCurvedPieceLinesOnly) {
+    // Coverability subdivision gives even a single curved piece a
+    // lines-only solution. The greedy fast mode must complete it with the
+    // same block count as strict — the subdivided nodes are dense enough
+    // that farthest-reach never loses on a symmetric arc.
     auto path = gcode_export_test::makeArcPath(v3(0, 0, 0), 10.0, 0.0, 1.0);
     CompressionOptions options = optionsWithTolerance(0.05);
     options.primitiveSet = PrimitiveSet::LinesOnly;
+
+    options.optimalityMode = OptimalityMode::PieceVertexOptimal;
+    GCodeOptimalCompressor strict(options);
+    const auto strictResult = strict.compress(path);
+    ASSERT_EQ(strictResult.error.code, ExportErrorCode::None);
+
     options.optimalityMode = OptimalityMode::FastGreedyContinuous;
-    options.continuousMaxInsertedNodes = 1;
-    GCodeOptimalCompressor compressor(options);
-    const auto result = compressor.compress(path);
+    GCodeOptimalCompressor fast(options);
+    const auto result = fast.compress(path);
     ASSERT_EQ(result.error.code, ExportErrorCode::None);
     EXPECT_GT(result.program.stats.coverabilityInsertedNodes, 0u);
-    EXPECT_NE(result.program.stats.optimalityExplanation.find(
-                  "did not complete"),
-              std::string::npos);
+    EXPECT_EQ(result.program.stats.outputMotionBlocks,
+              strictResult.program.stats.outputMotionBlocks);
+    for (const auto& p : result.program.primitives)
+        EXPECT_TRUE(p.certificate.feasible);
 }
 
 TEST(OptimalCompressorTest, RandomPrunedSolverMatchesBruteForce) {
@@ -788,6 +793,72 @@ TEST(OptimalCompressorTest, ReachPruningDoesNotChangeResult) {
 
             GCodeOptimalCompressor noPruning(off);
             const auto b = noPruning.compress(path);
+            ASSERT_EQ(b.error.code, ExportErrorCode::None);
+
+            EXPECT_EQ(a.program.stats.outputMotionBlocks,
+                      b.program.stats.outputMotionBlocks)
+                << "trial=" << trial << " set=" << static_cast<int>(set);
+            EXPECT_EQ(a.program.stats.outputLines,
+                      b.program.stats.outputLines);
+            EXPECT_EQ(a.program.stats.outputArcs, b.program.stats.outputArcs);
+            EXPECT_EQ(a.program.stats.maxCertifiedDeviationMm,
+                      b.program.stats.maxCertifiedDeviationMm);
+            EXPECT_EQ(primitiveSignature(a.program.primitives),
+                      primitiveSignature(b.program.primitives))
+                << "trial=" << trial << " set=" << static_cast<int>(set);
+        }
+    }
+}
+
+TEST(OptimalCompressorTest, BridgeabilitySplitDoesNotChangeResult) {
+    // The junction-bridgeability prepass splits groups at junctions where
+    // even the minimal adjacent piece pair cannot be covered within
+    // tolerance. That split is sound: any primitive covering a superset
+    // would restrict to a valid cover of the pair, so no optimal chain
+    // ever bridges such a junction. Disabling the split must therefore
+    // produce the identical primitive chain, only slower.
+    std::mt19937 rng(4242u);
+    std::uniform_real_distribution<double> step(0.5, 2.0);
+    std::uniform_real_distribution<double> bend(-0.6, 0.6);
+
+    auto primitiveSignature =
+        [](const std::vector<ExportedPrimitive>& prims) {
+            std::string sig;
+            for (const auto& p : prims) {
+                sig += std::to_string(static_cast<int>(p.kind)) + ":" +
+                       std::to_string(p.sourceS0) + ":" +
+                       std::to_string(p.sourceS1) + ";";
+            }
+            return sig;
+        };
+
+    for (int trial = 0; trial < 12; ++trial) {
+        const int segments = 5 + (trial % 3);
+        std::vector<std::array<double, 3>> pts;
+        double x = 0.0;
+        double y = 0.0;
+        pts.push_back({x, y, 0.0});
+        for (int i = 0; i < segments; ++i) {
+            x += step(rng);
+            y += bend(rng);
+            pts.push_back({x, y, 0.0});
+        }
+        auto path = gcode_export_test::makePolylinePath(pts);
+
+        for (PrimitiveSet set : {PrimitiveSet::LinesOnly,
+                                 PrimitiveSet::LinesAndArcs}) {
+            CompressionOptions on = optionsWithTolerance(0.08);
+            on.primitiveSet = set;
+            on.optimalityMode = OptimalityMode::PieceVertexOptimal;
+            CompressionOptions off = on;
+            off.disableBridgeabilitySplit = true;
+
+            GCodeOptimalCompressor withSplit(on);
+            const auto a = withSplit.compress(path);
+            ASSERT_EQ(a.error.code, ExportErrorCode::None);
+
+            GCodeOptimalCompressor noSplit(off);
+            const auto b = noSplit.compress(path);
             ASSERT_EQ(b.error.code, ExportErrorCode::None);
 
             EXPECT_EQ(a.program.stats.outputMotionBlocks,

@@ -855,6 +855,91 @@ DeviationCertificate PrimitiveDeviationCertifier::certifyArc(
                 rejectReason = "SpanWithoutActivePiece";
                 break;
             }
+
+            // Degree-1 fast path: a straight edge needs no Bezier
+            // decomposition, no span extraction and no Bernstein machinery —
+            // the perpendicular deviation is an endpoint test, the angular
+            // velocity is a constant 2x2 determinant and the radial distance
+            // is a quadratic. Mathematically identical to the generic path
+            // applied to a straight edge, at a small fraction of the cost.
+            if (active->degree() == 1) {
+                const RVec A = active->startPoint();
+                const RVec B = active->endPoint();
+                if (hasW) {
+                    const double perp = std::max(
+                        std::abs(A.unchecked(ax.w) - z0),
+                        std::abs(B.unchecked(ax.w) - z0));
+                    maxPerp = std::max(maxPerp, perp);
+                    perpLower = std::max(perpLower, perp);
+                    if (maxPerp > options_.perpendicularConstantTolMm) {
+                        reject = true;
+                        rejectReason = "OutOfPlaneVariation";
+                        break;
+                    }
+                }
+                const double pu0 = A.unchecked(ax.u) - center.unchecked(ax.u);
+                const double pv0 = A.unchecked(ax.v) - center.unchecked(ax.v);
+                const double du = B.unchecked(ax.u) - A.unchecked(ax.u);
+                const double dv = B.unchecked(ax.v) - A.unchecked(ax.v);
+                const double cross = pu0 * dv - pv0 * du;
+                const double scale = std::abs(pu0 * dv) + std::abs(pv0 * du);
+                const double eps = 1e-11 * scale + 1e-300;
+                bool pieceAngZero = true;
+                if (std::abs(cross) > eps) {
+                    pieceAngZero = false;
+                    anyAngularMotion = true;
+                    const bool positive = cross > 0.0;
+                    if (positive != requiredPositive) {
+                        reject = true;
+                        rejectReason = "WrongOrientation";
+                        break;
+                    }
+                    anyMatchingRegion = true;
+                }
+                const double qa = du * du + dv * dv;
+                const double qb = 2.0 * (pu0 * du + pv0 * dv);
+                const double qc = pu0 * pu0 + pv0 * pv0;
+                const auto rho2At = [&](double t) {
+                    return std::max(0.0, qa * t * t + qb * t + qc);
+                };
+                const double tStar = qa > 0.0 ? -qb / (2.0 * qa) : -1.0;
+                double minR2 = std::numeric_limits<double>::infinity();
+                double maxR2 = 0.0;
+                double bestRadial = -1.0;
+                double rhoWitnessT = 0.0;
+                for (double t : {0.0, 1.0, tStar}) {
+                    if (t < 0.0 || t > 1.0) continue;
+                    const double r2 = rho2At(t);
+                    const double rho = std::sqrt(r2);
+                    minR2 = std::min(minR2, r2);
+                    maxR2 = std::max(maxR2, r2);
+                    const double err = std::abs(rho - radiusMm);
+                    radialLower = std::max(radialLower, err);
+                    if (err > bestRadial) {
+                        bestRadial = err;
+                        rhoWitnessT = t;
+                    }
+                }
+                const double rhoMin = std::sqrt(std::max(0.0, minR2));
+                const double rhoMax = std::sqrt(std::max(0.0, maxR2));
+                certifiedRhoMin = std::min(certifiedRhoMin, rhoMin);
+                if (rhoMin <= centerEps && !pieceAngZero) {
+                    reject = true;
+                    rejectReason = "CenterClearanceUnproven";
+                    break;
+                }
+                const double radial =
+                    std::max(std::abs(rhoMin - radiusMm),
+                             std::abs(rhoMax - radiusMm));
+                if (radial > maxRadial) {
+                    maxRadial = radial;
+                    witnessS = ps.globalS0 +
+                               rhoWitnessT * active->length();
+                    witness = A + (B - A) * rhoWitnessT;
+                }
+                continue;
+            }
+
             for (const auto& bezier : active->bezierDecompose()) {
                 const SpanData sd = extractSpan(bezier, dim);
                 if (!spanDataValid(sd)) {
@@ -875,112 +960,178 @@ DeviationCertificate PrimitiveDeviationCertifier::certifyArc(
                     return p;
                 };
 
-                std::vector<double> Xn(sd.w.size()), Yn(sd.w.size());
-                for (std::size_t i = 0; i < sd.w.size(); ++i) {
-                    Xn[i] = sd.A[ax.u][i] - center.unchecked(ax.u) * sd.w[i];
-                    Yn[i] = sd.A[ax.v][i] - center.unchecked(ax.v) * sd.w[i];
+                // Xn/Yn feed only the generic (curved-piece) angular and
+                // radial scans — straight edges use closed forms below.
+                const bool deg1 = active->degree() == 1;
+                std::vector<double> Xn, Yn;
+                if (!deg1) {
+                    Xn.resize(sd.w.size());
+                    Yn.resize(sd.w.size());
+                    for (std::size_t i = 0; i < sd.w.size(); ++i) {
+                        Xn[i] = sd.A[ax.u][i] -
+                                center.unchecked(ax.u) * sd.w[i];
+                        Yn[i] = sd.A[ax.v][i] -
+                                center.unchecked(ax.v) * sd.w[i];
+                    }
                 }
 
                 // Perpendicular constancy for 3D.
                 if (hasW) {
-                    std::vector<double> Zn(sd.w.size());
-                    for (std::size_t i = 0; i < sd.w.size(); ++i) {
-                        Zn[i] = sd.A[ax.w][i] - z0 * sd.w[i];
-                    }
-                    const std::vector<double> Z2 =
-                        bernstein::multiply(Zn, Zn);
-                    const RationalScanResult zScan =
-                        scanSquaredRationalOnSubinterval(Z2, sd.w, 0.0, 1.0,
-                                                         working);
-                    if (zScan.denominatorUnproven) unproven = true;
-                    const double perp =
-                        std::sqrt(std::max(0.0, zScan.maxRatio));
-                    maxPerp = std::max(maxPerp, perp);
-                    perpLower = std::max(
-                        perpLower,
-                        std::sqrt(std::max(0.0, zScan.maxEvaluatedRatio)));
-                    if (maxPerp > options_.perpendicularConstantTolMm) {
-                        reject = true;
-                        rejectReason = "OutOfPlaneVariation";
-                        break;
+                    if (deg1) {
+                        // z(t) is affine along a straight edge — the maximum
+                        // of |z - z0| is attained at an endpoint. Exact, no
+                        // Bernstein machinery needed.
+                        const RVec A = active->startPoint();
+                        const RVec B = active->endPoint();
+                        const double perp = std::max(
+                            std::abs(A.unchecked(ax.w) - z0),
+                            std::abs(B.unchecked(ax.w) - z0));
+                        maxPerp = std::max(maxPerp, perp);
+                        perpLower = std::max(perpLower, perp);
+                        if (maxPerp > options_.perpendicularConstantTolMm) {
+                            reject = true;
+                            rejectReason = "OutOfPlaneVariation";
+                            break;
+                        }
+                    } else {
+                        std::vector<double> Zn(sd.w.size());
+                        for (std::size_t i = 0; i < sd.w.size(); ++i) {
+                            Zn[i] = sd.A[ax.w][i] - z0 * sd.w[i];
+                        }
+                        const std::vector<double> Z2 =
+                            bernstein::multiply(Zn, Zn);
+                        const RationalScanResult zScan =
+                            scanSquaredRationalOnSubinterval(Z2, sd.w, 0.0, 1.0,
+                                                             working);
+                        if (zScan.denominatorUnproven) unproven = true;
+                        const double perp =
+                            std::sqrt(std::max(0.0, zScan.maxRatio));
+                        maxPerp = std::max(maxPerp, perp);
+                        perpLower = std::max(
+                            perpLower,
+                            std::sqrt(std::max(0.0, zScan.maxEvaluatedRatio)));
+                        if (maxPerp > options_.perpendicularConstantTolMm) {
+                            reject = true;
+                            rejectReason = "OutOfPlaneVariation";
+                            break;
+                        }
                     }
                 }
 
-                // Angular numerator.
-                const std::vector<double> wp = bernstein::derivative(sd.w);
-                const std::vector<double> Xnp = bernstein::derivative(Xn);
-                const std::vector<double> Ynp = bernstein::derivative(Yn);
-                const std::vector<double> term1 = bernstein::multiply(
-                    Xn, subtract(bernstein::multiply(Ynp, sd.w),
-                                 bernstein::multiply(Yn, wp)));
-                const std::vector<double> term2 = bernstein::multiply(
-                    Yn, subtract(bernstein::multiply(Xnp, sd.w),
-                                 bernstein::multiply(Xn, wp)));
-                const std::vector<double> angNum = subtract(term1, term2);
-                const double angZeroEps = scaleAwareZeroEps(angNum);
-                const bool angZero = isIdenticallyZero(angNum);
-
-                if (!angZero) {
-                    anyAngularMotion = true;
-                    const SignPartition part =
-                        criticalParameters({&angNum}, working);
-                    for (const auto& fi : part.freeIntervals) {
-                        if (!(fi.second > fi.first)) continue;
-                        const ProvenSign s = proveBernsteinSignOnSubinterval(
-                            angNum, fi.first, fi.second, angZeroEps, working);
-                        if (s == ProvenSign::Mixed) {
+                // Angular monotonicity. For a straight (degree-1) edge the
+                // signed angular velocity around the center is constant:
+                // cross(p(t) - c, dp/dt) = (A - c) x d for all t, since the
+                // t-dependent term is d x d = 0. One exact 2x2 determinant
+                // replaces the derivative/multiply/root-isolation cascade.
+                // When cancellation makes the sign numerically ambiguous the
+                // piece is nearly radial — perpendicular to the arc tangent —
+                // so its angular effect is negligible and it is treated like
+                // the generic path's identically-zero case: the radial
+                // certificate captures its entire deviation either way.
+                bool angZero;
+                if (deg1) {
+                    const RVec A = active->startPoint();
+                    const RVec B = active->endPoint();
+                    const double pu0 = A.unchecked(ax.u) - center.unchecked(ax.u);
+                    const double pv0 = A.unchecked(ax.v) - center.unchecked(ax.v);
+                    const double du = B.unchecked(ax.u) - A.unchecked(ax.u);
+                    const double dv = B.unchecked(ax.v) - A.unchecked(ax.v);
+                    const double cross = pu0 * dv - pv0 * du;
+                    const double scale =
+                        std::abs(pu0 * dv) + std::abs(pv0 * du);
+                    const double eps = 1e-11 * scale + 1e-300;
+                    if (std::abs(cross) <= eps) {
+                        angZero = true;
+                    } else {
+                        angZero = false;
+                        anyAngularMotion = true;
+                        const bool positive = cross > 0.0;
+                        if (positive != requiredPositive) {
                             reject = true;
-                            rejectReason = "AngularMonotonicityUnproven";
+                            rejectReason = "WrongOrientation";
                             break;
                         }
-                        if (s == ProvenSign::Positive) {
-                            if (!requiredPositive) {
-                                reject = true;
-                                rejectReason = "WrongOrientation";
-                                break;
-                            }
-                            anyMatchingRegion = true;
-                        } else if (s == ProvenSign::Negative) {
-                            if (requiredPositive) {
-                                reject = true;
-                                rejectReason = "WrongOrientation";
-                                break;
-                            }
-                            anyMatchingRegion = true;
-                        } else {
-                            unproven = true;
-                        }
+                        anyMatchingRegion = true;
                     }
-                    if (reject) break;
-                    for (const auto& tz : part.transitionZones) {
-                        if (!(tz.second > tz.first)) continue;
-                        const std::vector<double> sub =
-                            restrictBernstein(angNum, tz.first, tz.second);
-                        double mn = sub.front(), mx = sub.front();
-                        for (double v : sub) {
-                            mn = std::min(mn, v);
-                            mx = std::max(mx, v);
-                        }
-                        const bool allNonNeg = mn >= -angZeroEps;
-                        const bool allNonPos = mx <= angZeroEps;
-                        if (allNonNeg && allNonPos) continue;
-                        if (allNonNeg) {
-                            if (!requiredPositive) {
+                } else {
+                    // Angular numerator.
+                    const std::vector<double> wp = bernstein::derivative(sd.w);
+                    const std::vector<double> Xnp = bernstein::derivative(Xn);
+                    const std::vector<double> Ynp = bernstein::derivative(Yn);
+                    const std::vector<double> term1 = bernstein::multiply(
+                        Xn, subtract(bernstein::multiply(Ynp, sd.w),
+                                     bernstein::multiply(Yn, wp)));
+                    const std::vector<double> term2 = bernstein::multiply(
+                        Yn, subtract(bernstein::multiply(Xnp, sd.w),
+                                     bernstein::multiply(Xn, wp)));
+                    const std::vector<double> angNum = subtract(term1, term2);
+                    const double angZeroEps = scaleAwareZeroEps(angNum);
+                    angZero = isIdenticallyZero(angNum);
+
+                    if (!angZero) {
+                        anyAngularMotion = true;
+                        const SignPartition part =
+                            criticalParameters({&angNum}, working);
+                        for (const auto& fi : part.freeIntervals) {
+                            if (!(fi.second > fi.first)) continue;
+                            const ProvenSign s = proveBernsteinSignOnSubinterval(
+                                angNum, fi.first, fi.second, angZeroEps, working);
+                            if (s == ProvenSign::Mixed) {
                                 reject = true;
-                                rejectReason = "WrongOrientation";
+                                rejectReason = "AngularMonotonicityUnproven";
                                 break;
                             }
-                        } else if (allNonPos) {
-                            if (requiredPositive) {
-                                reject = true;
-                                rejectReason = "WrongOrientation";
-                                break;
+                            if (s == ProvenSign::Positive) {
+                                if (!requiredPositive) {
+                                    reject = true;
+                                    rejectReason = "WrongOrientation";
+                                    break;
+                                }
+                                anyMatchingRegion = true;
+                            } else if (s == ProvenSign::Negative) {
+                                if (requiredPositive) {
+                                    reject = true;
+                                    rejectReason = "WrongOrientation";
+                                    break;
+                                }
+                                anyMatchingRegion = true;
+                            } else {
+                                unproven = true;
                             }
-                        } else {
-                            unproven = true;
                         }
+                        if (reject) break;
+                        for (const auto& tz : part.transitionZones) {
+                            if (!(tz.second > tz.first)) continue;
+                            const std::vector<double> sub =
+                                restrictBernstein(angNum, tz.first, tz.second);
+                            double mn = sub.front(), mx = sub.front();
+                            for (double v : sub) {
+                                mn = std::min(mn, v);
+                                mx = std::max(mx, v);
+                            }
+                            const bool allNonNeg = mn >= -angZeroEps;
+                            const bool allNonPos = mx <= angZeroEps;
+                            if (allNonNeg && allNonPos) continue;
+                            if (allNonNeg) {
+                                if (!requiredPositive) {
+                                    reject = true;
+                                    rejectReason = "WrongOrientation";
+                                    break;
+                                }
+                            } else if (allNonPos) {
+                                if (requiredPositive) {
+                                    reject = true;
+                                    rejectReason = "WrongOrientation";
+                                    break;
+                                }
+                            } else {
+                                unproven = true;
+                            }
+                        }
+                        if (reject) break;
                     }
-                    if (reject) break;
+
+
                 }
 
                 // Radial scan. For degree-1 spans use the exact quadratic

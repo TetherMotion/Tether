@@ -417,6 +417,18 @@ FitResult PrimitiveFitter::fitArc(const PathIntervalView& interval,
     }
     result.failureReason = prim.certificate.rejectionReason;
 
+    // In fast mode the constructive fixed-end attempt is skipped unless
+    // explicitly re-enabled: its branch-and-bound search is the dominant
+    // compression cost on non-arc geometry, and recompressed input — the
+    // fast mode's target — carries exact arc pieces that the direct
+    // three-point fit above already certifies. Strict mode always runs
+    // the complete gate, so the piecewise-linear exactness claim of
+    // OptimalityMode::PieceVertexOptimal is unaffected.
+    if (options_.optimalityMode == OptimalityMode::FastGreedyContinuous &&
+        !options_.enableArcSecondChanceInFastMode) {
+        return result;
+    }
+
     // Constructive fixed-end vertex-annulus attempt for polyline input.
     //
     // This uses the radial vertex constraints from §8.4.2 and certifies the

@@ -39,7 +39,18 @@ enum class PrimitiveSet : std::uint8_t {
     LinesAndArcs,
 };
 
-/** @brief Optimization mode. */
+/**
+ * @brief Optimization mode.
+ *
+ * `PieceVertexOptimal` runs the full per-group dynamic program and is
+ * count-optimal within the declared candidate model. `FastGreedyContinuous`
+ * (historical name) is a greedy farthest-reach solver: exponential probing
+ * plus bisection per step, lines preferred over arcs. It is certified per
+ * emitted primitive but not count-optimal in general; on recompressed input
+ * it matches the strict result on the fixtures in the test-suite. The
+ * strict solve still runs as a fallback for groups the greedy walk cannot
+ * complete.
+ */
 enum class OptimalityMode : std::uint8_t {
     PieceVertexOptimal,
     FastGreedyContinuous,
@@ -149,6 +160,21 @@ struct CompressionOptions {
     // can verify that invariant directly.
     bool disableReachPruning = false;
 
+    /// Disable the junction-bridgeability group splitting (A/B comparison
+    /// only). The split is sound: when no primitive type can certify the
+    /// minimal two-interval candidate spanning a junction, no longer
+    /// candidate can span it either, so the DP decomposition is exact.
+    bool disableBridgeabilitySplit = false;
+
+    // Re-enable the fixed-end arc existence branch-and-bound in fast mode.
+    // The gate is the dominant compression cost on geometry that is not
+    // arc-shaped (its search runs per candidate, per plane, per
+    // orientation). Fast mode targets recompressed input whose arc pieces
+    // are already exact — the direct three-point fit certifies them
+    // without any search — so the gate only burns time there. Strict mode
+    // always runs the complete gate; its exactness claims are unaffected.
+    bool enableArcSecondChanceInFastMode = false;
+
     // Hard cap on primitive span measured in nodes: candidates (i,k) with
     // k - i > maxPrimitiveSpanNodes are never evaluated, bounding the
     // per-group dynamic program to O(M * maxPrimitiveSpanNodes) candidate
@@ -168,7 +194,7 @@ struct CompressionOptions {
 struct CompressionStats {
     std::size_t inputPieces = 0;
     std::size_t inputNodes = 0;             // normalized strict/input boundary nodes
-    std::size_t continuousInsertedNodes = 0; // additional interior nodes in fast mode
+    std::size_t continuousInsertedNodes = 0; // vestigial: the former continuous-enrichment fast mode was replaced by direct greedy solving; always 0
     std::size_t coverabilitySplitPieces = 0; // pieces needing interior subdivision
     std::size_t coverabilityInsertedNodes = 0; // interior nodes inserted for coverability
     std::size_t semanticGroups = 0;
