@@ -1052,10 +1052,18 @@ CompressionResult GCodeOptimalCompressor::compress(
                 const double bestEnd = reach.endS;
                 if (!reach.found || !(bestEnd > s)) break;
 
-                // Insert endpoint node (skip an exactly-equal existing node).
-                bool alreadyExists = false;
+                // Insert endpoint node. Exact equality is not enough: a
+                // certified reach endpoint can land arbitrarily close to an
+                // existing node (a piece boundary), and the resulting
+                // degenerate sliver primitive has an extrusion delta below the
+                // emitter's resolution — reachable with coarse (recompressed)
+                // paths at sub-micrometre distances. Skip anything within a
+                // numerical tolerance.
+                constexpr double kNodeSpacingEps = 1e-3;  // mm
+                bool alreadyExists = !(bestEnd - s > kNodeSpacingEps);
                 for (const auto& nd : nodes) {
-                    if (nd.s == bestEnd) {
+                    if (alreadyExists) break;
+                    if (std::abs(nd.s - bestEnd) <= kNodeSpacingEps) {
                         alreadyExists = true;
                         break;
                     }
@@ -1130,7 +1138,15 @@ CompressionResult GCodeOptimalCompressor::compress(
                         if (!(ws > 0.0) || !(ws < path.totalLength())) continue;
                         const auto loc = path.locate(ws);
                         const double pieceLen = path.piece(loc.piece).length();
-                        if (loc.localS <= 1e-9 || loc.localS >= pieceLen - 1e-9) {
+                        // A witness that sits (numerically) on a piece boundary
+                        // adds no information: the boundary is already a node.
+                        // It would create a degenerate sliver primitive whose
+                        // extrusion delta is below the emitter's resolution —
+                        // with coarse (recompressed) paths this is reachable at
+                        // sub-micrometre distances, so the guard is absolute.
+                        constexpr double kWitnessBoundaryEps = 1e-3;  // mm
+                        if (loc.localS <= kWitnessBoundaryEps ||
+                            loc.localS >= pieceLen - kWitnessBoundaryEps) {
                             continue;
                         }
                         bool exists = false;

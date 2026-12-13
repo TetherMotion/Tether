@@ -125,7 +125,7 @@ int main(int argc, char** argv) {
     program.add_argument("--tolerance").default_value(0.02).scan<'g', double>();
     program.add_argument("--primitives")
         .default_value(std::string("lines-arcs"));
-    program.add_argument("--optimality").default_value(std::string("strict"));
+    program.add_argument("--optimality").default_value(std::string("fast"));
     program.add_argument("--dialect").default_value(std::string("klipper"));
     program.add_argument("--input-dialect")
         .default_value(std::string("klipper"));
@@ -144,6 +144,11 @@ int main(int argc, char** argv) {
     program.add_argument("--svg").default_value(std::string());
     program.add_argument("--absolute-e").flag();
     program.add_argument("--geometry-only").flag();
+    program.add_argument("--recompress").flag();
+    program.add_argument("--no-recompress").flag();
+    program.add_argument("--recompress-threads")
+        .default_value(0)
+        .scan<'d', int>();
 
     if (!Tether::Examples::parseArgs(program, argc, argv)) return 1;
 
@@ -165,6 +170,13 @@ int main(int argc, char** argv) {
     const std::string svgFile = program.get<std::string>("--svg");
     const bool absoluteE = program.get<bool>("--absolute-e");
     const bool geometryOnly = program.get<bool>("--geometry-only");
+    // Recompression is on by default: it collapses slicer-tessellated
+    // polylines into certified exact arcs / fitted splines, which is what
+    // makes large real-world files tractable downstream.
+    const bool recompress =
+        program.get<bool>("--recompress") ||
+        !program.get<bool>("--no-recompress");
+    const int recompressThreads = program.get<int>("--recompress-threads");
 
     // 1. Read file.
     std::ifstream file(gcodeFile);
@@ -208,29 +220,55 @@ int main(int argc, char** argv) {
 
     // 5-6. Convert to NURBS path, carrying the builder's passthrough
     //     commands through at their source arc-length positions.
+    tether::motion::SegmentRecompressOptions recompressOptions;
+    recompressOptions.enabled = recompress;
+    recompressOptions.tolerance = tolerance;
+    recompressOptions.maxThreads =
+        recompressThreads > 0 ? static_cast<std::size_t>(recompressThreads)
+                              : std::size_t{0};
     auto nurbsResult =
         tether::motion::piecewiseNurbsFromSegments(
-            segments, tether::motion::SegmentRecompressOptions{},
-            &parseResult.commands);
+            segments, recompressOptions, &parseResult.commands);
 
-    // 7. Validate provenance.
-    if (nurbsResult.sourceSegmentIndices.size() !=
-        nurbsResult.path.numPieces()) {
+    // 7. Validate provenance. Recompression merges pieces, so the 1:1
+    //    segment map is replaced by per-piece source ranges; either form is
+    //    acceptable, but one of them must be present and complete.
+    const bool haveRanges = !nurbsResult.sourcePieceRanges.empty();
+    if (!haveRanges &&
+        nurbsResult.sourceSegmentIndices.size() !=
+            nurbsResult.path.numPieces()) {
         std::cerr << "ERROR: converter provenance unavailable\n";
+        return 1;
+    }
+    if (haveRanges &&
+        nurbsResult.sourcePieceRanges.size() != nurbsResult.path.numPieces()) {
+        std::cerr << "ERROR: incomplete source-piece ranges\n";
         return 1;
     }
 
     const std::size_t numPieces = nurbsResult.path.numPieces();
 
+    // First source segment of output piece j (used for role/line lookup).
+    auto sourceSegmentOf = [&](std::size_t j) -> std::size_t {
+        if (j < nurbsResult.sourceSegmentIndices.size())
+            return nurbsResult.sourceSegmentIndices[j];
+        return 0;
+    };
+
     // 8. Piece roles.
     std::vector<GCodeExport::MotionRole> pieceRoles(numPieces);
     for (std::size_t j = 0; j < numPieces; ++j) {
-        const auto src = nurbsResult.sourceSegmentIndices[j];
+        const auto src = sourceSegmentOf(j);
         pieceRoles[j] = segments[src].isRapid ? GCodeExport::MotionRole::Rapid
                                               : GCodeExport::MotionRole::Feed;
     }
 
     // 9. Extrusion interpolation spans.
+    //
+    //    With recompression, an output piece replaces a *range* of source
+    //    pieces. Because extrusion-rate changes are semantic hard breaks, the
+    //    rate within a range is uniform, so summing the source deltas over the
+    //    range gives the exact original extrusion for the merged piece.
     std::vector<GCodeExport::PiecewiseLinearAuxProvider::PieceSpanE> eSpans;
     eSpans.reserve(numPieces);
     {
@@ -238,9 +276,23 @@ int main(int argc, char** argv) {
         double eCum = 0.0;
         for (std::size_t j = 0; j < numPieces; ++j) {
             const double pieceLen = nurbsResult.path.piece(j).length();
-            const auto src = nurbsResult.sourceSegmentIndices[j];
             const double e0 = eCum;
-            const double e1 = e0 + segments[src].extrusionDelta;
+            double deltaE = 0.0;
+            if (haveRanges) {
+                const auto [b, e] = nurbsResult.sourcePieceRanges[j];
+                const auto& origMap = nurbsResult.originalPieceSourceSegments;
+                for (std::size_t k = b; k < e; ++k) {
+                    const std::size_t seg =
+                        k < origMap.size() ? origMap[k] : k;
+                    if (seg < segments.size())
+                        deltaE += segments[seg].extrusionDelta;
+                }
+            } else {
+                const auto src = sourceSegmentOf(j);
+                if (src < segments.size())
+                    deltaE = segments[src].extrusionDelta;
+            }
+            const double e1 = e0 + deltaE;
             eSpans.push_back({sCum, sCum + pieceLen, e0, e1});
             sCum += pieceLen;
             eCum = e1;
