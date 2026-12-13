@@ -7,7 +7,9 @@
  * the dominant latency of cyclic packet control scales with the master period:
  * one pipeline cycle is 1 ms at 1 kHz but 250 µs at 4 kHz.  Optional fixed
  * transport delay, tick-quantized jitter, and independent frame loss model
- * less ideal network behavior.
+ * less ideal network behavior.  Receiver output-application age/interval
+ * telemetry exposes the forward-path timing evidence needed by network-health
+ * supervision without inferring it from feedback motion.
  */
 #pragma once
 
@@ -55,6 +57,17 @@ struct CyclicMasterFeedback {
     bool valid{false};
 };
 
+/// Receiver-side cyclic output-application health.  Fixed transport delay is
+/// invisible here: a clean cyclic link has a stationary update age and one
+/// application per master period, while jitter makes the interval wander and
+/// loss makes the age/interval grow.
+struct CyclicReceiverOutputTelemetry {
+    bool valid{false};
+    bool intervalValid{false};
+    double updateAgeSec{0.0};
+    double updateIntervalSec{0.0};
+};
+
 /**
  * Frame-oriented cyclic link.  Time is integer fast-loop ticks; the master
  * rate must divide the fast-loop rate exactly.
@@ -100,6 +113,17 @@ public:
         m_latestFeedback.ageSec = 0.0;
         m_latestFeedback.fresh = true;
         m_latestFeedback.valid = true;
+    }
+
+    /// Prime the receiver output buffer after a direct commissioning write.
+    /// Output age is measured from that initial output, while intervals are
+    /// measured only between cyclic output applications so fixed startup
+    /// transport latency is not misclassified as jitter.
+    void primeReceiverOutput(uint64_t torqueTick) {
+        m_receiverOutputValid = true;
+        m_receiverOutputIntervalValid = false;
+        m_receiverOutputIntervalSec = 0.0;
+        m_lastReceiverOutputTick = torqueTick;
     }
 
     /// Sample current receiver telemetry at a master-cycle boundary and put
@@ -194,7 +218,33 @@ public:
         }
         if (!newest)
             return std::nullopt;
+        if (m_receiverOutputEverCyclic &&
+            torqueTick >= m_lastReceiverOutputTick) {
+            m_receiverOutputIntervalSec =
+                static_cast<double>(torqueTick - m_lastReceiverOutputTick) /
+                m_cfg.torqueTickHz;
+            m_receiverOutputIntervalValid = true;
+        }
+        m_receiverOutputValid = true;
+        m_receiverOutputEverCyclic = true;
+        m_lastReceiverOutputTick = torqueTick;
         return newest->payload;
+    }
+
+    CyclicReceiverOutputTelemetry receiverOutputTelemetry(
+        uint64_t torqueTick) const {
+        CyclicReceiverOutputTelemetry out;
+        out.valid = m_receiverOutputValid;
+        out.intervalValid = m_receiverOutputIntervalValid;
+        out.updateIntervalSec = m_receiverOutputIntervalSec;
+        if (out.valid) {
+            const uint64_t elapsed =
+                torqueTick >= m_lastReceiverOutputTick
+                    ? torqueTick - m_lastReceiverOutputTick : 0;
+            out.updateAgeSec =
+                static_cast<double>(elapsed) / m_cfg.torqueTickHz;
+        }
+        return out;
     }
 
     uint64_t commandSequence() const { return m_commandSequence; }
@@ -263,6 +313,11 @@ private:
     std::vector<TimedCommand> m_commandFrames;
     std::vector<TimedFeedback> m_feedbackFrames;
     MasterFeedback m_latestFeedback;
+    bool m_receiverOutputValid{false};
+    bool m_receiverOutputEverCyclic{false};
+    bool m_receiverOutputIntervalValid{false};
+    double m_receiverOutputIntervalSec{0.0};
+    uint64_t m_lastReceiverOutputTick{0};
     uint64_t m_commandSequence{0};
     uint64_t m_feedbackSequence{0};
     uint64_t m_commandDropCount{0};
