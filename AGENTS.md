@@ -402,10 +402,29 @@ corner velocities + dwell points) →
   `homogeneousDerivatives`/`evaluateHomogeneous` use fixed stack storage
   (the vector-of-vectors A2.3 temporaries allocated ~10 heap blocks per
   call — malloc/free was ~37% of the planner's instructions on dense
-  paths). ~2× planner speedup. Remaining structural cost: ~95% of
-  derivative evaluations serve Gauss–Legendre quadrature inside
-  arc-length inversion on curved pieces — the exact-circular-arc closed
-  form is the documented future lever (RECOMPRESSOR-PLAN.md §1).
+  paths). ~2× planner speedup. Remaining structural cost: quadrature
+  inversion on non-circular curved pieces.
+- **Circular-arc closed form in NurbsCurve**: single-span degree-2
+  rational quadratics with symmetric weights `{1,w,1}` and clamped
+  knots (everything `NurbsCurve::fromArc` emits — all 2,029 arc pieces
+  on the kissen path) are detected once (`ensureCircularArc`, Eigen
+  2×2 circumcenter solve, verified at 4 interior parameters) and get
+  exact `length`/`arcLengthTo`/`invertLength` via
+  `θ(t) = halfSweep + 2·atan((2t−1)·tan(sweep/4))`. Scalars only in
+  `CircArcParams` — storing frame vectors blew the laziness memory
+  budget. Anything else falls back to quadrature.
+- **Planner parallelism** (`TETHER_PLANNER_THREADS`, default =
+  hardware_concurrency): `solveSplit` phase 3 runs the ~40k independent
+  per-piece `Solver::solve` calls on a worker pool (contiguous 256-piece
+  blocks; each Solver owns its trimmed sub-path so mutable NurbsCurve
+  caches never race), and `ExactEnvelope::analyze` fans its per-piece
+  candidate generation out the same way. Assembly/foldStamps/sort stay
+  sequential. `foldStamps` indexes candidates by s once (sort +
+  binary-search window) instead of a linear scan per corner stamp —
+  that scan alone was ~5 s per analyze call on dense paths. Phase 1
+  (PieceCtx trim + intervalBound) stays sequential: `trim` mutates the
+  shared original pieces' lazy caches, so parallelizing it needs a
+  cache warm-up pass first. Byte-identical output verified.
 - **Regression pins** (silent quality collapses the WSS-validity
   checks missed): `RoundedSquareGCodeTest` asserts dense feed-stepped
   paths produce many arcs and maxV stays off the ~4 mm/s global-min

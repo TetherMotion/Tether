@@ -80,14 +80,17 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <deque>
 #include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -5336,6 +5339,69 @@ public:
 
             // Phase 3 — solve each non-empty piece between its effective
             // boundaries; original boundary velocities at the path ends.
+            //
+            // The per-piece solves are independent (each Solver owns its
+            // trimmed sub-path and mutable caches), so they run on a
+            // worker pool; arc assembly stays sequential to preserve
+            // ordering and first-failure semantics.
+            std::vector<std::vector<typename WSS::Arc>> subResults(
+                pcs.size());
+            std::vector<char> subOk(pcs.size(), 1);
+            std::vector<std::string> subFail(pcs.size());
+            {
+                std::atomic<size_t> work{0};
+                const size_t nWork = pcs.size();
+                const auto solveOne = [&](size_t i) {
+                    auto& pc = pcs[i];
+                    if (pc.sEnd - pc.sStart < 1e-9 || !pc.solver) return;
+                    const T subV0 = (i == 0)
+                        ? v0 : static_cast<T>(effB[i - 1]);
+                    const T subVEnd = (i == sp.size())
+                        ? endVelocity : static_cast<T>(effB[i]);
+                    auto subArcs =
+                        pc.solver->solve(subV0, subVEnd, pc.cacheSize);
+                    if (subArcs.empty()) {
+                        subOk[i] = 0;
+                        subFail[i] = pc.solver->failureReason();
+                        return;
+                    }
+                    for (auto& arc : subArcs) {
+                        arc.s0 += pc.sStart;
+                        arc.s1 += pc.sStart;
+                    }
+                    subResults[i] = std::move(subArcs);
+                };
+                unsigned hw = std::thread::hardware_concurrency();
+                const char* envT = std::getenv("TETHER_PLANNER_THREADS");
+                size_t nThreads = envT ? std::strtoul(envT, nullptr, 10)
+                                       : static_cast<size_t>(hw);
+                if (nThreads == 0) nThreads = 1;
+                nThreads = std::min(nThreads, std::max<size_t>(nWork, 1));
+                if (nThreads <= 1 || nWork < 64) {
+                    for (size_t i = 0; i < nWork; ++i) solveOne(i);
+                } else {
+                    // Hand out contiguous blocks: pieces solved
+                    // together were allocated together in Phase 1, so a
+                    // worker sweeping a block keeps its solver data
+                    // cache-local instead of chasing scattered pieces.
+                    constexpr size_t BLOCK = 256;
+                    std::vector<std::thread> pool;
+                    pool.reserve(nThreads);
+                    for (size_t t = 0; t < nThreads; ++t) {
+                        pool.emplace_back([&]() {
+                            for (;;) {
+                                const size_t i = work.fetch_add(BLOCK);
+                                if (i >= nWork) break;
+                                const size_t e =
+                                    std::min(i + BLOCK, nWork);
+                                for (size_t j = i; j < e; ++j)
+                                    solveOne(j);
+                            }
+                        });
+                    }
+                    for (auto& th : pool) th.join();
+                }
+            }
             for (size_t i = 0; i <= sp.size(); ++i) {
                 auto& pc = pcs[i];
 
@@ -5350,34 +5416,21 @@ public:
                 // Skip zero-length sub-paths (consecutive splits)
                 if (pc.sEnd - pc.sStart < 1e-9) continue;
 
-                const T subV0 = (i == 0)
-                    ? v0 : static_cast<T>(effB[i - 1]);
-                const T subVEnd = (i == sp.size())
-                    ? endVelocity : static_cast<T>(effB[i]);
-
-                auto subArcs =
-                    pc.solver->solve(subV0, subVEnd, pc.cacheSize);
-
-                if (subArcs.empty()) {
-                    failReason = pc.solver->failureReason();
+                if (!subOk[i]) {
+                    failReason = subFail[i];
                     return false;
                 }
-
                 if (firstSolve) {
                     tmpAStar = pc.solver->optimalAStar();
                     firstSolve = false;
                 }
                 tmpCost += pc.solver->costValue();
 
-                // Offset arc positions from sub-path local to global
-                for (auto& arc : subArcs) {
-                    arc.s0 += pc.sStart;
-                    arc.s1 += pc.sStart;
-                }
-
                 tmpArcs.insert(tmpArcs.end(),
-                               std::make_move_iterator(subArcs.begin()),
-                               std::make_move_iterator(subArcs.end()));
+                               std::make_move_iterator(
+                                   subResults[i].begin()),
+                               std::make_move_iterator(
+                                   subResults[i].end()));
             }
 
             arcs = std::move(tmpArcs);

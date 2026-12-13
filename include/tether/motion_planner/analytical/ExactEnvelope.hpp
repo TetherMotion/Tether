@@ -59,9 +59,12 @@
 #include "tether/motion_planner/geometry/PiecewiseNurbsPath.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
 #include <limits>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -333,16 +336,35 @@ public:
         const double aCent =
             static_cast<double>(limits.path.maxCentripetalAcceleration);
 
-        std::vector<Candidate>& cand = res.candidates;
+        const auto& pieces = inner.pieces();
+        const std::size_t nPieces = pieces.size();
 
-        double sPiece = 0.0;
-        for (std::size_t pi = 0; pi < inner.numPieces(); ++pi) {
-            const NurbsCurve& piece = inner.pieces()[pi];
+        // Pass 1 — cumulative arc-length starts (sequential; length()
+        // is memoized per curve).
+        std::vector<double> sStart(nPieces);
+        {
+            double sAcc = 0.0;
+            for (std::size_t pi = 0; pi < nPieces; ++pi) {
+                sStart[pi] = sAcc;
+                sAcc += pieces[pi].length();
+            }
+        }
+
+        // Per-piece candidate generation is independent across pieces:
+        // each NurbsCurve's lazy arc-length cache is only touched by
+        // the single worker owning that piece, and the shared Path is
+        // only read. The piece loop therefore fans out over a worker
+        // pool; candidate order is irrelevant because the sort/merge
+        // tail below re-establishes it.
+        const auto processPiece = [&](std::size_t pi,
+                                      std::vector<Candidate>& cand,
+                                      std::vector<double>& probes) {
+            const NurbsCurve& piece = pieces[pi];
             const double len = piece.length();
-            const double sLo = sPiece, sHi = sPiece + len;
-            sPiece = sHi;
+            const double sLo = sStart[pi];
+            const double sHi = sLo + len;
             if (sHi < sA - 1e-12 || sLo > sB + 1e-12 || !(len > 0.0))
-                continue;
+                return;
 
             const double sL = std::max(sLo, sA);
             const double sR = std::min(sHi, sB);
@@ -367,8 +389,7 @@ public:
                     emitSpanCandidates(
                         envelope_detail::buildSpan(span, Dim),
                         path, piece, sLo, sL, sR, uLo, uHi,
-                        capPiece, aCent, limits, cfg, cand,
-                        res.authorityProbes);
+                        capPiece, aCent, limits, cfg, cand, probes);
                 }
             } else {
                 // Degree-1 piece: κ = 0, T constant — only endpoints.
@@ -392,10 +413,57 @@ public:
                 const double uMid = 0.5 * (piece.knotMin() + piece.knotMax());
                 const double sMid = sLo + piece.arcLengthTo(uMid);
                 if (sMid > sL + 1e-9 && sMid < sR - 1e-9) {
-                    res.authorityProbes.push_back(sMid);
+                    probes.push_back(sMid);
                 }
             }
+        };
+
+        unsigned hw = std::thread::hardware_concurrency();
+        const char* envT = std::getenv("TETHER_PLANNER_THREADS");
+        size_t nThreads = envT ? std::strtoul(envT, nullptr, 10)
+                               : static_cast<size_t>(hw);
+        if (nThreads == 0) nThreads = 1;
+        nThreads = std::min(nThreads, std::max<std::size_t>(nPieces, 1));
+        if (nThreads <= 1 || nPieces < 64) {
+            for (std::size_t pi = 0; pi < nPieces; ++pi)
+                processPiece(pi, res.candidates, res.authorityProbes);
+        } else {
+            std::vector<std::vector<Candidate>> localCand(nThreads);
+            std::vector<std::vector<double>> localProbes(nThreads);
+            std::atomic<std::size_t> work{0};
+            constexpr std::size_t CHUNK = 32;
+            const auto worker = [&](std::size_t tid) {
+                for (;;) {
+                    const std::size_t i = work.fetch_add(CHUNK);
+                    if (i >= nPieces) break;
+                    const std::size_t e =
+                        std::min(i + CHUNK, nPieces);
+                    for (std::size_t pi = i; pi < e; ++pi)
+                        processPiece(pi, localCand[tid],
+                                     localProbes[tid]);
+                }
+            };
+            std::vector<std::thread> pool;
+            pool.reserve(nThreads);
+            for (std::size_t t = 0; t < nThreads; ++t)
+                pool.emplace_back(worker, t);
+            for (auto& th : pool) th.join();
+            for (std::size_t t = 0; t < nThreads; ++t) {
+                res.candidates.insert(res.candidates.end(),
+                                      std::make_move_iterator(
+                                          localCand[t].begin()),
+                                      std::make_move_iterator(
+                                          localCand[t].end()));
+                res.authorityProbes.insert(
+                    res.authorityProbes.end(),
+                    std::make_move_iterator(
+                        localProbes[t].begin()),
+                    std::make_move_iterator(
+                        localProbes[t].end()));
+            }
         }
+
+        std::vector<Candidate>& cand = res.candidates;
 
         foldStamps(path, path.segments(), path.cornerVelocities(),
                    sA, sB, capGlobal, aCent, limits, cand);
@@ -678,7 +746,23 @@ private:
                     double sA, double sB, double capGlobal, double aCent,
                     const Limits& limits,
                     std::vector<Candidate>& cand) const {
-        if (corners.empty()) return;
+        if (corners.empty() || cand.empty()) return;
+        // Index candidates by s once: the per-stamp probe used to be a
+        // linear scan over every candidate (O(#stamps × #candidates)).
+        // Stamp positions coincide only with their immediate
+        // neighbours after sorting, so a binary search plus a short
+        // window scan finds every |c.s − s| < 1e-9 match. Candidates
+        // inserted for unmatched stamps are deferred to the end so the
+        // sorted prefix stays valid for later lookups (duplicate stamps
+        // at one s still merge correctly downstream).
+        std::sort(cand.begin(), cand.end(),
+                  [](const Candidate& a, const Candidate& b) {
+                      return a.s < b.s;
+                  });
+        const auto byS = [](const Candidate& c, double s) {
+            return c.s < s;
+        };
+        std::vector<Candidate> inserted;
         for (std::size_t i = 1; i + 1 < corners.size(); ++i) {
             const double vCorner = static_cast<double>(corners[i]);
             if (!std::isfinite(vCorner)) continue;
@@ -687,11 +771,14 @@ private:
                 : sB;
             if (s < sA - 1e-9 || s > sB + 1e-9) continue;
             bool have = false;
-            for (auto& c : cand) {
-                if (std::abs(c.s - s) < 1e-9) {
-                    if (vCorner < c.v) { c.v = vCorner; c.term = Term::Stamp; }
-                    have = true;
+            auto it = std::lower_bound(cand.begin(), cand.end(),
+                                       s - 1e-9, byS);
+            for (; it != cand.end() && it->s < s + 1e-9; ++it) {
+                if (vCorner < it->v) {
+                    it->v = vCorner;
+                    it->term = Term::Stamp;
                 }
+                have = true;
             }
             if (!have) {
                 const auto loc = path.inner().locate(s);
@@ -701,9 +788,12 @@ private:
                 Candidate c = evalAt(path, piece, u, s,
                                      capGlobal, aCent, limits);
                 if (vCorner < c.v) { c.v = vCorner; c.term = Term::Stamp; }
-                cand.push_back(c);
+                inserted.push_back(c);
             }
         }
+        cand.insert(cand.end(),
+                    std::make_move_iterator(inserted.begin()),
+                    std::make_move_iterator(inserted.end()));
     }
 };
 
