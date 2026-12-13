@@ -212,6 +212,8 @@ set(CONTROL_QFT_SOURCES
 set(CONTROL_THERMAL_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/control/OvenControllerTests.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/control/OvenGradientControllerTests.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/control/SensorLinearizationTests.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/control/ThermocoupleSplineTests.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/control/ThermalCurveTests.cpp"
 )
 set(CONTROL_AUTOTUNING_SOURCES

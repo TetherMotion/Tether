@@ -64,6 +64,7 @@ Welcome to the Tether library documentation. Tether is a modular C++ library for
    control/H2MuControl
    control/OvenThermalControl
    control/ServoAxisLQI
+   control/ThermocoupleConversion
 
 .. toctree::
    :maxdepth: 2
