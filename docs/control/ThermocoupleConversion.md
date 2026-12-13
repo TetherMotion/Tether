@@ -1,8 +1,8 @@
 # Thermocouple Conversion
 
-Tether provides two inverse conversion methods for ITS-90 thermocouples
-(types B, E, J, K, N, R, S, T) plus the exact forward reference. This
-guide explains when to use which.
+Tether provides three inverse conversion methods for ITS-90
+thermocouples (types B, E, J, K, N, R, S, T) plus the exact forward
+reference. This guide explains when to use which.
 
 ## Overview
 
@@ -11,6 +11,7 @@ guide explains when to use which.
 | forward | `thermocoupleEmfMv(type, t)` | exact reference (1e-9 mV) | ~10–20 flops | double |
 | inverse, NIST | `thermocoupleTempC(type, e)` | ≤ 0.054 °C | ~10 flops | double |
 | inverse, fast spline | `thermocoupleTempSplineC<Real>(type, e)` | **≤ 1e-3 °C certified in float32** (≤ 3e-4 in float64) | ~15–35 flops, no iteration | **float32 or float64** |
+| inverse, exact | `thermocoupleTempExactC(type, e, cj)` | **~4e-8 °C worst, ~1e-10 typical** (float64) | ~2 forward evals typical (spline-seeded), ≤ 60 | double |
 
 All functions are header-only in
 `include/tether/control/thermal/`, return quiet NaN on out-of-range
@@ -24,6 +25,13 @@ see below).
   accurate than the NIST inverse polynomials (1e-3 °C vs 0.05 °C) while
   being cheaper per call and, uniquely, certified in **single
   precision**. Use it everywhere unless you have a reason not to.
+- **`thermocoupleTempExactC` (precision tier)** — safeguarded Newton
+  inversion of the forward reference itself, seeded with the spline
+  guess. ~1e-10 °C typical, ~4e-8 °C worst (type T cryogenic corner,
+  where the forward polynomial's own float64 rounding floor is
+  amplified by the smallest Seebeck coefficient). Needs float64 and
+  a bounded iteration loop — ideal for PLC/desktop/high-end MCUs
+  with a double FPU; overkill for single-precision scan loops.
 - **`thermocoupleTempC` (NIST inverse)** — keep for bit-exact
   compatibility with systems that already use the NIST Monograph 175
   inverse tables, or as a cross-check. Its ~0.05 °C deviation is the
@@ -31,6 +39,34 @@ see below).
   themselves, not an implementation defect.
 - **`thermocoupleEmfMv`** — the forward reference, exact. Needed for
   cold-junction compensation in either case.
+
+## High-precision inversion (Newton)
+
+`thermocoupleTempExactC` inverts the forward reference directly:
+each iteration evaluates `E(t)` and the analytic Seebeck coefficient
+`E'(t)` in one simultaneous Horner pass over the same coefficient
+tables, takes a Newton step, and bisects whenever the step would
+leave the residual-sign bracket — convergence is guaranteed on every
+monotone piece of the reference. The spline inverse seeds the
+iteration, so the common case is 1–2 refinements (measured average
+~2, worst 27 at the cryogenic noise floor); the result does not
+depend on the seed.
+
+The error is residual-limited: `|t_hat − t*| ≤ |E(t_hat) − e| / min|E'|`,
+which is ~1e-10 °C typical. The worst corner (type T at −270 °C)
+reaches ~4e-8 °C because the forward polynomial's float64 rounding
+floor there (~1e-11 mV) is amplified by the ~1.3e-3 mV/°C Seebeck
+coefficient — irreducible without changing the reference evaluation.
+
+Coverage matches the forward reference (full range, cryogenic end
+included). Type B is restricted to emf > 0 (t > 42.13 °C): below
+that the emf is non-monotone and the inverse is physically ambiguous,
+so NaN is returned.
+
+```cpp
+#include <tether/control/thermal/ThermocoupleExact.hpp>
+double t = thermocoupleTempExactC(ThermocoupleType::K, eMv, tColdJunction);
+```
 
 ## Cold-junction compensation
 

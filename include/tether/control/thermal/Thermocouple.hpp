@@ -65,6 +65,22 @@ inline double tcPoly(const std::array<double, N>& c, double x) noexcept {
     return v;
 }
 
+/// Simultaneous Horner evaluation of p(x) and p'(x) for ascending
+/// coefficients. The p accumulation order is identical to tcPoly, so
+/// the value is bit-identical; dp is the analytic derivative.
+template <std::size_t N>
+inline void tcPolyAndDeriv(const std::array<double, N>& c, double x,
+                           double& p, double& dp) noexcept {
+    double v = c[N - 1];
+    double d = 0.0;
+    for (std::size_t i = N - 1; i > 0; --i) {
+        d = d * x + v;
+        v = v * x + c[i - 1];
+    }
+    p = v;
+    dp = d;
+}
+
 // ---- ITS-90 reference (forward, °C -> mV) coefficient tables -------
 // NIST Monograph 175 / SRD 60; piecewise ranges selected below.
 
@@ -306,50 +322,139 @@ inline constexpr std::array<double, 8> kTcT_i2 = {
 };
 
 // ---- per-type forward functions (°C -> mV) -------------------------
+// Each tcEmfSeebeck<Type> evaluates E(t) and the Seebeck coefficient
+// E'(t) with shared piece selection; tcEmf<Type> keeps the range check
+// and delegates, so value and derivative can never disagree on the
+// active polynomial piece.
 
+inline void tcEmfSeebeckB(double t, double& e, double& s) noexcept {
+    if (t <= 630.615) {
+        tcPolyAndDeriv(kTcB_f1, t, e, s);
+    } else {
+        tcPolyAndDeriv(kTcB_f2, t, e, s);
+    }
+}
 inline double tcEmfB(double t) noexcept {
     if (t < 0.0 || t > 1820.0) return tcBad();
-    if (t <= 630.615) return tcPoly(kTcB_f1, t);
-    return tcPoly(kTcB_f2, t);
+    double e, s;
+    tcEmfSeebeckB(t, e, s);
+    return e;
+}
+inline void tcEmfSeebeckE(double t, double& e, double& s) noexcept {
+    if (t <= 0.0) {
+        tcPolyAndDeriv(kTcE_f1, t, e, s);
+    } else {
+        tcPolyAndDeriv(kTcE_f2, t, e, s);
+    }
 }
 inline double tcEmfE(double t) noexcept {
     if (t < -270.0 || t > 1000.0) return tcBad();
-    if (t <= 0.0) return tcPoly(kTcE_f1, t);
-    return tcPoly(kTcE_f2, t);
+    double e, s;
+    tcEmfSeebeckE(t, e, s);
+    return e;
+}
+inline void tcEmfSeebeckJ(double t, double& e, double& s) noexcept {
+    if (t <= 760.0) {
+        tcPolyAndDeriv(kTcJ_f1, t, e, s);
+    } else {
+        tcPolyAndDeriv(kTcJ_f2, t, e, s);
+    }
 }
 inline double tcEmfJ(double t) noexcept {
     if (t < -210.0 || t > 1200.0) return tcBad();
-    if (t <= 760.0) return tcPoly(kTcJ_f1, t);
-    return tcPoly(kTcJ_f2, t);
+    double e, s;
+    tcEmfSeebeckJ(t, e, s);
+    return e;
+}
+inline void tcEmfSeebeckK(double t, double& e, double& s) noexcept {
+    if (t <= 0.0) {
+        tcPolyAndDeriv(kTcK_f1, t, e, s);
+        return;
+    }
+    tcPolyAndDeriv(kTcK_f2, t, e, s);
+    const double d = t - kTcK_exp[2];
+    const double g = kTcK_exp[0] * std::exp(kTcK_exp[1] * d * d);
+    e += g;
+    s += g * 2.0 * kTcK_exp[1] * d;
 }
 inline double tcEmfK(double t) noexcept {
     if (t < -270.0 || t > 1372.0) return tcBad();
-    if (t <= 0.0) return tcPoly(kTcK_f1, t);
-    double d = t - kTcK_exp[2];
-    return tcPoly(kTcK_f2, t) +
-           kTcK_exp[0] * std::exp(kTcK_exp[1] * d * d);
+    double e, s;
+    tcEmfSeebeckK(t, e, s);
+    return e;
+}
+inline void tcEmfSeebeckN(double t, double& e, double& s) noexcept {
+    if (t <= 0.0) {
+        tcPolyAndDeriv(kTcN_f1, t, e, s);
+    } else {
+        tcPolyAndDeriv(kTcN_f2, t, e, s);
+    }
 }
 inline double tcEmfN(double t) noexcept {
     if (t < -270.0 || t > 1300.0) return tcBad();
-    if (t <= 0.0) return tcPoly(kTcN_f1, t);
-    return tcPoly(kTcN_f2, t);
+    double e, s;
+    tcEmfSeebeckN(t, e, s);
+    return e;
+}
+inline void tcEmfSeebeckR(double t, double& e, double& s) noexcept {
+    if (t <= 1064.18) {
+        tcPolyAndDeriv(kTcR_f1, t, e, s);
+    } else if (t <= 1664.5) {
+        tcPolyAndDeriv(kTcR_f2, t, e, s);
+    } else {
+        tcPolyAndDeriv(kTcR_f3, t, e, s);
+    }
 }
 inline double tcEmfR(double t) noexcept {
     if (t < -50.0 || t > 1768.1) return tcBad();
-    if (t <= 1064.18) return tcPoly(kTcR_f1, t);
-    if (t <= 1664.5) return tcPoly(kTcR_f2, t);
-    return tcPoly(kTcR_f3, t);
+    double e, s;
+    tcEmfSeebeckR(t, e, s);
+    return e;
+}
+inline void tcEmfSeebeckS(double t, double& e, double& s) noexcept {
+    if (t <= 1064.18) {
+        tcPolyAndDeriv(kTcS_f1, t, e, s);
+    } else if (t <= 1664.5) {
+        tcPolyAndDeriv(kTcS_f2, t, e, s);
+    } else {
+        tcPolyAndDeriv(kTcS_f3, t, e, s);
+    }
 }
 inline double tcEmfS(double t) noexcept {
     if (t < -50.0 || t > 1768.1) return tcBad();
-    if (t <= 1064.18) return tcPoly(kTcS_f1, t);
-    if (t <= 1664.5) return tcPoly(kTcS_f2, t);
-    return tcPoly(kTcS_f3, t);
+    double e, s;
+    tcEmfSeebeckS(t, e, s);
+    return e;
+}
+inline void tcEmfSeebeckT(double t, double& e, double& s) noexcept {
+    if (t <= 0.0) {
+        tcPolyAndDeriv(kTcT_f1, t, e, s);
+    } else {
+        tcPolyAndDeriv(kTcT_f2, t, e, s);
+    }
 }
 inline double tcEmfT(double t) noexcept {
     if (t < -270.0 || t > 400.0) return tcBad();
-    if (t <= 0.0) return tcPoly(kTcT_f1, t);
-    return tcPoly(kTcT_f2, t);
+    double e, s;
+    tcEmfSeebeckT(t, e, s);
+    return e;
+}
+
+/// Dispatch E(t) and Seebeck E'(t) by type. No range check — callers
+/// must keep t inside the type's defined domain.
+inline void tcEmfSeebeck(ThermocoupleType type, double t, double& e,
+                         double& s) noexcept {
+    switch (type) {
+    case ThermocoupleType::B: tcEmfSeebeckB(t, e, s); break;
+    case ThermocoupleType::E: tcEmfSeebeckE(t, e, s); break;
+    case ThermocoupleType::J: tcEmfSeebeckJ(t, e, s); break;
+    case ThermocoupleType::K: tcEmfSeebeckK(t, e, s); break;
+    case ThermocoupleType::N: tcEmfSeebeckN(t, e, s); break;
+    case ThermocoupleType::R: tcEmfSeebeckR(t, e, s); break;
+    case ThermocoupleType::S: tcEmfSeebeckS(t, e, s); break;
+    case ThermocoupleType::T: tcEmfSeebeckT(t, e, s); break;
+    default: e = tcBad(); s = tcBad(); break;
+    }
 }
 
 // ---- per-type inverse functions (mV -> °C) --------------------------

@@ -33,6 +33,7 @@
 #pragma once
 
 #include "Thermocouple.hpp"
+#include "ThermocoupleExact.hpp"
 #include "ThermocoupleSpline.hpp"
 #include "PlatinumRtd.hpp"
 #include "NickelRtd.hpp"
