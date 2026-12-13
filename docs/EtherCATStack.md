@@ -100,7 +100,7 @@ Everything hangs off `master`:
 |---|---|---|
 | `master.discovery()` | `SlaveDiscoveryManager&` | Enumerate slaves and read SII/ESI data |
 | `master.pdo()` | `PDOManager&` | Process-data mapping and exchange (see [PDO Interaction Modes](PDOModes.md), [Custom PDO Entries](CustomPDOEntries.md), [PDO Address Space](PDOAddressSpace.md)) |
-| `master.logicalAddressManager()` | `LogicalAddressManager&` | LRW logical-address mode for large process images (see [Partial LRW exchange](../AGENTS.md) notes and `IOProtocolStreaming.md`) |
+| `master.logicalAddressManager()` | `LogicalAddressManager&` | LRW logical-address mode for large process images (see AGENTS.md "Partial LRW exchange" notes and `IOProtocolStreaming.md`) |
 | `master.sdoManager(i)` | `CoE::CoEManager&` | Mailbox SDO access per slave — CoE uploads/downloads, object-dictionary entries |
 | `master.dc()` | `DCManager&` | Distributed Clocks |
 | `master.foe()` / `voe()` / `eoe()` | managers | FoE / VoE / Ethernet-over-EtherCAT mailbox protocols |

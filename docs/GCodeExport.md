@@ -153,5 +153,5 @@ absolute vs. incremental extrusion, and arc sweep limits.
 - [Motion](motion/Architecture.md) — `MotionPlan`, planners, profiles
 - [G-code Interpreter Guide](gcode/GCodeInterpreterGuide.md) — the
   consuming side of exported files
-- [Geometry Recompression](../AGENTS.md) — `PathRecompressor`, the
+- AGENTS.md "Motion planner notes" — `PathRecompressor`, the
   in-planner cousin of this exporter
