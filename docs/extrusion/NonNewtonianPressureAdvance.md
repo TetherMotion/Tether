@@ -159,3 +159,12 @@ at runtime (see [Flow-Adaptive Temperature Control](FlowAdaptiveTemperatureContr
 | `tests/control/test_power_law_rheology.cpp` | Power-law unit tests |
 | `tests/control/test_extrusion_pressure_models.cpp` | PA model unit tests |
 | `tests/klipper/test_klipper_extrusion_compensation.cpp` | Klipper integration tests |
+
+## Planner coupling
+
+The kinematic demand these models impose on the extruder stepper is
+constrained during velocity planning through the feedforward-coupled
+constraint system — see [PressureAdvance.md](PressureAdvance.md)
+"Non-linear compensation laws" for the `FeedforwardLaw` interface, the
+worst-case derivative coverage design, and the power-law regularization
+/ Cross-WLF spline specifics.

@@ -276,6 +276,142 @@ who configure honest (lower) snap limits reduce the jerk reserve
 directly, since the pulse-realizable jerk scales with
 $\sqrt{a_{\text{bound}}\,\sigma}$.
 
+## Non-linear compensation laws
+
+All pressure-advance-family compensation models share one mathematical
+form — a velocity-dependent position offset:
+
+```
+p_phys(t) = p(t) + f(v_e(t))
+```
+
+Linear PA is the degenerate case `f(v) = c·v`. The power-law and
+Cross-WLF models are nonlinear instances whose derivatives enter the
+demand chain at every order:
+
+```
+v_phys = v + f′(v)·a
+a_phys = a + f′(v)·j + f″(v)·a²
+j_phys = j + f′(v)·s + 3·f″(v)·a·j + f‴(v)·a³
+```
+
+### The FeedforwardLaw interface
+
+`tether/motion_planner/FeedforwardLaw.hpp` is the mathematical interface
+between the compensation system and the planning subsystem. A law object
+evaluates the exact derivative jet `{f, f′, f″, f‴}` at any axis
+velocity, plus worst-case coverage queries over a velocity transit
+interval `(0, vMax]`:
+
+- `evalAtMaxGain(vMax)` — the derivative jet at the velocity of maximum
+  gain |f′| in the interval;
+- `maxAbsSecondDeriv(vMax)` / `maxAbsThirdDeriv(vMax)` — worst |f″| and
+  |f‴| over the interval, whose maxima generally occur at *different*
+  velocities than the gain maximum.
+
+Implementations: `LinearFeedforward` (constant jet), `PowerLawFeedforward`
+(exact algebraic derivatives), `SplineFeedforwardLaw` (natural cubic
+spline with exact piecewise-polynomial derivatives — the vehicle for
+laws with no closed form).
+
+### Why worst-case coverage is necessary
+
+The planner's scalar-bound architecture assigns piece-uniform control
+bounds, but a pulse transits a *range* of velocities. Instantaneous
+evaluation at the probe velocity provably escapes: the compensation
+clamp makes all derivatives exactly zero at cruise velocity, so the
+entire amplification once disappeared from coverage (measured: uncoupled
+violation persisted at 2.5× the accel limit). Worst-case coverage is
+also not over-conservative here — the transited range genuinely includes
+the low end during every accel/decel phase.
+
+For the acceleration constraint the worst-case treatment is *rigorous*,
+not heuristic: the demand-chain coefficients are linear in the law
+curvature h = f″, so evaluating the quadratic slack inequality at both
+sign extremes ±hmax covers every interior value exactly (any interior h
+is a convex combination of the extremes and cannot exceed them in
+magnitude). The cubic jerk term q·a³ is worst-cased as an additive
+reserve on the constant side — sound by the triangle inequality.
+
+### The acceleration constraint stays analytically solvable
+
+With velocity-dependent coefficients frozen as scalars at each
+evaluation point, the physical acceleration is *quadratic in the control
+variable a*:
+
+```
+a_phys(a) = (h·T²)·a² + (T + 2h·T·κv² + 3g·κv)·a + (κv² + h·κ²v⁴ + g·jounce·v³)
+```
+
+— a quadratic slack inequality `|A2·a² + B·a + C| ≤ budget` whose
+solution is an exact interval (or union) computed in closed form
+(`quadraticSlackInterval`). The linear PA case is the degenerate
+A2 = 0 instance and reproduces the original algebra bit-exactly. The
+algebra is verified against brute-force numerical demand evaluation for
+both shear-thinning (n < 1) and super-linear (n > 1) regimes.
+
+### Power-law specifics
+
+`f(v) = K·(A·v)ⁿ` for v > 0 (one-sided: zero offset for non-positive
+flow, matching the application), clamped to ±maxCompensation.
+
+**Low-end regularization.** For n < 1 the raw derivative f′ ∝ vⁿ⁻¹
+diverges as v → 0 — and for n < 2 the curvature f″ ∝ vⁿ⁻² diverges for
+any super-linear index too. Every real fluid is linear at low enough
+shear (finite zero-shear viscosity — the power law is an idealization of
+the shear-dominated regime only), so the law applies a linear low-end
+continuation below `regularizationVelocity` (default 1 mm/s filament):
+`f(v) = f(vReg)·v/vReg` — the secant through the origin, continuous in f
+with the correct boundary condition f(0) = 0. Planning with the raw
+divergent law is impossible in principle — unbounded gain is
+unconstrainable by definition.
+
+**Application-model boundary.** The application-side compensation
+(`AnalyticalPowerLawPressureAdvance`, `ExtrusionPressureModels`) applies
+the *raw* power law — including closed-form integrated offsets — without
+the low-end continuation. The planner law is therefore a physically
+motivated regularized model of what is applied, not a literal copy. The
+residual mismatch is confined to filament velocities below ≈0.25·vReg
+(where the raw gain exceeds the frozen secant gain); there, jerk-limited
+profiles have small acceleration by construction — under constant-jerk
+ramp-up v ∝ t² and a ∝ t, so the amplification product f′·a ∝ t²ⁿ⁻¹
+stays bounded even in the raw model — and the smoothing kernel further
+attenuates the spike. Certify with the certifier if your operating point
+dwells in that region.
+
+### Cross-WLF specifics
+
+The Cross-WLF pressure-flow relation has no closed-form inversion (the
+flow integral of the viscosity-shear coupling is implicit), so the law
+is a `SplineFeedforwardLaw` fitted to the exact numerical inversion:
+`f(v) = (βV_m/A_f)·P_LUT(A·v, T_melt)`, sampled on the LUT flow knots
+plus interval midpoints. The spline reproduces the interpolant with
+machine-precision interior fidelity and exact analytic derivatives —
+strictly better than differentiating the bilinear runtime LUT, whose
+derivatives are piecewise constant.
+
+**Clamp truncation.** The application's offset is exactly constant beyond
+the compensation clamp. Fitting the spline through the flat clamped
+knots rings at the knee — a phantom curvature the true law does not
+have, which the quadratic demand term h·a² amplifies into spurious
+constraint masking or tightening (measured: phantom h ≈ −0.09 at the
+first clamped knot dominating the demand at −184 of a 90 mm/s² budget).
+`buildFeedforwardLaw` truncates the grid at the exact clamp-entry
+velocity instead; the spline interpolates only the smooth unclamped
+response and the law's constant extrapolation beyond the last knot
+reproduces the clamp exactly.
+
+**LUT provisioning.** The dispatcher's `setPressureAdvanceConfig` is the
+single funnel: the translator lazily builds the {Q,T}→P table from the
+configured rheology (`cross_wlf_tau_star`, `cross_wlf_flow_index`,
+`cross_wlf_c1`, `cross_wlf_c2`, `cross_wlf_ref_temp`,
+`cross_wlf_zero_shear_viscosity`, `nozzle_diameter`) when the caller
+supplied none — flow axis 0.5–60 mm³/s geometric (beyond any realistic
+hotend; out-of-range lookups clamp consistently in both application and
+law), temperature axis 170–260 °C in 10 K steps. Both the application
+side and the planner-side law then share the one instance. A prebuilt
+table installed on the config takes precedence.
+
 ## Certification example
 
 ```cpp
@@ -387,11 +523,15 @@ the active tool is not currently plumbed through the dispatcher.
   `ProfilerType::ParetoTimeEnergy` themselves for coupling to take
   effect; configuring coefficients with another profiler is silently
   inert.
-- Non-linear PA models (`power_law`, `cross_wlf`) produce offsets
-  superlinear in flow rate. Their planner-side coupling currently uses
-  the linear coefficient as a conservative linearization anchor; the
-  certifier measures their true demand exactly when configured with the
-  equivalent linear gain.
+- Non-linear PA models couple through their exact law objects — see
+  "Non-linear compensation laws" above. The power-law planner law is
+  low-end-regularized while the application applies the raw power law;
+  the bounded residual mismatch at very low flow is documented there.
+- The planner constrains the *unsmoothed* law. The application applies
+  the triangular/box smoothing kernel on top, and smoothing with a
+  positive kernel never increases peak magnitudes (the smoothed
+  derivatives are averages of the raw ones), so this direction is
+  conservative — at the price of some print time.
 - The exactness of the coupled velocity/accel treatment is bounded by
   the scalar-bound architecture: pieces are planned as single
   accel/decel pulses with piece-wise constant (V, A, J) bounds, so

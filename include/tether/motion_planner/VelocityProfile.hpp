@@ -20,6 +20,7 @@
 #pragma once
 
 #include "MathTypes.hpp"
+#include "FeedforwardLaw.hpp"
 #include <vector>
 #include <array>
 #include <algorithm>
@@ -107,6 +108,28 @@ struct AxisLimits {
      */
     std::array<bool, NumAxes> feedforwardRequiresOtherAxes;
 
+    /**
+     * @brief Per-axis nonlinear feedforward compensation laws.
+     *
+     * Generalization of `velocityFeedforward` to velocity-dependent
+     * compensation laws — power-law and Cross-WLF pressure advance being
+     * the canonical examples. The physical axis position is
+     * `p_phys(t) = p(t) + f(v_axis(t))` with `f` the law stored here;
+     * the planner folds the law's exact derivatives into the coupled
+     * constraint algebra (see `FeedforwardLaw` for the demand chain).
+     *
+     * Resolution per axis: a non-null entry here takes precedence over
+     * the scalar `velocityFeedforward` coefficient of the same axis
+     * (which is the degenerate linear law). Both may be zero/null —
+     * the axis then behaves classically. The
+     * `feedforwardRequiresOtherAxes` gate applies identically to
+     * scalar and nonlinear coupling.
+     *
+     * Laws are immutable and shared by const-pointer: copying axis
+     * limits copies the handle, not the law.
+     */
+    std::array<FeedforwardLawPtr, NumAxes> feedforwardLaws;
+
     /**Whether jerk limits are enabled */
     bool jerkLimitEnabled = false;
 
@@ -145,8 +168,9 @@ struct AxisLimits {
 
     /**True when any axis carries a non-zero feedforward coupling. */
     bool hasFeedforwardCoupling() const {
-        for (const T& c : velocityFeedforward) {
-            if (c != T(0)) return true;
+        for (size_t i = 0; i < NumAxes; ++i) {
+            if (velocityFeedforward[i] != T(0)) return true;
+            if (feedforwardLaws[i]) return true;
         }
         return false;
     }

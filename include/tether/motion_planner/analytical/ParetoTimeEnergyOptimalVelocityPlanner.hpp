@@ -2702,6 +2702,54 @@ private:
         // accel bound and the reserve is computed before the pass, the
         // initial (largest) accel budget is used — the piece accel bound
         // only shrinks from here, so the reserve stays sound throughout.
+        // ── Jerk/accel consistency resolution for coupled axes ──────
+        // The worst-case coincidence reserve |f′·T|·η in the coupled
+        // acceleration constraint assumes pulse jerk peaks simultaneously
+        // with peak acceleration — realizable for triangular pulses, so
+        // the reserve is genuine, not pessimistic slack. When tight
+        // coupled limits make that reserve alone exceed the axis
+        // acceleration budget, the correct planner response is to reduce
+        // the jerk the pulse may command: the pair (A, J) is a joint
+        // control-space tradeoff, and feasibility only requires *some*
+        // consistent combination. The split chosen here caps the reserve
+        // at half the axis acceleration budget — reserving the other
+        // half as acceleration authority — because move time is far more
+        // sensitive to acceleration than to jerk. The reduced budget is
+        // enforced on the piece jerk bound itself, so the pulse can
+        // never command jerk beyond what the reserve accounted for:
+        // the reserve stays sound by construction. Gain coverage uses
+        // the law's upper bound over the piece velocity range (exact
+        // for linear laws, conservative for velocity-dependent ones).
+        if (limits_.axis.hasFeedforwardCoupling()) {
+            double jerkCap = bounds.jerk;
+            const double vRange = std::max(bounds.velocity, 1.0);
+            for (std::size_t pi = 0; pi < authCoeffs.size(); ++pi) {
+                const auto& c = authCoeffs[pi];
+                for (std::size_t i = 0; i < Dim && i < c.tangent.size(); ++i) {
+                    const double Ti = std::abs(c.tangent[i]);
+                    if (Ti < 1e-9) continue;
+                    double gmax = 0.0;
+                    if (limits_.axis.feedforwardLaws[i]) {
+                        gmax = limits_.axis.feedforwardLaws[i]->maxGain(vRange);
+                    } else {
+                        gmax = std::abs(static_cast<double>(
+                            limits_.axis.velocityFeedforward[i]));
+                    }
+                    if (gmax * Ti < 1e-12) continue;
+                    const double amaxI =
+                        static_cast<double>(limits_.axis.maxAcceleration[i]);
+                    if (amaxI <= 0.0) continue;
+                    // Reserve cap: half the axis budget for jerk
+                    // coincidence, half retained as accel authority.
+                    const double cap = 0.5 * amaxI / (gmax * Ti);
+                    jerkCap = std::min(jerkCap, cap);
+                }
+            }
+            if (jerkCap < bounds.jerk) {
+                bounds.jerk = std::max(jerkCap, 1.0);
+            }
+        }
+
         const double etaBudgetShared = std::min(
             bounds.jerk,
             std::sqrt(std::max(bounds.acceleration, 1.0) * bounds.snap));
@@ -3575,46 +3623,173 @@ private:
     }
 
     /**
-     * @brief Effective feedforward coupling for an axis at a point.
+     * @brief Effective compensation-law jet for an axis at a point.
      *
-     * Returns the configured coefficient, or zero when the
-     * `feedforwardRequiresOtherAxes` gate applies and no other axis has
-     * a significant tangent component here (the classic pressure-
-     * advance gate: no coupling on extrusion-only motion).
+     * Evaluates the axis's feedforward law at the instantaneous axis
+     * velocity `T_axis·v` and returns its derivative jet
+     * `(f, f′, f″, f‴)`. Resolution: a non-null entry in
+     * `feedforwardLaws` takes precedence over the scalar
+     * `velocityFeedforward` coefficient (the degenerate linear law).
+     * Returns the zero jet — no coupling — when neither is configured,
+     * or when the `feedforwardRequiresOtherAxes` gate applies and no
+     * other axis has a significant tangent component here (the classic
+     * pressure-advance gate: no coupling on extrusion-only motion).
+     *
+     * The law itself implements one-sidedness and clamping: power-law
+     * and Cross-WLF compensation return the zero jet for non-positive
+     * axis velocity and vanishing derivatives beyond their compensation
+     * clamp, reproducing the application-side semantics exactly.
      */
-    double couplingAtPoint(const KinematicCoefficients& c,
-                           std::size_t axis) const {
+    /**
+     * @brief Coupling coefficients for constraint evaluation at a point.
+     *
+     * `jet` is the law's derivative jet at the maximum-gain velocity of
+     * the transit range (the gain-position coefficients); `hmax` and
+     * `qmax` are the worst-case magnitudes of the second and third
+     * derivatives over the same range — needed because the curvature
+     * extrema generally occur at velocities other than the gain
+     * extremum, and piece-uniform control bounds must cover them
+     * independently. Zero throughout when no coupling applies.
+     */
+    struct CouplingCoeffs {
+        FeedforwardLawEval jet{};
+        double hmax = 0.0;
+        double qmax = 0.0;
+    };
+
+    CouplingCoeffs couplingCoeffsAtPoint(
+        const KinematicCoefficients& c, std::size_t axis, double v) const {
+        CouplingCoeffs out{};
+        const auto& law = limits_.axis.feedforwardLaws[axis];
         const double ci =
             static_cast<double>(limits_.axis.velocityFeedforward[axis]);
-        if (ci == 0.0) return 0.0;
-        if (!limits_.axis.feedforwardRequiresOtherAxes[axis]) return ci;
-        for (std::size_t j = 0; j < c.dim; ++j) {
-            if (j != axis && std::abs(c.tangent[j]) > 1e-3) return ci;
+        if (!law && ci == 0.0) return out;
+        if (limits_.axis.feedforwardRequiresOtherAxes[axis]) {
+            bool otherMoving = false;
+            for (std::size_t j = 0; j < c.dim; ++j) {
+                if (j != axis && std::abs(c.tangent[j]) > 1e-3) {
+                    otherMoving = true;
+                    break;
+                }
+            }
+            if (!otherMoving) return CouplingCoeffs{};
         }
-        return 0.0;
+        if (law) {
+            // Worst-case coefficients over the velocity range the pulse
+            // transits within the piece — see the law interface's
+            // evalAtMaxGain contract. The range in axis-velocity units
+            // is (0, T·v] for forward extrusion; for reverse axis motion
+            // the one-sided laws yield zero coupling themselves.
+            const double uMax = c.tangent[axis] * v;
+            if (uMax <= 0.0) return CouplingCoeffs{};
+            out.jet = law->evalAtMaxGain(uMax);
+            out.hmax = law->maxAbsSecondDeriv(uMax);
+            out.qmax = law->maxAbsThirdDeriv(uMax);
+            return out;
+        }
+        out.jet.f0 = ci * c.tangent[axis] * v;
+        out.jet.f1 = ci;
+        return out;
+    }
+
+    /**
+     * @brief Interval of the quadratic slack inequality containing zero.
+     *
+     * Solves |A·a² + B·a + C| ≤ budget for the connected component of
+     * feasible accelerations that contains a = 0, given that a = 0 is
+     * itself feasible (|C| ≤ budget — checked by the caller). The
+     * component ends in each direction at the nearest root of either
+     * boundary equation; directions without roots are unbounded and
+     * reported as ±infinity (the intersection with the path-level
+     * acceleration bound makes them finite downstream).
+     *
+     * Uses the numerically stable root formula. Caller guarantees A is
+     * non-negligible (the linear case is handled separately).
+     */
+    static std::pair<double, double> quadraticSlackInterval(
+        double A, double B, double C, double budget) {
+        double aLo = -std::numeric_limits<double>::infinity();
+        double aHi =  std::numeric_limits<double>::infinity();
+        for (const double sign : {1.0, -1.0}) {
+            // A·a² + B·a + (C − sign·budget) = 0
+            const double Cp = C - sign * budget;
+            const double disc = B * B - 4.0 * A * Cp;
+            if (disc < 0.0) continue;  // boundary never reached this side
+            const double sq = std::sqrt(disc);
+            // Stable form: q0 avoids the catastrophic cancellation.
+            const double q0 = -0.5 * (B + (B >= 0.0 ? sq : -sq));
+            double roots[2];
+            int nRoots = 0;
+            if (q0 != 0.0) {
+                roots[nRoots++] = q0 / A;
+                if (Cp != 0.0) roots[nRoots++] = Cp / q0;
+                else roots[nRoots++] = 0.0;
+            } else {
+                // B ± sq both ~0: degenerate double root at 0 or flat.
+                roots[nRoots++] = -B / (2.0 * A);
+            }
+            for (int r = 0; r < nRoots; ++r) {
+                const double x = roots[r];
+                if (!std::isfinite(x)) continue;
+                if (x > 0.0) aHi = std::min(aHi, x);
+                else if (x < 0.0) aLo = std::max(aLo, x);
+                else {
+                    // Boundary passes exactly through the origin: the
+                    // zero-control state sits on the constraint edge
+                    // (|C| = budget). The feasible component extends
+                    // only into the direction where the parabola
+                    // re-enters the band; the exit direction is the
+                    // sign of q′(0)·sign(C) = B·sign(C).
+                    if (B * (C >= 0.0 ? 1.0 : -1.0) > 0.0) {
+                        aHi = std::min(aHi, 0.0);
+                    } else {
+                        aLo = std::max(aLo, 0.0);
+                    }
+                }
+            }
+        }
+        return {aLo, aHi};
     }
 
     /**
      * @brief Acceleration bounds [a_min, a_max] from point coefficients.
      *
-     * For axes with a feedforward coupling c (pressure advance), the
-     * constraint applies to the *physical* acceleration the hardware
-     * executes, not the nominal one:
+     * For axes with a feedforward compensation law f, the constraint
+     * applies to the *physical* acceleration the hardware executes.
+     * With u = T_i·v the instantaneous axis velocity and
+     * (g, h) = (f′(u), f″(u)) the law's first two derivatives there,
+     * the demand chain gives
      *
-     *   a_phys,i = T_i·a + κ_i·v²                       (nominal)
-     *            + c·(T_i·η + jounce_i·v³ + 3κ_i·v·a)   (coupling)
+     *   a_phys,i = a_e + f′(v_e)·j_e + f″(v_e)·a_e²
+     *            = h·T_i²·a²
+     *            + (T_i + 2h·T_i·κ_i·v² + 3g·κ_i·v)·a
+     *            + (κ_i·v² + h·κ_i²·v⁴ + g·jounce_i·v³)
+     *            + g·T_i·η
      *
-     * Collecting the control variable a:
+     * — a quadratic in the control variable a with velocity-dependent
+     * scalar coefficients, plus the not-yet-bounded jerk term. The
+     * nonlinear structure appears because differentiating the offset
+     * chain twice picks up f″·(dv_e/dt)²: the physical acceleration
+     * responds quadratically to the nominal one whenever the
+     * compensation gain itself changes with velocity. For the linear
+     * law (h = 0, g = c constant) the expression collapses exactly to
+     * the original coupled-linear form.
      *
-     *   |(T_i + 3c·κ_i·v)·a + (κ_i·v² + c·jounce_i·v³) + c·T_i·η| ≤ amax_i
-     *
-     * The jerk η is not yet bounded when acceleration authority is
-     * evaluated (bounds are computed acceleration-first), so its
-     * contribution is worst-cased over ±etaBudget — the operational
-     * jerk ceiling the eta pass can command. Since the piece jerk bound
-     * only shrinks from there, the reserve is sound (conservative).
-     * With c = 0 the expression collapses to the classical uncoupled
-     * form exactly.
+     * The jerk η is worst-cased over ±etaBudget exactly as in the
+     * linear treatment (the reserve is sound because piece jerk bounds
+     * only shrink). The quadratic slack inequality
+     * |A·a² + B·a + C| ≤ budget is then solved analytically for the
+     * connected feasible component containing a = 0 — see
+     * quadraticSlackInterval(). Law coefficients are worst-case over
+     * the velocity range the pulse transits (the laws'
+     * evalAtMaxGain/maxAbsSecondDeriv contracts), since piece-uniform
+     * control bounds apply across the whole range — instantaneous
+     * evaluation at the probe velocity provably escapes the
+     * amplification where the clamp zeroes derivatives at cruise.
+     * The remaining within-piece approximation class is identical to
+     * the classical geometric terms (κv² etc. are likewise only
+     * evaluated at probe points). The post-planning certifier closes
+     * the loop exactly.
      */
     std::pair<double, double> accelBoundsFromCoeffs(
         const KinematicCoefficients& c, double v, double etaBudget = 0.0) const {
@@ -3623,31 +3798,83 @@ private:
 
         double v2 = v * v;
         double v3 = v2 * v;
+        double v4 = v2 * v2;
         for (size_t i = 0; i < Dim && i < c.tangent.size(); ++i) {
             double Ti = c.tangent[i];
-            double kappai_v2 = c.curvature[i] * v2;
+            double ki = c.curvature[i];
+            double kappai_v2 = ki * v2;
             double axMaxI = static_cast<double>(limits_.axis.maxAcceleration[i]);
 
-            const double ci = couplingAtPoint(c, i);
-            // Coefficient of a and the constant term of the physical
-            // acceleration; identical to the uncoupled form when ci = 0.
-            const double coeffA = Ti + 3.0 * ci * c.curvature[i] * v;
-            const double constTerm = kappai_v2 + ci * c.jounce[i] * v3;
+            const CouplingCoeffs cc = couplingCoeffsAtPoint(c, i, v);
+            const double g = cc.jet.f1;
+            const double hmax = cc.hmax;
             // Worst-case reserve for the uncontrolled jerk contribution.
-            const double reserve = std::abs(ci * Ti) * etaBudget;
+            const double reserve = std::abs(g * Ti) * etaBudget;
             const double budget = axMaxI - reserve;
 
-            if (std::abs(coeffA) > static_cast<double>(MathConstants::EPSILON)) {
-                double a_lo = (-budget - constTerm) / coeffA;
-                double a_hi = ( budget - constTerm) / coeffA;
-                if (a_lo > a_hi) std::swap(a_lo, a_hi);
-                a_min = std::max(a_min, a_lo);
-                a_max = std::min(a_max, a_hi);
-            } else {
-                if (std::abs(constTerm) > budget) {
-                    return {1.0, -1.0};  // infeasible
-                }
+            // Reserve collapse: even the zero-control state violates the
+            // axis budget — no feasible acceleration exists here.
+            if (budget <= 0.0) {
+                return {1.0, -1.0};  // infeasible
             }
+
+            // The physical acceleration's coefficients in the control
+            // variable a are *linear* in the law curvature h (see the
+            // demand-chain expansion). The true h at any instant lies
+            // within ±hmax, so evaluating the slack inequality at both
+            // extreme signs covers every intermediate value rigorously:
+            // for fixed a the polynomial is linear in h, hence its value
+            // at any interior h is a convex combination of the extremes
+            // and cannot exceed them in magnitude. Each extreme is a
+            // self-consistent quadratic slack problem; the feasible
+            // acceleration must lie in the intersection.
+            double axisLo = -std::numeric_limits<double>::infinity();
+            double axisHi =  std::numeric_limits<double>::infinity();
+            bool axisInfeasible = false;
+            const double hSigns[2] = {1.0, -1.0};
+            for (int hs = 0; hs < 2; ++hs) {
+                const double h = hmax * hSigns[hs];
+                // Quadratic/linear/constant coefficients of the physical
+                // acceleration in the control variable a; identical to
+                // the uncoupled form when g = h = 0 and to the original
+                // linear coupling when h = 0.
+                const double A2 = h * Ti * Ti;
+                const double B =
+                    Ti + 2.0 * h * Ti * ki * v2 + 3.0 * g * ki * v;
+                const double constTerm =
+                    kappai_v2 + h * ki * ki * v4 + g * c.jounce[i] * v3;
+
+                if (std::abs(A2) > 1e-12) {
+                    if (std::abs(constTerm) > budget) {
+                        axisInfeasible = true;
+                        break;
+                    }
+                    const auto [qLo, qHi] =
+                        quadraticSlackInterval(A2, B, constTerm, budget);
+                    axisLo = std::max(axisLo, qLo);
+                    axisHi = std::min(axisHi, qHi);
+                } else if (std::abs(B) >
+                           static_cast<double>(MathConstants::EPSILON)) {
+                    double a_lo = (-budget - constTerm) / B;
+                    double a_hi = ( budget - constTerm) / B;
+                    if (a_lo > a_hi) std::swap(a_lo, a_hi);
+                    axisLo = std::max(axisLo, a_lo);
+                    axisHi = std::min(axisHi, a_hi);
+                } else {
+                    if (std::abs(constTerm) > budget) {
+                        axisInfeasible = true;
+                        break;
+                    }
+                }
+                // Linear coupling (hmax = 0): both sign passes are
+                // identical — one suffices.
+                if (hmax == 0.0) break;
+            }
+            if (axisInfeasible) {
+                return {1.0, -1.0};  // infeasible
+            }
+            a_min = std::max(a_min, axisLo);
+            a_max = std::min(a_max, axisHi);
         }
         return {a_min, a_max};
     }
@@ -3655,17 +3882,35 @@ private:
     /**
      * @brief Eta bounds [eta_min, eta_max] from point coefficients.
      *
-     * For coupled axes the physical jerk is
+     * For coupled axes the physical jerk demand generalizes the linear
+     * j_phys = j + c·s chain. Differentiating the acceleration demand
+     * once more gives
      *
-     *   j_phys,i = j_nom,i + c·snap_nom,i
+     *   j_phys,i = j_e + f′·s_e + 3f″·a_e·j_e + f‴·a_e³
      *
-     * and the constraint |j_phys,i| ≤ jmax_i is enforced as a tightened
-     * nominal bound |j_nom,i| ≤ jmax_i − |c·T_i|·snapBudget. The
-     * tangential snap component T_i·σ is exact for straight-line motion
-     * (the dominant extrusion case); geometric snap contributions would
-     * require fourth-order arc-length derivatives, which the path
-     * interface does not expose — the same documented limitation that
-     * makes per-axis snap limits infeasible in this solver generally.
+     * with a_e = T_i·a + κ_i·v² at the trial acceleration a and
+     * j_e = T_i·η + jounce_i·v³ + 3κ_i·v·a. Collecting the control
+     * variable η — which enters both j_e directly and the mixed term
+     * 3f″·a_e·j_e — yields the linear-in-η constraint
+     *
+     *   |alpha_eff·η + beta_eff| ≤ jmax_i − reserve
+     *
+     *   alpha_eff = T_i·(1 + 3h·(T_i·a + κ_i·v²))
+     *   beta_eff  = (jounce_i·v³ + 3κ_i·v·a)·(1 + 3h·(T_i·a + κ_i·v²))
+     *             + q·(T_i·a + κ_i·v²)³
+     *
+     * with (g, h, q) = (f′, f″, f‴) at the instantaneous axis velocity.
+     * The coefficient of η can pass through zero where
+     * 3f″·a_e ≈ −1 — the physical jerk there is locally insensitive to
+     * the tangential jerk control, a genuine nonlinear effect the
+     * constant-term branch handles. With h = q = 0 the form collapses
+     * exactly to the linear coupling.
+     *
+     * The snap reserve worst-cases the tangential snap component
+     * f′·T_i·σ over ±snapBudget — the same documented limitation as
+     * the linear treatment: geometric snap contributions would require
+     * fourth-order arc-length derivatives the path interface does not
+     * expose.
      */
     EtaBounds etaBoundsFromCoeffs(
         const KinematicCoefficients& c, double v, double a,
@@ -3687,7 +3932,8 @@ private:
             b.eta_max = std::min(b.eta_max,  jEff);
         }
 
-        double v3 = v * v * v;
+        double v2 = v * v;
+        double v3 = v2 * v;
         double va = v * a;
         for (size_t i = 0; i < Dim && i < c.tangent.size(); ++i) {
             double alpha = c.tangent[i];
@@ -3696,9 +3942,65 @@ private:
 
             if (!limits_.axis.jerkLimitEnabled || jMaxI <= 0.0) continue;
 
-            // Coupling reserve: worst-case c·snap contribution.
-            const double ci = couplingAtPoint(c, i);
-            jMaxI -= std::abs(ci * alpha) * snapBudget;
+            // Generalized coupling: worst-case derivative coverage over
+            // the transit range. The gain-position coefficients use the
+            // maximum-gain jet; the curvature h in the mixed term is
+            // worst-cased by evaluating both sign extremes (rigorous
+            // coverage — alpha/beta are linear in h, so interior values
+            // are convex combinations), and the cubic coefficient q is
+            // worst-cased as an additive reserve on the constant side:
+            // |X + q·a_e³| ≤ |X| + |q|·|a_e|³, so tightening the budget
+            // by |qmax·a_e³| is sound for every q in range.
+            const CouplingCoeffs cc = couplingCoeffsAtPoint(c, i, v);
+            const double g = cc.jet.f1;
+            if (g != 0.0 || cc.hmax != 0.0 || cc.qmax != 0.0) {
+                const double ae = alpha * a + c.curvature[i] * v2;
+                const double qReserve =
+                    std::abs(cc.qmax * ae * ae * ae);
+                double axisEtaLo =
+                    -std::numeric_limits<double>::infinity();
+                double axisEtaHi =
+                    std::numeric_limits<double>::infinity();
+                bool etaInfeasible = false;
+                for (const double hSign : {1.0, -1.0}) {
+                    const double h = cc.hmax * hSign;
+                    const double mix = 1.0 + 3.0 * h * ae;
+                    const double alphaH = alpha * mix;
+                    const double betaH = beta * mix;
+                    double jMaxIH =
+                        jMaxI - std::abs(g * c.tangent[i]) * snapBudget -
+                        qReserve;
+                    if (jMaxIH <= 0.0) {
+                        etaInfeasible = true;
+                        break;
+                    }
+                    if (std::abs(alphaH) >
+                        static_cast<double>(MathConstants::EPSILON)) {
+                        double lo = (-jMaxIH - betaH) / alphaH;
+                        double hi = ( jMaxIH - betaH) / alphaH;
+                        if (lo > hi) std::swap(lo, hi);
+                        axisEtaLo = std::max(axisEtaLo, lo);
+                        axisEtaHi = std::min(axisEtaHi, hi);
+                    } else {
+                        if (std::abs(betaH) > jMaxIH) {
+                            etaInfeasible = true;
+                            break;
+                        }
+                    }
+                    if (cc.hmax == 0.0) break;  // signs identical
+                }
+                if (etaInfeasible) {
+                    b.eta_min = 1.0;
+                    b.eta_max = -1.0;
+                    return b;
+                }
+                b.eta_min = std::max(b.eta_min, axisEtaLo);
+                b.eta_max = std::min(b.eta_max, axisEtaHi);
+                continue;
+            }
+
+            // Coupling reserve: worst-case f′·snap contribution.
+            jMaxI -= std::abs(g * c.tangent[i]) * snapBudget;
             if (jMaxI <= 0.0) {
                 b.eta_min = 1.0;
                 b.eta_max = -1.0;
@@ -3727,17 +4029,20 @@ private:
      *
      * The physical velocity demand of a coupled axis is
      *
-     *   v_phys,i = T_i·v + c·(T_i·a + κ_i·v²)
+     *   v_phys,i = T_i·v + f′(u)·(T_i·a + κ_i·v²),   u = T_i·v
      *
-     * which the planner must keep within ±vmax_i. Since the velocity
-     * envelope is evaluated before the pulse shape is known, the accel
-     * contribution is worst-cased over ±aBudget with sign alignment:
+     * which the planner must keep within ±vmax_i. The gain f′ is the
+     * law's derivative at the instantaneous axis velocity — constant c
+     * for linear PA, velocity-dependent for nonlinear laws. Since the
+     * velocity envelope is evaluated before the pulse shape is known,
+     * the accel contribution is worst-cased over ±aBudget with sign
+     * alignment:
      *
-     *   |T_i|·v + |c·T_i|·aBudget + |c·κ_i|·v² ≤ vmax_i
+     *   |T_i|·v + |f′·T_i|·aBudget + |f′·κ_i|·v² ≤ vmax_i
      *
      * This is conservative during cruise (where a = 0 and the coupling
      * term vanishes) but sound everywhere. Purely geometric for
-     * uncoupled axes — with c = 0 the check reduces to the classical
+     * uncoupled axes — with f′ = 0 the check reduces to the classical
      * per-axis velocity limit already present in the envelope.
      */
     bool coupledVelocityFeasible(const KinematicCoefficients& c, double v,
@@ -3745,12 +4050,13 @@ private:
         if (!limits_.axis.hasFeedforwardCoupling()) return true;
         const double v2 = v * v;
         for (size_t i = 0; i < Dim && i < c.tangent.size(); ++i) {
-            const double ci = couplingAtPoint(c, i);
-            if (ci == 0.0) continue;
+            const CouplingCoeffs cc = couplingCoeffsAtPoint(c, i, v);
+            const double g = cc.jet.f1;
+            if (g == 0.0) continue;
             const double Ti = std::abs(c.tangent[i]);
             const double demand = Ti * v +
-                                  std::abs(ci * c.tangent[i]) * aBudget +
-                                  std::abs(ci * c.curvature[i]) * v2;
+                                  std::abs(g * c.tangent[i]) * aBudget +
+                                  std::abs(g * c.curvature[i]) * v2;
             if (demand > static_cast<double>(limits_.axis.maxVelocity[i])) {
                 return false;
             }

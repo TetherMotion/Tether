@@ -4,13 +4,20 @@
  *
  * @details
  * When an axis carries a velocity-feedforward coupling (pressure advance
- * being the canonical example — see `AxisLimits::velocityFeedforward`),
- * the hardware does not execute the nominal planned kinematics but the
- * offset chain
+ * being the canonical example — see `AxisLimits::velocityFeedforward`
+ * for the linear coefficient and `AxisLimits::feedforwardLaws` for
+ * nonlinear laws), the hardware does not execute the nominal planned
+ * kinematics but the offset chain `p_phys = p + f(v)`:
  *
- *   p_phys = p + c·v        ⇒     v_phys = v + c·a
- *                           ⇒     a_phys = a + c·j
- *                           ⇒     j_phys = j + c·s
+ *   v_phys = v + f′(v)·a
+ *   a_phys = a + f′(v)·j + f″(v)·a²
+ *   j_phys = j + f′(v)·s + 3f″(v)·a·j + f‴(v)·a³
+ *
+ * For the linear law f = c·v the chain degenerates to the classic
+ * v + c·a / a + c·j / j + c·s form. The certifier evaluates the law's
+ * exact derivative jet at the instantaneous axis velocity — for a
+ * finished time-parameterized trajectory there is no worst-casing:
+ * every sample is the true demand.
  *
  * The velocity planner accounts for the coupling in its constraint
  * evaluation conservatively (worst-case sign alignment of the
@@ -124,6 +131,13 @@ PhysicalDemandCertificate<Dim, T> certifyPhysicalDemand(
     cert.sampleInterval = sampleInterval;
     for (std::size_t i = 0; i < Dim; ++i) {
         cert.axes[i].coupling = limits.axis.velocityFeedforward[i];
+        if (limits.axis.feedforwardLaws[i] &&
+            cert.axes[i].coupling == T(0)) {
+            // Nonlinear law: report the gain at 1 unit/s as a nominal
+            // reference value (velocity-dependent in general).
+            cert.axes[i].coupling = static_cast<T>(
+                limits.axis.feedforwardLaws[i]->evaluate(1.0).f1);
+        }
         cert.axes[i].velocityLimit = limits.axis.maxVelocity[i];
         cert.axes[i].accelerationLimit = limits.axis.maxAcceleration[i];
         cert.axes[i].jerkLimit = limits.axis.maxJerk[i];
@@ -159,7 +173,9 @@ PhysicalDemandCertificate<Dim, T> certifyPhysicalDemand(
 
             // Gate: coupling applies only when another axis is moving.
             bool gateOpen = true;
-            if (c != T(0) && limits.axis.feedforwardRequiresOtherAxes[i]) {
+            const bool anyCoupling =
+                (limits.axis.feedforwardLaws[i] != nullptr) || (c != T(0));
+            if (anyCoupling && limits.axis.feedforwardRequiresOtherAxes[i]) {
                 gateOpen = false;
                 for (std::size_t k = 0; k < Dim; ++k) {
                     if (k != i &&
@@ -169,11 +185,27 @@ PhysicalDemandCertificate<Dim, T> certifyPhysicalDemand(
                     }
                 }
             }
-            const T ceff = (c != T(0) && gateOpen) ? c : T(0);
-            if (ceff != T(0)) rep.gateActive = true;
+            // Resolve the effective derivative jet: explicit nonlinear
+            // law first, scalar linear coefficient otherwise. Zero jet
+            // when the gate is closed.
+            T g = T(0), h = T(0), q3 = T(0);
+            const bool coupled =
+                (limits.axis.feedforwardLaws[i] != nullptr) || (c != T(0));
+            if (coupled && gateOpen) {
+                if (limits.axis.feedforwardLaws[i]) {
+                    const auto fe =
+                        limits.axis.feedforwardLaws[i]->evaluate(v);
+                    g = static_cast<T>(fe.f1);
+                    h = static_cast<T>(fe.f2);
+                    q3 = static_cast<T>(fe.f3);
+                } else {
+                    g = c;
+                }
+            }
+            if (g != T(0) || h != T(0)) rep.gateActive = true;
 
-            const T vPhys = v + ceff * a;
-            const T aPhys = a + ceff * j;
+            const T vPhys = v + g * a;
+            const T aPhys = a + g * j + h * a * a;
 
             if (std::abs(vPhys) > rep.peakPhysicalVelocity) {
                 rep.peakPhysicalVelocity = std::abs(vPhys);
@@ -185,10 +217,12 @@ PhysicalDemandCertificate<Dim, T> certifyPhysicalDemand(
             }
 
             // Approximate physical jerk via central-difference snap.
-            if (havePrev2 && ceff != T(0)) {
+            if (havePrev2 && (g != T(0) || h != T(0) || q3 != T(0))) {
                 const T snap = (j - prevJerk2[i]) / (T(2) * sampleInterval);
+                const T jPhys = j + g * snap +
+                                T(3) * h * a * j + q3 * a * a * a;
                 rep.peakPhysicalJerk =
-                    std::max(rep.peakPhysicalJerk, std::abs(j + ceff * snap));
+                    std::max(rep.peakPhysicalJerk, std::abs(jPhys));
             } else {
                 rep.peakPhysicalJerk =
                     std::max(rep.peakPhysicalJerk, std::abs(j));

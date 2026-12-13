@@ -831,11 +831,37 @@ per-axis accel/jerk limits were never enforced on straight moves at all.
 (coefficients are position-invariant there — one probe exactly represents
 the piece).
 
+**Non-linear laws** (power-law, Cross-WLF) couple exactly through the
+`FeedforwardLaw` interface (`motion_planner/FeedforwardLaw.hpp`) — the
+mathematical interface between compensation and planning. All PA models
+are velocity-dependent position offsets `f(v)`; the demand chain
+generalizes to `v+f′a` / `a+f′j+f″a²` / `j+f′s+3f″aj+f‴a³`. The accel
+constraint stays analytically solvable as a quadratic inequality in the
+control variable a (`quadraticSlackInterval`; verified against
+brute-force numerics). `AxisLimits::feedforwardLaws[i]` holds the law
+object; `buildFeedforwardLaw` (MotionTranslator.hpp) converts PA configs
+— power-law algebraic, Cross-WLF as a spline of the exact pressure
+inversion with the grid truncated at the exact clamp-entry point
+(fitting the flat clamp region rings — phantom h dominates h·a²).
+CRITICAL coverage design: piece-uniform bounds transit a VELOCITY RANGE,
+so instantaneous-evaluation-at-probe provably escapes (the clamp zeroes
+derivatives at cruise — the whole amplification once vanished). Laws
+must implement worst-case queries: `evalAtMaxGain`, `maxAbsSecondDeriv`,
+`maxAbsThirdDeriv` over (0, vMax]; the accel constraint evaluates both
+±hmax sign extremes — rigorous since coefficients are linear in h.
+Power-law low-end regularization (secant continuation below vReg=1mm/s)
+is the physical zero-shear Newtonian continuation — raw power gain
+diverges for n<1 and is unconstrainable by definition. Pitfall:
+`evalAtMaxGain` for shear-thinning must evaluate INSIDE the linearized
+region — the power-side derivative at vReg is n× smaller than the frozen
+secant gain (regression pinned). The application side applies the RAW
+power law — the planner law is a regularized model of it; residual
+mismatch bounded at very low flow, documented in the full docs.
+
 Limitations: coupling only in the Pareto planner (SCurve is path-level
-only); non-linear PA models use the linear coefficient as linearization
-anchor. Full docs: `docs/extrusion/PressureAdvance.md`. Tests:
-`CoupledFeedforwardConstraintTests.cpp` (9 tests in the integration
-binary, incl. curved-geometry soundness).
+only). Full docs: `docs/extrusion/PressureAdvance.md`. Tests:
+`CoupledFeedforwardConstraintTests.cpp` (16 tests in the integration
+binary, incl. curved-geometry soundness and nonlinear laws).
 
 Klipper-layer integration (`KlippyInstance` + `MotionDispatcher`):
 `max_extrude_only_velocity`/`max_extrude_only_accel` wire as real E-axis
@@ -848,7 +874,12 @@ ParetoTimeEnergy (SCurve is path-level only and would silently ignore
 coupling); disabling PA restores the caller-configured profiler. Applies
 at construction AND runtime SET_PRESSURE_ADVANCE — each move builds its
 MotionPlanBuilder from the live config, so sync takes effect next move.
-Inspect via `activeProfilerType()`/`activeLimits()`. PA-gated tests:
+Inspect via `activeProfilerType()`/`activeLimits()`. Cross-WLF LUT
+provisioning: `MotionTranslator::setPressureAdvanceConfig` lazily builds
+the {Q,T}→P table from the configured rheology when the caller supplied
+none (flow axis 0.5–60 mm³/s geometric, temp 170–260°C) so application
+and law share one instance; the klipper config keys cross_wlf_* +
+nozzle_diameter feed it. PA-gated tests:
 `KlipperDispatcherCoupling.*` in test_klipper_extrusion_compensation.cpp
 (compile only when TETHER_ENABLE_PRESSURE_ADVANCE=ON — note this build
 has it OFF, so they need a PA-enabled build or standalone compile to

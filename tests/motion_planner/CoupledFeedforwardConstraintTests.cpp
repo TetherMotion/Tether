@@ -13,6 +13,7 @@
 #include <gtest/gtest.h>
 #include <tether/motion_planner/MotionPlan.hpp>
 #include <tether/motion_planner/PhysicalDemandCertifier.hpp>
+#include <tether/motion_planner/FeedforwardLaw.hpp>
 #include <cmath>
 
 using namespace MotionPlanner;
@@ -286,4 +287,205 @@ TEST(CoupledFeedforwardTest, CurvedPathCouplingStaysWithinLimits) {
     EXPECT_LT(cert.axes[0].peakPhysicalAcceleration, amaxX);
     EXPECT_LT(cert.axes[0].accelerationUtilization, 1.0);
     EXPECT_TRUE(cert.allWithinLimits);
+}
+
+// ---------------------------------------------------------------------------
+// Nonlinear feedforward laws (power-law, splined Cross-WLF inversion)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/** Tight extruder limits that make the amplification bite. */
+constexpr double kTightAmaxE = 90.0;
+constexpr double kTightVmaxE = 45.0;
+
+/** The probe-verified power-law configuration: K_base = 0.02,
+ *  filament area 2.405 mm² (1.75 mm diameter), clamp 0.5 mm. */
+std::shared_ptr<PowerLawFeedforward> probePowerLaw(double n) {
+    return std::make_shared<PowerLawFeedforward>(0.02, n, 2.405, 0.5);
+}
+
+template <typename LawFactory>
+void expectCoupledCompliesUncoupledViolates(LawFactory makeLaw,
+                                            const char* /*label*/,
+                                            double amaxE = kTightAmaxE,
+                                            double vmaxE = kTightVmaxE) {
+    double violUncoupled = 0.0, peakCoupled = 0.0, utilCoupled = 0.0;
+    for (bool coupled : {false, true}) {
+        auto lim = baseLimits();
+        lim.axis.maxVelocity[3] = vmaxE;
+        lim.axis.maxAcceleration[3] = amaxE;
+        if (coupled) {
+            lim.axis.feedforwardLaws[3] = makeLaw();
+            lim.axis.feedforwardRequiresOtherAxes[3] = true;
+        }
+        MotionPlanBuilder<4, double> builder(lim);
+        auto plan = builder.build(extrudingLine(), 12000.0);
+        ASSERT_GT(plan.totalDuration(), 0.1);
+
+        // Certify against physical reality: the nonlinear compensation
+        // is active on the machine regardless of how the plan was made.
+        auto limReality = baseLimits();
+        limReality.axis.maxVelocity[3] = vmaxE;
+        limReality.axis.maxAcceleration[3] = amaxE;
+        limReality.axis.feedforwardLaws[3] = makeLaw();
+        limReality.axis.feedforwardRequiresOtherAxes[3] = true;
+        auto cert = certifyPhysicalDemand(plan, limReality, 2e-5);
+        const auto& r = cert.axes[3];
+        if (coupled) {
+            peakCoupled = r.peakPhysicalAcceleration;
+            utilCoupled = r.accelerationUtilization;
+            EXPECT_FALSE(r.accelerationExceeded);
+        } else {
+            violUncoupled = r.peakPhysicalAcceleration;
+        }
+    }
+    EXPECT_GT(violUncoupled, amaxE);
+    EXPECT_LT(peakCoupled, amaxE);
+    EXPECT_LT(utilCoupled, 1.0);
+}
+
+} // namespace
+
+/// Power-law, super-linear regime (n = 1.4): the uncoupled plan violates
+/// the extruder accel limit by more than 2x; the coupled plan certifies
+/// within limits. (Probe-verified numbers: 195.6 vs 53.2 of 90 mm/s².)
+TEST(CoupledFeedforwardTest, PowerLawSuperlinearCouplingStaysWithinLimits) {
+    expectCoupledCompliesUncoupledViolates(
+        [] { return probePowerLaw(1.4); }, "n=1.4");
+}
+
+/// Power-law, shear-thinning regime (n = 0.5): the raw derivative is
+/// singular at zero flow — the law's low-end linearization (the physical
+/// zero-shear Newtonian continuation) must keep the planner stable, and
+/// the coupled plan must certify within limits.
+TEST(CoupledFeedforwardTest, PowerLawShearThinningCouplingStaysWithinLimits) {
+    // Shear-thinning amplification is weaker in the operating range, so
+    // the tightest limit that still leaves the coupled plan feasible is
+    // used for discrimination (probe-verified: uncoupled violates
+    // decisively, coupled certifies around half the budget).
+    expectCoupledCompliesUncoupledViolates(
+        [] { return probePowerLaw(0.5); }, "n=0.5", 45.0, 45.0);
+}
+
+/// Power-law law semantics: the low-end linearization keeps the gain
+/// finite everywhere — including for shear-thinning indices where the
+/// raw power derivative diverges at zero flow.
+TEST(CoupledFeedforwardTest, PowerLawGainIsFiniteAtZero) {
+    for (double n : {0.5, 1.0, 1.4}) {
+        auto law = probePowerLaw(n);
+        for (double v : {0.0, 1e-9, 1e-6, 1e-3}) {
+            const auto e = law->evaluate(v);
+            EXPECT_TRUE(std::isfinite(e.f1)) << "n=" << n << " v=" << v;
+            EXPECT_TRUE(std::isfinite(e.f2)) << "n=" << n << " v=" << v;
+            EXPECT_GE(e.f1, 0.0);
+        }
+    }
+}
+
+/// Power-law law semantics: beyond the compensation clamp the offset is
+/// constant, so ALL derivatives must vanish exactly — the application
+/// applies a flat offset there and the law must reproduce that, or the
+/// quadratic demand term h·a² would phantom-amplify.
+TEST(CoupledFeedforwardTest, PowerLawClampKillsDerivatives) {
+    auto law = probePowerLaw(1.4);
+    // Clamp is 0.5 mm; the unclamped offset reaches it at a finite
+    // velocity. Probe a range far beyond.
+    double vClamp = 0.0;
+    for (double v = 0.01; v < 100.0; v += 0.01) {
+        if (law->evaluate(v).f0 >= 0.5 - 1e-12) { vClamp = v; break; }
+    }
+    ASSERT_GT(vClamp, 0.0) << "clamp never engaged — test setup broken";
+    for (double v = vClamp + 0.5; v < vClamp + 30.0; v += 0.5) {
+        const auto e = law->evaluate(v);
+        EXPECT_DOUBLE_EQ(e.f1, 0.0) << "v=" << v;
+        EXPECT_DOUBLE_EQ(e.f2, 0.0) << "v=" << v;
+        EXPECT_DOUBLE_EQ(e.f0, 0.5) << "v=" << v;
+    }
+}
+
+/// Splined-law coupling (the Cross-WLF mechanism): a spline fitted to a
+/// smooth monotonically-increasing concave response with a clamp-truncated
+/// grid — the same construction buildFeedforwardLaw uses. The uncoupled
+/// plan violates; the coupled plan certifies within limits. This pins
+/// the worst-case-|h| adversarial treatment: the spline's curvature
+/// concentrates near the knee, and instantaneous-evaluation coverage
+/// provably missed it (regression: violation persisted at 1.82x before
+/// the worst-case quadratic coefficient was introduced).
+TEST(CoupledFeedforwardTest, SplineLawCouplingStaysWithinLimits) {
+    auto makeLaw = []() -> std::shared_ptr<SplineFeedforwardLaw> {
+        // Concave saturating response mimicking the Cross-WLF pressure
+        // inversion at realistic gain: offset ~ 0.5·(1 - exp(-v/3)) mm,
+        // truncated at the exact clamp entry (v ≈ 3·ln2·... here the
+        // clamp 0.5 is the asymptote, so truncate where it reaches
+        // 0.5·(1-eps) is not meaningful — instead use a finite clamp
+        // like production: scale so the clamp engages at v ≈ 5).
+        std::vector<double> xs, ys;
+        for (int i = 0; i <= 40; ++i) {
+            const double v = i * 0.25;  // 0..10 mm/s filament speed
+            xs.push_back(v);
+            ys.push_back(std::min(0.5, 0.62 * (1.0 - std::exp(-v / 3.0))));
+        }
+        // Truncate at exact clamp entry like the production factory.
+        for (size_t i = 1; i < ys.size(); ++i) {
+            if (ys[i] >= 0.5 - 1e-15) {
+                const double w = (0.5 - ys[i - 1]) / (ys[i] - ys[i - 1]);
+                const double vEntry = xs[i - 1] + w * (xs[i] - xs[i - 1]);
+                xs.resize(i);
+                ys.resize(i);
+                xs.push_back(vEntry);
+                ys.push_back(0.5);
+                break;
+            }
+        }
+        return std::make_shared<SplineFeedforwardLaw>(std::move(xs),
+                                                      std::move(ys));
+    };
+    // The spline response must actually produce a violation when
+    // uncoupled — validate the gain scale is in the discriminating
+    // regime before running the full comparison.
+    auto probe = makeLaw();
+    ASSERT_GT(probe->evaluate(2.0).f1, 0.05)
+        << "spline gain too low to discriminate — fix the test scale";
+    expectCoupledCompliesUncoupledViolates(makeLaw, "spline");
+}
+
+/// Spline derivative exactness: the law's analytic derivatives must
+/// match finite differences of the spline evaluation — the planner's
+/// quadratic constraint algebra consumes f′ and f″ directly, so an
+/// implementation error there silently mistranslates the demand chain.
+TEST(CoupledFeedforwardTest, SplineDerivativesMatchFiniteDifference) {
+    std::vector<double> xs, ys;
+    for (int i = 0; i <= 30; ++i) {
+        xs.push_back(i * 0.2);
+        ys.push_back(0.4 * (1.0 - std::exp(-xs.back() / 2.5)));
+    }
+    SplineFeedforwardLaw law(xs, ys);
+    const double h = 1e-5;
+    for (double v = 0.35; v < 5.5; v += 0.13) {
+        const auto e = law.evaluate(v);
+        const double f1fd =
+            (law.evaluate(v + h).f0 - law.evaluate(v - h).f0) / (2 * h);
+        const double f2fd =
+            (law.evaluate(v + h).f1 - law.evaluate(v - h).f1) / (2 * h);
+        EXPECT_NEAR(e.f1, f1fd, 1e-4) << "f1 v=" << v;
+        EXPECT_NEAR(e.f2, f2fd, 1e-2) << "f2 v=" << v;
+    }
+}
+
+/// Worst-case coverage: evalAtMaxGain must never understate the gain the
+/// pulse transits through — including the low-end linearization region
+/// for shear-thinning laws where the maximum gain sits at v → 0. This
+/// pins the regression where instantaneous evaluation at cruise velocity
+/// saw zero gain (the clamp makes derivatives exactly zero there) and
+/// the entire amplification escaped coverage.
+TEST(CoupledFeedforwardTest, WorstCaseGainCoversTransitRange) {
+    auto law = probePowerLaw(0.5);
+    // Over the transit range 0..5 mm/s, the worst-case gain must be at
+    // least the instantaneous gain at every interior point.
+    const auto wc = law->evalAtMaxGain(5.0);
+    for (double v = 0.01; v < 5.0; v += 0.05) {
+        EXPECT_GE(wc.f1 + 1e-12, law->evaluate(v).f1)
+            << "worst-case gain understated at v=" << v;
+    }
 }
