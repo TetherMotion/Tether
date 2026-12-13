@@ -151,6 +151,7 @@ Welcome to the Tether library documentation. Tether is a modular C++ library for
    simulation/electrical_systems
    simulation/fluid_systems
    simulation/mechanical_systems
+   simulation/optical_systems
    simulation/rotational_systems
    simulation/system_identification_benchmarks
    simulation/thermal_systems
