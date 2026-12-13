@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <map>
 #include <stdexcept>
@@ -94,9 +95,19 @@ struct Context {
     const PrimitiveFitter* fitter = nullptr;
     std::size_t dim = 0;
 
+    // Positions of the current group's nodes in arc-length order. Enables
+    // the cheap exact interior-node prune in getFit: every node position
+    // lies on the source path, so a node farther than tolerance from the
+    // candidate shape proves the candidate infeasible — most of the
+    // O(M^2) candidate pairs in the DP are rejected by scanning a few
+    // node positions instead of paying a full certification.
+    const std::vector<RVec>* groupPos = nullptr;
+
     std::map<std::tuple<std::size_t, std::size_t, int>, FitResult> cache;
     CompressionStats* stats = nullptr;
     bool exceeded = false;
+    std::size_t interiorNodePrunes = 0;
+    std::vector<RVec> pruneScratch;  // reused interior-position buffer
 };
 
 std::vector<CandType> candidateTypes(const CompressionOptions& options,
@@ -379,8 +390,19 @@ ReachBounds computeReachBounds(
     return rb;
 }
 
+// Cheap exact prune shared by all candidate types: every interior node
+// position lies on the source path, so any node farther than the
+// (inflated) tolerance from the candidate shape proves infeasibility.
+// This never rejects a feasible candidate; it only avoids paying a full
+// certification for the vast majority of DP pairs.
+FitResult provenInfeasible(const char* reason) {
+    FitResult pruned;
+    pruned.failureReason = reason;
+    return pruned;
+}
+
 FitResult getFit(Context& ctx, const Node& a, const Node& b,
-                 const CandType& type) {
+                 const CandType& type, int iLocal = -1, int kLocal = -1) {
     const auto key = std::make_tuple(a.id, b.id, type.code());
     auto it = ctx.cache.find(key);
     if (it != ctx.cache.end()) {
@@ -391,10 +413,96 @@ FitResult getFit(Context& ctx, const Node& a, const Node& b,
     if (type.kind != PrimitiveKind::Line &&
         !arcChordWithinRadiusCap(*ctx.path, a.s, b.s, type.plane,
                                  ctx.options->maxArcRadiusMm)) {
-        FitResult pruned;
-        pruned.failureReason = "ArcChordExceedsRadiusCap";
+        FitResult pruned = provenInfeasible("ArcChordExceedsRadiusCap");
         ctx.cache.emplace(key, pruned);
         return pruned;
+    }
+
+    // Interior-node prune. For line candidates the check is direct
+    // point-to-chord distance. Arc candidates go through the fitter's
+    // vertex-annulus feasibility test, the same necessary condition the
+    // reach bounds use — but evaluated over all interior nodes rather
+    // than a subset, so most arc candidates die here too.
+    if (ctx.groupPos != nullptr && iLocal >= 0 && kLocal > iLocal + 1) {
+        const std::vector<RVec>& pos = *ctx.groupPos;
+        const double geoTol =
+            ctx.options->toleranceMm - ctx.options->textEmissionMarginMm;
+        const double eps =
+            (geoTol - ctx.options->certificateSafetyMarginMm) / (1.0 + 1e-12);
+        if (eps > 0.0) {
+            const double epsProbe = eps * (1.0 + 1e-9) + 1e-12;
+            const RVec& p0 = pos[static_cast<std::size_t>(iLocal)];
+            const RVec& p1 = pos[static_cast<std::size_t>(kLocal)];
+            if (type.kind == PrimitiveKind::Line) {
+                // Chord frame in the measured subspace.
+                double len2 = 0.0;
+                std::size_t axes = 0;
+                for (std::size_t d = 0; d < 3 && d < ctx.dim; ++d) {
+                    if (!ctx.options->errorAxes[d]) continue;
+                    ++axes;
+                    const double dd = p1.unchecked(d) - p0.unchecked(d);
+                    len2 += dd * dd;
+                }
+                bool violated = false;
+                if (axes > 0) {
+                    for (int j = iLocal + 1; j < kLocal && !violated; ++j) {
+                        const RVec& pj = pos[static_cast<std::size_t>(j)];
+                        double dist2 = 0.0;
+                        if (len2 > 0.0) {
+                            double t = 0.0;
+                            for (std::size_t d = 0; d < 3 && d < ctx.dim; ++d) {
+                                if (!ctx.options->errorAxes[d]) continue;
+                                t += (pj.unchecked(d) - p0.unchecked(d)) *
+                                     (p1.unchecked(d) - p0.unchecked(d));
+                            }
+                            t = std::clamp(t / len2, 0.0, 1.0);
+                            for (std::size_t d = 0; d < 3 && d < ctx.dim; ++d) {
+                                if (!ctx.options->errorAxes[d]) continue;
+                                const double proj =
+                                    p0.unchecked(d) +
+                                    t * (p1.unchecked(d) - p0.unchecked(d));
+                                const double diff = pj.unchecked(d) - proj;
+                                dist2 += diff * diff;
+                            }
+                        } else {
+                            for (std::size_t d = 0; d < 3 && d < ctx.dim; ++d) {
+                                if (!ctx.options->errorAxes[d]) continue;
+                                const double diff =
+                                    pj.unchecked(d) - p0.unchecked(d);
+                                dist2 += diff * diff;
+                            }
+                        }
+                        if (dist2 > epsProbe * epsProbe) violated = true;
+                    }
+                }
+                if (violated) {
+                    ++ctx.interiorNodePrunes;
+                    FitResult pruned =
+                        provenInfeasible("InteriorNodeBeyondTolerance");
+                    ctx.cache.emplace(key, pruned);
+                    return pruned;
+                }
+            } else {
+                // Arc candidate: vertex-annulus feasibility over all
+                // interior node positions. Same necessary condition the
+                // reach bounds use, but not restricted to a subset.
+                ctx.pruneScratch.clear();
+                ctx.pruneScratch.reserve(
+                    static_cast<std::size_t>(kLocal - iLocal - 1));
+                for (int j = iLocal + 1; j < kLocal; ++j) {
+                    ctx.pruneScratch.push_back(
+                        pos[static_cast<std::size_t>(j)]);
+                }
+                if (!ctx.fitter->arcVertexAnnulusFeasible(
+                        p0, p1, type.plane, ctx.pruneScratch)) {
+                    ++ctx.interiorNodePrunes;
+                    FitResult pruned =
+                        provenInfeasible("ArcInteriorNodeAnnulusInfeasible");
+                    ctx.cache.emplace(key, pruned);
+                    return pruned;
+                }
+            }
+        }
     }
 
     // Conservative forward-reach prune for lines: a real source point
@@ -725,6 +833,102 @@ CompressionResult GCodeOptimalCompressor::compress(
         cmd.sourceS = attachMetadataNode(cmd.sourceS, 0);
     }
 
+    // ------------------------------------------------------------------
+    // Coverability subdivision.
+    //
+    // The solver fits primitives between nodes, and nodes exist only at
+    // piece boundaries (plus semantic positions). That can only be
+    // feasible when every individual piece is itself coverable by one
+    // primitive within tolerance. Piecewise-linear input is trivially
+    // coverable, but curved pieces (e.g. recompressed B-splines that are
+    // neither line- nor arc-shaped) are not — and without interior
+    // vertices the solver has no way to represent them at all, which is
+    // exactly the "no feasible primitive chain" failure. Uncoverable
+    // pieces are subdivided here by recursive bisection until every
+    // fragment is coverable. Smooth pieces have bounded curvature, so
+    // chord deviation shrinks quadratically with fragment length and the
+    // recursion terminates within a few levels; the depth cap only
+    // guards truly pathological geometry (curvature radius in the
+    // nanometre range), which is reported as invalid input instead of
+    // silently emitting wrong output.
+    // ------------------------------------------------------------------
+    std::size_t coverabilitySplitPieces = 0;
+    std::size_t coverabilityInsertedCount = 0;
+    {
+        constexpr int kMaxCoverabilityDepth = 12;
+        std::vector<double> splitPositions;
+        std::vector<std::size_t> uncoverablePieces;
+        for (std::size_t pi = 0; pi < path.numPieces(); ++pi) {
+            // Degree-1 pieces are straight line segments by construction
+            // and always exactly line-coverable.
+            if (path.piece(pi).degree() == 1) continue;
+            const MotionRole pieceRole = roleOfPiece(path, metadata, pi);
+            const std::vector<CandType> pieceTypes =
+                candidateTypes(options_, pieceRole, dim);
+            const double ps0 = boundaries[pi];
+            const double ps1 = boundaries[pi + 1];
+
+            const auto coverable = [&](double a, double b) {
+                for (const CandType& type : pieceTypes) {
+                    FitResult r;
+                    try {
+                        PathIntervalView iv(path, a, b);
+                        r = (type.kind == PrimitiveKind::Line)
+                                ? fitter_.fitLine(iv)
+                                : fitter_.fitArc(iv, type.plane, type.ccw);
+                    } catch (...) {
+                        r = FitResult{};
+                    }
+                    if (r.success) return true;
+                }
+                return false;
+            };
+
+            // Recursive bisection; the midpoint of a split interval is
+            // only committed after both halves prove coverable, so a
+            // branch that hits the depth cap leaves no orphan nodes.
+            if (!coverable(ps0, ps1)) {
+                std::vector<double> committed;
+                const std::function<bool(double, double, int)> splitRec =
+                    [&](double a, double b, int depth) -> bool {
+                    if (coverable(a, b)) return true;
+                    if (depth >= kMaxCoverabilityDepth) return false;
+                    const double mid = 0.5 * (a + b);
+                    if (!(mid > a && mid < b)) return false;
+                    if (!splitRec(a, mid, depth + 1)) return false;
+                    if (!splitRec(mid, b, depth + 1)) return false;
+                    committed.push_back(mid);
+                    return true;
+                };
+                if (!splitRec(ps0, ps1, 0)) {
+                    uncoverablePieces.push_back(pi);
+                } else {
+                    for (double sp : committed) splitPositions.push_back(sp);
+                    if (!committed.empty()) ++coverabilitySplitPieces;
+                }
+            }
+        }
+        if (!uncoverablePieces.empty()) {
+            result.error = {
+                ExportErrorCode::InvalidGeometry,
+                "piece " + std::to_string(uncoverablePieces.front()) +
+                    " is not coverable by line/arc primitives even after "
+                    "bisection depth " +
+                    std::to_string(kMaxCoverabilityDepth) +
+                    " (pathological curvature); " +
+                    std::to_string(uncoverablePieces.size()) +
+                    " piece(s) affected"};
+            return result;
+        }
+        for (double sp : splitPositions) {
+            Node nd;
+            nd.s = sp;
+            nd.id = nextId++;
+            nodes.push_back(nd);
+        }
+        coverabilityInsertedCount = splitPositions.size();
+    }
+
     std::sort(nodes.begin(), nodes.end(), [](const Node& a, const Node& b) {
         if (a.s != b.s) return a.s < b.s;
         return a.id < b.id;
@@ -802,6 +1006,8 @@ CompressionResult GCodeOptimalCompressor::compress(
 
     result.program.stats.inputPieces = path.numPieces();
     result.program.stats.inputNodes = strictNodeCount;
+    result.program.stats.coverabilitySplitPieces = coverabilitySplitPieces;
+    result.program.stats.coverabilityInsertedNodes = coverabilityInsertedCount;
     result.program.stats.semanticGroups = groups.size();
 
     // ------------------------------------------------------------------
@@ -825,6 +1031,14 @@ CompressionResult GCodeOptimalCompressor::compress(
             const std::size_t M = g.end - g.start + 1;
             const std::vector<CandType> types =
                 candidateTypes(options_, role, dim);
+
+            // Node positions of this group, powering the cheap exact
+            // interior-node prune in getFit.
+            std::vector<RVec> groupPos(M);
+            for (std::size_t j = 0; j < M; ++j) {
+                groupPos[j] = path.evaluatePosition(nds[g.start + j].s);
+            }
+            ctx.groupPos = &groupPos;
 
             // Gribov-style FW/BW reach bounds: conservative certified
             // superset of feasible (start,end) pairs. Only provably
@@ -860,12 +1074,19 @@ CompressionResult GCodeOptimalCompressor::compress(
                 std::vector<Edge> edges;
                 std::vector<std::vector<std::size_t>> edgesEndingAt(M);
                 for (std::size_t k = 1; k < M; ++k) {
-                    for (std::size_t i = 0; i < k; ++i) {
+                    const std::size_t iMin =
+                        (options_.maxPrimitiveSpanNodes > 0 &&
+                         k > options_.maxPrimitiveSpanNodes)
+                            ? k - options_.maxPrimitiveSpanNodes
+                            : 0;
+                    for (std::size_t i = iMin; i < k; ++i) {
                         for (const CandType& type : types) {
                             if (!reachAllows(i, k, type)) continue;
                             const FitResult fit =
                                 getFit(ctx, nds[g.start + i],
-                                       nds[g.start + k], type);
+                                       nds[g.start + k], type,
+                                       static_cast<int>(i),
+                                       static_cast<int>(k));
                             if (ctx.exceeded) {
                                 failMsg = "candidate evaluation limit exceeded";
                                 return false;
@@ -959,13 +1180,19 @@ CompressionResult GCodeOptimalCompressor::compress(
             dp[0] = Cost{true, 0, 0.0, 0.0};
 
             for (std::size_t k = 1; k < M; ++k) {
-                for (std::size_t i = 0; i < k; ++i) {
+                const std::size_t iMin =
+                    (options_.maxPrimitiveSpanNodes > 0 &&
+                     k > options_.maxPrimitiveSpanNodes)
+                        ? k - options_.maxPrimitiveSpanNodes
+                        : 0;
+                for (std::size_t i = iMin; i < k; ++i) {
                     if (!dp[i].valid) continue;
                     for (const CandType& type : types) {
                         if (!reachAllows(i, k, type)) continue;
                         const FitResult fit =
                             getFit(ctx, nds[g.start + i], nds[g.start + k],
-                                   type);
+                                   type, static_cast<int>(i),
+                                   static_cast<int>(k));
                         if (ctx.exceeded) {
                             failMsg = "candidate evaluation limit exceeded";
                             return false;
@@ -1006,20 +1233,16 @@ CompressionResult GCodeOptimalCompressor::compress(
 
     std::vector<ExportedPrimitive> primitives;
     std::string failMsg;
-    const bool strictOk = solveStrict(nodes, groups, primitives, failMsg);
-
-    if (ctx.exceeded) {
-        result.error = {ExportErrorCode::ResourceLimitExceeded,
-                        "candidate evaluation limit exceeded"};
-        return result;
-    }
-
     bool usedFallback = false;
 
     if (options_.optimalityMode == OptimalityMode::FastGreedyContinuous) {
-        std::vector<ExportedPrimitive> strictPrimitives = primitives;
-        const bool haveStrict = strictOk;
-
+        // The strict piece/semantic-node solve is ONLY a fallback in fast
+        // mode. Since the coverability subdivision made strict input
+        // essentially always feasible, but the enriched path almost never
+        // needs it, it is solved lazily on the pristine pre-enrichment
+        // node set — never upfront. On large inputs the strict solve is
+        // the dominant cost, so this halves fast-mode runtime in the
+        // common path.
         // Snapshot strict groups by value. Enrichment mutates and re-sorts
         // `nodes`, so positional group indices computed before enrichment
         // would go stale; the walk needs only each group's arc-length span
@@ -1037,6 +1260,14 @@ CompressionResult GCodeOptimalCompressor::compress(
         }
         const std::vector<Node> strictNodes = nodes;
         const std::vector<Group> strictGroups = groups;
+
+        const auto fallbackToStrict = [&]() {
+            std::string strictMsg;
+            const bool ok = solveStrict(strictNodes, strictGroups,
+                                        primitives, strictMsg);
+            if (ok) usedFallback = true;
+            return ok;
+        };
 
         // Greedy farthest-reach enrichment per group span.
         std::size_t inserted = 0;
@@ -1098,10 +1329,7 @@ CompressionResult GCodeOptimalCompressor::compress(
             groups = buildGroups(nodes);
         }
         if (!capExceeded && nodes.size() > options_.maxNodes) {
-            if (haveStrict) {
-                primitives = std::move(strictPrimitives);
-                usedFallback = true;
-            } else {
+            if (!fallbackToStrict()) {
                 result.error = {ExportErrorCode::ResourceLimitExceeded,
                                 "enriched node count exceeds maxNodes"};
                 return result;
@@ -1113,10 +1341,7 @@ CompressionResult GCodeOptimalCompressor::compress(
             std::string msg;
             const bool ok = solveStrict(nodes, groups, enriched, msg);
             if (ctx.exceeded || !ok) {
-                if (haveStrict) {
-                    primitives = std::move(strictPrimitives);
-                    usedFallback = true;
-                } else {
+                if (!fallbackToStrict()) {
                     result.error = {ctx.exceeded
                                         ? ExportErrorCode::ResourceLimitExceeded
                                         : ExportErrorCode::NoFeasiblePrimitive,
@@ -1201,10 +1426,7 @@ CompressionResult GCodeOptimalCompressor::compress(
             // strict node list and solve result; never emit a partial chain.
             nodes = strictNodes;
             groups = strictGroups;
-            if (haveStrict) {
-                primitives = std::move(strictPrimitives);
-                usedFallback = true;
-            } else {
+            if (!fallbackToStrict()) {
                 result.error = {ExportErrorCode::ResourceLimitExceeded,
                                 "continuous enrichment exceeded "
                                 "continuousMaxInsertedNodes and no strict "
@@ -1213,10 +1435,14 @@ CompressionResult GCodeOptimalCompressor::compress(
             }
         }
     } else {
+        const bool strictOk = solveStrict(nodes, groups, primitives, failMsg);
+        if (ctx.exceeded) {
+            result.error = {ExportErrorCode::ResourceLimitExceeded,
+                            "candidate evaluation limit exceeded"};
+            return result;
+        }
         if (!strictOk) {
-            result.error = {ctx.exceeded ? ExportErrorCode::ResourceLimitExceeded
-                                         : ExportErrorCode::NoFeasiblePrimitive,
-                            failMsg};
+            result.error = {ExportErrorCode::NoFeasiblePrimitive, failMsg};
             return result;
         }
     }
@@ -1274,9 +1500,28 @@ CompressionResult GCodeOptimalCompressor::compress(
     stats.optimizationTimeSeconds =
         std::chrono::duration<double>(endTime - startTime).count();
 
+    // The span window retracts exactness whenever it actually bound a
+    // candidate: group sizes are measured in the final node set.
+    bool spanWindowBound = false;
+    if (options_.maxPrimitiveSpanNodes > 0) {
+        for (const Group& g : groups) {
+            if (g.end - g.start > options_.maxPrimitiveSpanNodes) {
+                spanWindowBound = true;
+                break;
+            }
+        }
+    }
+
     // Optimality reporting (§10.5 / §10.6 / §15.3).
     if (options_.optimalityMode == OptimalityMode::PieceVertexOptimal) {
-        if (options_.primitiveSet == PrimitiveSet::LinesOnly) {
+        if (spanWindowBound) {
+            stats.exactOptimalWithinDeclaredModel = false;
+            stats.optimalityExplanation =
+                "span window maxPrimitiveSpanNodes=" +
+                std::to_string(options_.maxPrimitiveSpanNodes) +
+                " bound at least one semantic group; result is optimal "
+                "only within windowed candidates";
+        } else if (options_.primitiveSet == PrimitiveSet::LinesOnly) {
             stats.exactOptimalWithinDeclaredModel = true;
             stats.optimalityExplanation =
                 "exact minimum among line primitives whose joints are input "

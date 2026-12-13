@@ -148,6 +148,20 @@ struct CompressionOptions {
     // so results must be identical either way; this toggle exists so tests
     // can verify that invariant directly.
     bool disableReachPruning = false;
+
+    // Hard cap on primitive span measured in nodes: candidates (i,k) with
+    // k - i > maxPrimitiveSpanNodes are never evaluated, bounding the
+    // per-group dynamic program to O(M * maxPrimitiveSpanNodes) candidate
+    // pairs instead of O(M^2). This is what makes large inputs tractable:
+    // without it a few hundred nodes per semantic group cost tens of
+    // minutes in certified fits. The default is generous — measured in
+    // nodes, not millimetres, so dense tessellation still merges usefully
+    // — and optimal primitives in curved/zigzag regions are 1-2 nodes
+    // long anyway, while long collinear runs are single pieces after
+    // recompression. 0 disables the cap (exact within the declared model
+    // but potentially quadratic). When the cap binds, strict mode's
+    // exact-optimality claim is retracted in the statistics.
+    std::size_t maxPrimitiveSpanNodes = 32;
 };
 
 /** @brief Compression statistics, populated on success. */
@@ -155,6 +169,8 @@ struct CompressionStats {
     std::size_t inputPieces = 0;
     std::size_t inputNodes = 0;             // normalized strict/input boundary nodes
     std::size_t continuousInsertedNodes = 0; // additional interior nodes in fast mode
+    std::size_t coverabilitySplitPieces = 0; // pieces needing interior subdivision
+    std::size_t coverabilityInsertedNodes = 0; // interior nodes inserted for coverability
     std::size_t semanticGroups = 0;
     std::size_t candidateEvaluations = 0;
     std::size_t lineCandidateEvaluations = 0;
