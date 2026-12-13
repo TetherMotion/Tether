@@ -140,6 +140,21 @@ add_tether_example(gcode_path_compare
 add_tether_example(gcode_motion_export
     LIBRARIES tether_motion_planner tether_export tether_motion_geometry tether_gcode tether_common)
 
+# --- G-code geometry/velocity comparison example ---
+# Compares two G-code files independently of their segmentation: ordered
+# traversal matching for the toolpath distance plus a feed-rate comparison at
+# corresponding positions. All logic lives in gcode_compare_core so the tests
+# can link it directly (see tests/examples/).
+add_executable(gcode_compare
+    gcode_compare.cpp
+    gcode_compare_core.cpp)
+set(TETHER_EXAMPLE_TARGETS ${TETHER_EXAMPLE_TARGETS} gcode_compare PARENT_SCOPE)
+target_link_libraries(gcode_compare PRIVATE
+    tether_motion_planner tether_motion_geometry tether_gcode tether_common)
+target_include_directories(gcode_compare PRIVATE
+    ${PROJECT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_features(gcode_compare PRIVATE cxx_std_20)
+
 # --- WSS Velocity/Acceleration Plot Example ---
 # Parses a G-code file, runs the Pareto time-energy optimal velocity planner,
 # and exports velocity and acceleration curves as SVG plots from the WSS arcs.

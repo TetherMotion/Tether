@@ -1722,6 +1722,37 @@ endif()
 # CompliantRobotController) lives in the sibling TetherRobotControl
 # repository which depends on tether_kinematics.
 
+# =============================================================================
+# Example-tool tests (currently the gcode_compare geometry/velocity core)
+#
+# Decision recorded here because the plan left it open: no generic
+# "examples tests" executable existed, so this creates a dedicated
+# `tether_examples_tests` binary that links the example's comparison core
+# directly (no process spawning).
+# =============================================================================
+tether_add_test_executable(tether_examples_tests
+    examples/GCodeCompareTests.cpp
+    ${CMAKE_SOURCE_DIR}/examples/gcode_compare_core.cpp
+)
+target_include_directories(tether_examples_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/examples
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include/tether
+)
+target_link_libraries(tether_examples_tests PRIVATE
+    tether_motion_planner
+    tether_motion_geometry
+    tether_gcode
+    tether_common
+    GTest::gtest
+    GTest::gtest_main
+)
+gtest_discover_tests(tether_examples_tests
+    TEST_PREFIX examples.
+    PROPERTIES TIMEOUT ${TETHER_TEST_TIMEOUT_30}
+)
+
 # Build all configured test executables with `make tests` (or `ninja tests` / `cmake --build . --target tests`)
 get_property(TETHER_ALL_TEST_TARGETS GLOBAL PROPERTY TETHER_ALL_TEST_TARGETS)
 add_custom_target(tests DEPENDS ${TETHER_ALL_TEST_TARGETS})
