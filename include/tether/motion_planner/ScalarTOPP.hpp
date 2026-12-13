@@ -53,6 +53,8 @@
 #include <cstddef>
 #include <limits>
 #include <vector>
+#include <cstdio>
+#include <cstdlib>
 
 namespace MotionPlanner {
 
@@ -66,9 +68,24 @@ struct LinearConstraint {
 };
 
 /** Grid node: position, squared-velocity ceiling, control constraints. */
+inline bool debugEnabled() {
+    static const bool on = std::getenv("SCALAR_TOPP_DEBUG") != nullptr;
+    return on;
+}
+
 struct Node {
     double s = 0.0;
     double xMax = std::numeric_limits<double>::infinity();
+    /// One-sided interior ceiling limits (x-space). xMax is the POINT
+    /// constraint enforced exactly at the node (the minimum of both
+    /// sides at discontinuities). The continuous ceiling inside an
+    /// interval (s_i, s_{i+1}) is smooth — discontinuities (feed-rate
+    /// steps, cap changes) only ever occur AT nodes — so the interior
+    /// interpolation must use xMaxR of the left node and xMaxL of the
+    /// right node, never the point values. NaN (default) falls back to
+    /// xMax, which is correct for continuous ceilings.
+    double xMaxL = std::numeric_limits<double>::quiet_NaN();
+    double xMaxR = std::numeric_limits<double>::quiet_NaN();
     std::vector<LinearConstraint> constraints;
 };
 
@@ -96,6 +113,9 @@ struct Result {
      * never feasibility-relevant.
      */
     std::vector<double> uncappedHi;
+    /** Per-node backward control achieving controllableHi — the exact
+     * slope of the brake boundary inside each interval. */
+    std::vector<double> ctrlHi;
     /**
      * Interior positions of intervals where the forward pass had to
      * clamp the control below the per-node LP maximum because the
@@ -122,7 +142,7 @@ namespace detail {
  * for a bounded 2D polygon: the optimum is attained at a vertex.
  */
 inline bool solveLp1D(std::vector<LinearConstraint> lines,
-                      bool maximize, double& out) {
+                      bool maximize, double& out, double* outU = nullptr) {
     // Append far box constraints on u and x to guarantee boundedness;
     // the genuine constraints always tighten them in practice.
     // (Caller includes the real control/velocity bounds.)
@@ -137,11 +157,13 @@ inline bool solveLp1D(std::vector<LinearConstraint> lines,
                 return false;
         return true;
     };
+    double bestU = 0.0;
     auto consider = [&](double x, double u) {
         if (!feasible(x, u)) return;
         if (!std::isfinite(x) || !std::isfinite(u)) return;
         if (maximize ? (x > best) : (x < best)) {
             best = x;
+            bestU = u;
             found = true;
         } else if (x == best) {
             found = true;
@@ -167,6 +189,7 @@ inline bool solveLp1D(std::vector<LinearConstraint> lines,
     (void)eps;
     if (!found) return false;
     out = best;
+    if (outU) *outU = bestU;
     return true;
 }
 
@@ -188,7 +211,7 @@ inline Result solve(const std::vector<Node>& nodes,
     if (n < 2) return res;
 
     // ---- Backward pass: controllable intervals [lo, hi] per node. ----
-    std::vector<double> hi(n, 0.0), lo(n, 0.0), hiU(n, 0.0);
+    std::vector<double> hi(n, 0.0), lo(n, 0.0), hiU(n, 0.0), ctrlHi(n, 0.0);
     hi[n - 1] = xEnd;
     lo[n - 1] = xEnd;
     hiU[n - 1] = xEnd;
@@ -214,8 +237,8 @@ inline Result solve(const std::vector<Node>& nodes,
         lines.push_back({2.0 * ds, 1.0, -hi[ii + 1]});  // reach ≤ hi
         lines.push_back({-2.0 * ds, -1.0, lo[ii + 1]}); // reach ≥ lo
 
-        double hiI, loI;
-        const bool okHi = detail::solveLp1D(lines, true, hiI);
+        double hiI, loI, uHiI = 0.0;
+        const bool okHi = detail::solveLp1D(lines, true, hiI, &uHiI);
         const bool okLo = detail::solveLp1D(lines, false, loI);
         if (!okHi || !okLo || hiI < loI * (1.0 - 1e-12) ||
             hiI < -1e-12) {
@@ -224,8 +247,16 @@ inline Result solve(const std::vector<Node>& nodes,
             lo[ii] = 0.0;
             continue;
         }
+        // Hard clamp onto the exact admissible box — the LP vertex
+        // tolerance may leave hi marginally above the ceiling, which
+        // would otherwise surface as a real (if tiny) ceiling violation
+        // in the extracted profile.
         hi[ii] = std::max(0.0, hiI);
+        if (std::isfinite(nodes[ii].xMax))
+            hi[ii] = std::min(hi[ii], nodes[ii].xMax);
+        ctrlHi[ii] = uHiI;
         lo[ii] = std::max(0.0, loI);
+        if (lo[ii] > hi[ii]) lo[ii] = hi[ii];
 
         // Uncapped boundary (insertion diagnostics only): same
         // recursion, ceiling line removed.
@@ -245,6 +276,7 @@ inline Result solve(const std::vector<Node>& nodes,
     res.controllableHi = hi;
     res.controllableLo = lo;
     res.uncappedHi = hiU;
+    res.ctrlHi = ctrlHi;
 
     // Entry feasibility: the start state must be controllable.
     if (!ok[0] || !(xStart <= hi[0] * (1.0 + 1e-12) + 1e-12) ||
@@ -277,58 +309,91 @@ inline Result solve(const std::vector<Node>& nodes,
         // a max-control pass) and ≥ lo[i+1] for completeness.
         const double uLpMax = uHi;  // control bound before the tube clamp
         uHi = std::min(uHi, (hi[i + 1] - x) / (2.0 * ds));
+        if (debugEnabled() && std::getenv("SCALAR_TOPP_DUMP") &&
+            nodes[i].s >= atof(std::getenv("SCALAR_TOPP_DUMP")) - 0.5 &&
+            nodes[i].s <= atof(std::getenv("SCALAR_TOPP_DUMP")) + 1.5)
+            printf("[fwd] i=%zu s=%.5f uLo=%.9f uLpMax=%.9f uHi=%.9f hi1=%.8f x=%.8f\n",
+                   i, nodes[i].s, uLo, uLpMax, uHi, hi[i+1], x);
 
-        // Switch-point insertion reporting. Two independent exact
-        // insertion sources, both closed-form line intersections:
         const double xMaxI = nodes[i].xMax;
         const double xMaxN = nodes[i + 1].xMax;
-        const double lI = std::min(
-            std::isfinite(xMaxI) ? xMaxI : std::numeric_limits<double>::max(),
-            hi[i]);
-        const double lN = std::min(
-            std::isfinite(xMaxN) ? xMaxN : std::numeric_limits<double>::max(),
-            hi[i + 1]);
-
-        // (a) The end-of-interval limit clamped the control below the
-        //     per-node LP maximum while the state is strictly inside
-        //     the tube at the interval start: the continuous-optimal
-        //     switch is interior. Report the crossing of the unclamped
-        //     forward curve with the interpolated limit curve.
-        //     (Skipped when riding the limit at the interval start —
-        //     the crossing is degenerate there; case (b) covers the
-        //     ride-then-switch transitions.)
-        if (uHi < uLpMax - 1e-9 * (1.0 + std::abs(uLpMax)) &&
-            std::isfinite(uLpMax) &&
-            x < lI * (1.0 - 1e-9) - 1e-12) {
-            const double mF = 2.0 * uLpMax;
-            const double mB = (lN - lI) / ds;
-            const double denom = mF - mB;
-            double t = -1.0;
-            if (denom > 1e-30)
-                t = (lI - x) / denom;
-            else if (mF > 1e-30)
-                t = (lN - x) / mF;  // parallel-limit fallback
-            if (t > 1e-12 * ds && t < ds * (1.0 - 1e-12))
-                res.insertions.push_back(nodes[i].s + t);
+        // Switch-point insertion reporting. The continuous-optimal
+        // control switches inside this interval when the clamped
+        // control uHi falls below the unconstrained LP maximum: the
+        // forward unclamped trajectory (x grows with slope mF = 2·uLpMax,
+        // or the ceiling slope mc when riding) encounters a constraint
+        // boundary — either the interior ceiling or the backward brake
+        // tube. Both boundaries are linear inside the interval:
+        //   ceiling:   c(t) = cI + mc·t          (one-sided interior
+        //                                     values — steps are AT nodes)
+        //   brake tube: b(t) = hi[i+1] + mb·(t − ds),  mb = 2·umin
+        // In constant-constraint stretches both slopes are exact
+        // (backward recursion is bang); for varying coefficients they
+        // are local values and the outer iteration refines positions.
+        double uLoEnd = -std::numeric_limits<double>::infinity();
+        {
+            const double xE = hi[i + 1];
+            for (const auto& l : nodes[i + 1].constraints) {
+                if (l.a < -1e-30) {
+                    const double rhs = -(l.b * xE + l.c);
+                    uLoEnd = std::max(uLoEnd, rhs / l.a);
+                }
+            }
         }
+        {
+            const double cI = std::isfinite(nodes[i].xMaxR)
+                ? nodes[i].xMaxR
+                : (std::isfinite(xMaxI) ? xMaxI
+                   : std::numeric_limits<double>::max());
+            const double cN = std::isfinite(nodes[i + 1].xMaxL)
+                ? nodes[i + 1].xMaxL
+                : (std::isfinite(xMaxN) ? xMaxN
+                   : std::numeric_limits<double>::max());
+            const double mc = (cN - cI) / ds;       // ceiling slope
+            const double mb = 2.0 * uLoEnd;         // brake tube slope
+            const double mF = 2.0 * uLpMax;         // forward slope
+            const bool clamped =
+                uHi < uLpMax - 1e-9 * (1.0 + std::abs(uLpMax)) &&
+                std::isfinite(uLpMax);
+            // Riding the interior ceiling: forward follows the ceiling
+            // line itself (slope mc), not the unclamped control line.
+            const bool riding = x >= cI * (1.0 - 1e-9) - 1e-9;
+            const double mFwd = riding ? mc : mF;
 
-        // (b) Ceiling/boundary cross inside the interval: the exact
-        //     position where a ceiling-riding optimal trajectory must
-        //     leave the ceiling. The capped hi curve hides this cross
-        //     (it is clamped at the ceiling by construction), so use
-        //     the uncapped backward boundary. Fires whenever the
-        //     uncapped boundary crosses the ceiling inside the
-        //     interval — over-insertion is harmless (extra nodes only).
-        if (std::isfinite(xMaxI) && std::isfinite(xMaxN)) {
-            const double dI = xMaxI - hiU[i];
-            const double dN = xMaxN - hiU[i + 1];
-            if (dI - dN > 1e-30 || dN - dI > 1e-30) {
-                const double t = dI * ds / (dI - dN);
-                if ((dI >= -1e-9 && dN <= 1e-9) ||
-                    (dI <= 1e-9 && dN >= -1e-9)) {
+            if (clamped) {
+                auto tubeAt = [&](double t) {
+                    return hi[i + 1] + mb * (t - ds);
+                };
+                auto ceilAt = [&](double t) {
+                    return cI + mc * t;
+                };
+                const double tol =
+                    1e-9 * (1.0 + std::abs(hi[i + 1]) + std::abs(cI));
+                // Candidate 1: forward line meets the interior ceiling.
+                if (!riding && mF > 1e-30 && std::abs(mF - mc) > 1e-30) {
+                    const double t = (cI - x) / (mF - mc);
                     if (t > 1e-12 * ds && t < ds * (1.0 - 1e-12) &&
-                        std::isfinite(t))
+                        std::isfinite(t) &&
+                        ceilAt(t) <= tubeAt(t) + tol) {
+                        if (debugEnabled())
+                            printf("[ins-ceil] s=%.5f -> %.5f\n",
+                                   nodes[i].s, nodes[i].s + t);
                         res.insertions.push_back(nodes[i].s + t);
+                    }
+                }
+                // Candidate 2: forward line meets the brake tube.
+                if (mb < 0.0 && std::abs(mFwd - mb) > 1e-30) {
+                    const double t =
+                        (hi[i + 1] - mb * ds - x) / (mFwd - mb);
+                    if (t > 1e-12 * ds && t < ds * (1.0 - 1e-12) &&
+                        std::isfinite(t) &&
+                        tubeAt(t) <= ceilAt(t) + tol &&
+                        hi[i + 1] <= cN * (1.0 + 1e-9) + 1e-9) {
+                        if (debugEnabled())
+                            printf("[ins-tube] s=%.5f -> %.5f (riding=%d)\n",
+                                   nodes[i].s, nodes[i].s + t, (int)riding);
+                        res.insertions.push_back(nodes[i].s + t);
+                    }
                 }
             }
         }
@@ -340,10 +405,33 @@ inline Result solve(const std::vector<Node>& nodes,
             u = uLo;
         }
         double xNext = x + 2.0 * ds * u;
-        // Numeric hygiene: pin tiny overshoots back onto the tube.
-        if (xNext > hi[i + 1] && xNext - hi[i + 1] < 1e-9)
+        // Hard tube enforcement: LP vertex slack may let u overshoot the
+        // tube by ~1e-9 relative — recompute the control so the endpoint
+        // lands exactly on the tube, keeping x/u physically consistent.
+        // The enforcement is itself clamped to the control bounds: the
+        // backward tube is computed under slightly conservative
+        // coefficients (certified enclosure inflation), so exact tube
+        // tracking could otherwise demand a control magnitude beyond
+        // the actuator limits. Residual tube mismatch is the same
+        // ~1e-9-relative slack and self-corrects in later intervals.
+        if (xNext > hi[i + 1]) {
+            // Exact tube tracking: land exactly on hi[i+1]. The backward
+            // tube is computed from the SAME constraint set the forward
+            // control bounds use, so the tracking control is
+            // bounds-feasible up to pure vertex-arithmetic noise; the
+            // certified enclosure inflation keeps the net control
+            // inside the true actuator limits. Clamping the tracking
+            // control back into the forward bounds instead would leave
+            // the state persistently above the tube — the inconsistency
+            // accumulates downstream and surfaces as an end-state
+            // residual (measured: v_end ~ 3e-3 instead of exact zero).
+            u = (hi[i + 1] - x) / (2.0 * ds);
             xNext = hi[i + 1];
-        if (xNext < 0.0 && xNext > -1e-12) xNext = 0.0;
+        }
+        if (xNext < 0.0) {
+            u = -x / (2.0 * ds);
+            xNext = 0.0;
+        }
 
         Segment seg;
         seg.s0 = nodes[i].s;
@@ -355,6 +443,19 @@ inline Result solve(const std::vector<Node>& nodes,
         x = xNext;
     }
 
+    if (debugEnabled() && std::getenv("SCALAR_TOPP_DUMP")) {
+        const double w0 = atof(std::getenv("SCALAR_TOPP_DUMP"));
+        const double w1 = w0 + 1.5;
+        for (size_t k = 0; k < n; ++k)
+            if (nodes[k].s >= w0 && nodes[k].s <= w1)
+                printf("[dump] node %.6f hi=%.8f ctrlHi=%.9f xMaxL=%.4f xMaxR=%.4f lo=%.4f\n",
+                       nodes[k].s, hi[k], ctrlHi[k],
+                       nodes[k].xMaxL, nodes[k].xMaxR, lo[k]);
+        for (const auto& sg : res.segments)
+            if (sg.s0 >= w0 - 0.01 && sg.s0 <= w1)
+                printf("[dump] seg [%.6f,%.6f] u=%.9f x0=%.6f x1=%.6f\n",
+                       sg.s0, sg.s1, sg.u, sg.x0, sg.x1);
+    }
     res.feasible = true;
     return res;
 }

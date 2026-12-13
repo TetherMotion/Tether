@@ -613,3 +613,261 @@ TEST(ExactScalarToppra, F2_StartVelocityAboveCeilingHandled) {
         });
     }
 }
+
+// ============================================================================
+// G: certified interior coupling enforcement (CouplingEnclosure)
+// ============================================================================
+
+TEST(ExactScalarToppra, G1_SemicircleInteriorCouplingRespected) {
+    // Semicircle radius 20, axis acceleration limit 500 (binding), high
+    // path acceleration. The axis coupling |T_d·u + κ_d·x| ≤ 500 must
+    // hold at EVERY interior point, not just grid nodes — this is what
+    // the certified interval enforcement buys. (Pre-certification the
+    // interior violation on this exact scenario was ~178 mm/s².)
+    auto path = makeSemicircle(20.0);
+    ASSERT_GT(path.numSegments(), 0u);
+    auto limits = baseLimits(1000.0);
+    limits.axis.maxAcceleration[0] = 500.0;
+    limits.axis.maxAcceleration[1] = 500.0;
+    BasicTOPPRA<2, double> profiler(limits);
+    auto profile = profiler.computeProfile(path, 100.0, 0.0, 0.0, 200);
+    ASSERT_TRUE(profile);
+    const double L = profile->totalLength();
+    auto& inner = path.inner();
+    double worst = 0.0;
+    for (int k = 0; k <= 4000; ++k) {
+        const double s = L * k / 4000.0;
+        const auto d = inner.evaluate(s, 2);
+        const double v = profile->velocityAt(s);
+        const double a = profile->accelerationAt(s);
+        for (int ax = 0; ax < 2; ++ax) {
+            const double g =
+                d.tangent[ax] * a + d.curvature[ax] * v * v;
+            worst = std::max(worst, std::abs(g));
+        }
+    }
+    EXPECT_LE(worst, 500.0 * (1.0 + 1e-5))
+        << "interior coupling violation " << worst - 500.0;
+}
+
+TEST(ExactScalarToppra, G2_SemicircleCouplingIsTightNotOverconservative) {
+    // Certification must not price the interior so conservatively that
+    // the profile crawls: somewhere along the arc the coupling must be
+    // nearly active (within 15% of the axis limit). Otherwise the
+    // enclosure is too loose to be useful.
+    auto path = makeSemicircle(20.0);
+    ASSERT_GT(path.numSegments(), 0u);
+    auto limits = baseLimits(1000.0);
+    limits.axis.maxAcceleration[0] = 500.0;
+    limits.axis.maxAcceleration[1] = 500.0;
+    BasicTOPPRA<2, double> profiler(limits);
+    auto profile = profiler.computeProfile(path, 100.0, 0.0, 0.0, 200);
+    ASSERT_TRUE(profile);
+    const double L = profile->totalLength();
+    auto& inner = path.inner();
+    double worst = 0.0;
+    for (int k = 0; k <= 4000; ++k) {
+        const double s = L * k / 4000.0;
+        const auto d = inner.evaluate(s, 2);
+        const double v = profile->velocityAt(s);
+        const double a = profile->accelerationAt(s);
+        for (int ax = 0; ax < 2; ++ax) {
+            const double g =
+                d.tangent[ax] * a + d.curvature[ax] * v * v;
+            worst = std::max(worst, std::abs(g));
+        }
+    }
+    EXPECT_GT(worst, 500.0 * 0.85)
+        << "coupling never near-active — enclosure over-conservative, got "
+        << worst;
+}
+
+TEST(ExactScalarToppra, G3_LineKeepsExactClosedFormWithEnclosures) {
+    // Lines have κ ≡ 0 exactly and constant T: enclosure constraints must
+    // degenerate to the pointwise form, preserving the exact closed-form
+    // bang-coast-bang time.
+    auto path = makeLine(100.0);
+    BasicTOPPRA<2, double> profiler(baseLimits());
+    auto profile = profiler.computeProfile(path, 50.0, 0.0, 0.0, 400);
+    ASSERT_TRUE(profile);
+    EXPECT_NEAR(profile->totalTime(), 2.5, 2.5 * kRelTol)
+        << "line time must stay exact with enclosure constraints";
+}
+
+// ============================================================================
+// H: regressions and differential invariants
+// ============================================================================
+
+TEST(ExactScalarToppra, H1_DenseSubMmPiecesWithCorners) {
+    // Kissen regression shape: many sub-mm pieces with real micro-corners
+    // (small alternating angles), so the adapter computes genuine low
+    // corner stamps at dense spacing. Hard invariants: every stamp
+    // respected, time monotone, no NaN — the failure mode of the legacy
+    // snap-space emitter on dense geometry.
+    MotionSegmentList segments;
+    double x = 0.0, y = 0.0;
+    Vec<2, double> prev{x, y};
+    const int nPieces = 40;
+    for (int k = 0; k < nPieces; ++k) {
+        x += 0.7;
+        y = (k % 2 == 0) ? 0.05 : 0.0;  // micro-zigzag -> real corners
+        Vec<2, double> nxt{x, y};
+        segments.append(MotionSegment::linear(prev, nxt, 100.0));
+        prev = nxt;
+    }
+    PathBuilderAdapter<2, double> builder;
+    tether::motion::BlendSpec spec;
+    spec.mode = tether::motion::PathMode::ExactPath;
+    spec.tolerance = 0.0;
+    auto result = builder.build(segments, spec);
+    ASSERT_TRUE(result.success);
+    auto& path = result.path;
+    ASSERT_EQ(path.numSegments(), static_cast<size_t>(nPieces));
+    path.computeCornerVelocities(0.1, 500.0);
+    const auto& corners = path.cornerVelocities();
+    BasicTOPPRA<2, double> profiler(baseLimits());
+    auto profile = profiler.computeProfile(path, 60.0, 0.0, 0.0, 500);
+    ASSERT_TRUE(profile);
+    ASSERT_GT(profile->totalTime(), 0.0);
+    // Every finite stamp respected at its junction position.
+    double acc = 0.0;
+    int nChecked = 0;
+    for (int k = 0; k + 1 < nPieces; ++k) {
+        acc += static_cast<double>(path.segments()[k].arcLength);
+        if (k + 1 < static_cast<int>(corners.size()) &&
+            std::isfinite(corners[k + 1])) {
+            const double v = profile->velocityAt(acc);
+            EXPECT_LE(v, corners[k + 1] * (1.0 + 1e-4) + 1e-6)
+                << "stamp violated at junction " << k + 1
+                << ": v=" << v << " stamp=" << corners[k + 1];
+            ++nChecked;
+        }
+    }
+    EXPECT_GT(nChecked, 10) << "test requires real finite stamps";
+    forEachSample(*profile, 2000, [&](double s) {
+        EXPECT_LE(profile->velocityAt(s), 60.0 * (1.0 + 1e-6));
+        EXPECT_FALSE(std::isnan(profile->timeAt(s)));
+    });
+}
+
+TEST(ExactScalarToppra, H2_CurvatureSignChangeInvariantsHold) {
+    // S-shaped path: two arcs of opposite sign. No closed form, but the
+    // hard invariants must hold densely: envelope, boundary velocities,
+    // monotone time, finite values.
+    MotionSegmentList segments;
+    segments.append(MotionSegment::arcCCW(
+        Vec<2, double>{0.0, 0.0}, Vec<2, double>{10.0, 10.0},
+        Vec<2, double>{5.0, 0.0}, 100.0));
+    segments.append(MotionSegment::arcCW(
+        Vec<2, double>{10.0, 10.0}, Vec<2, double>{20.0, 0.0},
+        Vec<2, double>{15.0, 10.0}, 100.0));
+    PathBuilderAdapter<2, double> builder;
+    tether::motion::BlendSpec spec;
+    spec.mode = tether::motion::PathMode::ExactPath;
+    spec.tolerance = 0.0;
+    auto result = builder.build(segments, spec);
+    ASSERT_TRUE(result.success);
+    BasicTOPPRA<2, double> profiler(baseLimits());
+    auto profile = profiler.computeProfile(result.path, 80.0, 0.0, 0.0, 300);
+    ASSERT_TRUE(profile);
+    double prevT = -1e-12;
+    bool finite = true;
+    forEachSample(*profile, 2000, [&](double s) {
+        const double v = profile->velocityAt(s);
+        const double t = profile->timeAt(s);
+        if (std::isnan(v) || std::isnan(t)) finite = false;
+        EXPECT_LE(v, 80.0 * (1.0 + 1e-6)) << "feed cap violated at s=" << s;
+        EXPECT_GE(t, prevT - 1e-9) << "time not monotone at s=" << s;
+        prevT = t;
+    });
+    EXPECT_TRUE(finite);
+    EXPECT_NEAR(profile->velocityAt(0.0), 0.0, 1e-6);
+    EXPECT_NEAR(profile->velocityAt(profile->totalLength()), 0.0, 1e-6);
+}
+
+TEST(ExactScalarToppra, H3_DifferentialAgainstDenseGridReference) {
+    // Differential invariant: the exact solution (with switch-point
+    // insertion) must never be SLOWER than any feasible discrete
+    // reference on the same constraints — here a dense uniform-grid
+    // scalar_topp solve serves as the reference feasible solution.
+    // Random piecewise lines with random stamps.
+    std::mt19937 rng(42);
+    std::uniform_real_distribution<double> lenDist(2.0, 15.0);
+    std::uniform_real_distribution<double> stampDist(8.0, 35.0);
+    for (int trial = 0; trial < 8; ++trial) {
+        std::vector<double> bp;
+        double acc = 0.0;
+        const int nPieces = 3 + (trial % 3);
+        for (int k = 0; k < nPieces; ++k) {
+            acc += lenDist(rng);
+            bp.push_back(acc);
+        }
+        auto path = makePiecewiseLine(bp);
+        std::vector<double> feeds(nPieces,
+                                  std::numeric_limits<double>::infinity());
+        for (int k = 0; k < nPieces; ++k) feeds[k] = stampDist(rng);
+        path.setSegmentVelocityLimits(feeds);
+
+        BasicTOPPRA<2, double> profiler(baseLimits());
+        auto profile = profiler.computeProfile(path, 50.0, 0.0, 0.0, 300);
+        ASSERT_TRUE(profile) << "trial " << trial;
+
+        // Independent reference: dense-grid scalar_topp solve. The grid
+        // is aligned EXACTLY with the feed-step breakpoints (plus dense
+        // refinement) — a uniform grid would round the step positions
+        // and let the reference cheat into the constrained piece.
+        const double L = bp.back();
+        std::vector<double> refPos;
+        for (int i = 0; i <= 2000; ++i) refPos.push_back(L * i / 2000.0);
+        refPos.insert(refPos.end(), bp.begin(), bp.end());
+        refPos.push_back(0.0);
+        refPos.push_back(L);
+        std::sort(refPos.begin(), refPos.end());
+        refPos.erase(std::unique(refPos.begin(), refPos.end(),
+                                 [](double a, double b) {
+                                     return b - a < 1e-12;
+                                 }),
+                     refPos.end());
+        std::vector<scalar_topp::Node> nodes;
+        for (double s : refPos) {
+            scalar_topp::Node nd;
+            nd.s = s;
+            double cap = 50.0;
+            // per-segment feeds: piece k spans (bp[k-1], bp[k]] — at an
+            // exact breakpoint the FASTER adjacent piece governs (the
+            // step constrains the interior, not the point).
+            double sprev = 0.0;
+            for (int k = 0; k < nPieces; ++k) {
+                const double send = bp[k];
+                if (s < send - 1e-12 ||
+                    (s <= send + 1e-12 && k == nPieces - 1)) {
+                    cap = std::min(cap, feeds[k]);
+                    break;
+                }
+                if (s <= send + 1e-12) {
+                    // exactly at interior breakpoint: min of neighbors
+                    cap = std::min({cap, feeds[k], feeds[k + 1]});
+                    break;
+                }
+                sprev = send;
+            }
+            (void)sprev;
+            nd.xMax = cap * cap;
+            nd.constraints.push_back({1.0, 0.0, -100.0});
+            nd.constraints.push_back({-1.0, 0.0, -100.0});
+            nodes.push_back(nd);
+        }
+        auto ref = scalar_topp::solve(nodes, 0.0, 0.0);
+        ASSERT_TRUE(ref.feasible) << "trial " << trial;
+        double refT = 0.0;
+        for (const auto& sg : ref.segments) {
+            const double v0 = std::sqrt(std::max(0.0, sg.x0));
+            const double v1 = std::sqrt(std::max(0.0, sg.x1));
+            const double ds = sg.s1 - sg.s0;
+            if (v0 + v1 > 1e-12) refT += 2.0 * ds / (v0 + v1);
+        }
+        EXPECT_LE(profile->totalTime(), refT * (1.0 + 1e-6))
+            << "trial " << trial << ": exact solution slower than a "
+               "feasible discrete reference — optimality broken";
+    }
+}

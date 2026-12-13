@@ -44,6 +44,7 @@
 #include "PathAdapter.hpp"
 #include "ScalarTOPP.hpp"
 #include "analytical/ExactEnvelope.hpp"
+#include "analytical/CouplingEnclosure.hpp"
 #include <vector>
 #include <array>
 #include <algorithm>
@@ -211,7 +212,9 @@ public:
             if (s > epsS && s < L - epsS) pos.push_back(s);
         std::sort(pos.begin(), pos.end());
 
-        // Junction arc positions (exact piece boundaries) for stamps.
+        // Junction arc positions (exact piece boundaries): needed both
+        // for stamps AND as grid positions — enclosure intervals must
+        // never straddle a piece boundary.
         std::vector<double> junctionS;
         {
             double acc = 0.0;
@@ -221,6 +224,7 @@ public:
                 junctionS.push_back(acc);
             }
         }
+        pos.insert(pos.end(), junctionS.begin(), junctionS.end());
 
         // Dedupe positions (prefer exact ordering; merge within epsS).
         std::vector<double> grid;
@@ -278,6 +282,41 @@ public:
             return std::numeric_limits<double>::infinity();
         };
 
+        // Cumulative piece start positions (piece = adapter segment).
+        std::vector<double> pieceStart;
+        {
+            double acc = 0.0;
+            for (const auto& sg : path.segments()) {
+                pieceStart.push_back(acc);
+                acc += static_cast<double>(sg.arcLength);
+            }
+        }
+        const auto pieceStartAt = [&](size_t pi) {
+            return pi < pieceStart.size() ? pieceStart[pi] : 0.0;
+        };
+
+        // Certified coupling enclosures per interval, cached per piece.
+        // PieceCouplingEnclosure construction (Bernstein forms) is
+        // per-piece; intervals never straddle pieces because junction
+        // positions are grid nodes.
+        std::vector<std::optional<analytical::PieceCouplingEnclosure>> encCache(
+            inner.numPieces());
+        const auto enclosureAt = [&](double s0, double s1) {
+            const double mid = 0.5 * (s0 + s1);
+            const auto loc = inner.locate(std::clamp(mid, 0.0, L));
+            const size_t pi = loc.piece;
+            if (!encCache[pi])
+                encCache[pi].emplace(inner.piece(pi));
+            bool exact = true;
+            const double local0 =
+                std::clamp(s0 - pieceStartAt(pi), 0.0, inner.piece(pi).length());
+            const double local1 =
+                std::clamp(s1 - pieceStartAt(pi), 0.0, inner.piece(pi).length());
+            auto r = encCache[pi]->enclose(local0, local1, exact);
+            (void)exact;
+            return r;
+        };
+
         const auto buildNodes = [&](const std::vector<double>& positions) {
         std::vector<scalar_topp::Node> nodes(positions.size());
         for (size_t i = 0; i < positions.size(); ++i) {
@@ -285,14 +324,27 @@ public:
             auto& node = nodes[i];
             node.s = s;
 
-            // Envelope terms at s.
-            double env = capGlobal;
-            const size_t segIdx = path.segmentIndexAtArcLength(
-                static_cast<T>(s));
-            if (path.hasPerSegmentVelocityLimits() &&
-                segIdx < path.segmentMaxVelocities().size()) {
-                env = std::min(env,
-                    path.segmentMaxVelocities()[segIdx]);
+            // Continuous envelope terms at s (cap global, centripetal,
+            // axis velocity) — these vary smoothly, no discontinuities.
+            double envCont = capGlobal;
+            // One-sided interior feed caps: at a feed-step node the
+            // step is exactly AT the point — the interior ceiling left
+            // and right of it differs. The point constraint is the
+            // tighter of both (velocity is continuous, so the left
+            // piece's cap binds up to and including the breakpoint).
+            double capL = std::numeric_limits<double>::infinity();
+            double capR = std::numeric_limits<double>::infinity();
+            if (path.hasPerSegmentVelocityLimits()) {
+                const auto& caps = path.segmentMaxVelocities();
+                const auto capAtSide = [&](double sq) {
+                    const size_t idx = path.segmentIndexAtArcLength(
+                        static_cast<T>(std::clamp(sq, 0.0, L)));
+                    return idx < caps.size()
+                        ? static_cast<double>(caps[idx])
+                        : std::numeric_limits<double>::infinity();
+                };
+                capL = capAtSide(s - epsS);
+                capR = capAtSide(s + epsS);
             }
 
             tether::motion::ArcDerivatives derivs;
@@ -302,19 +354,31 @@ public:
                 haveDerivs = true;
                 const double kappa = derivs.curvature.norm();
                 if (kappa > 1e-12 && aCent > 0.0)
-                    env = std::min(env, std::sqrt(aCent / kappa));
+                    envCont = std::min(envCont, std::sqrt(aCent / kappa));
                 for (size_t d = 0; d < Dim && d < derivs.tangent.dim();
                      ++d) {
                     const double ti = std::abs(derivs.tangent[
                         static_cast<int>(d)]);
                     if (ti > 1e-12) {
-                        env = std::min(env,
+                        envCont = std::min(envCont,
                             static_cast<double>(
                                 limits_.axis.maxVelocity[
                                     static_cast<int>(d)]) / ti);
                     }
                 }
             }
+            // Interior one-sided ceilings (velocity space): continuous
+            // terms plus the one-sided feed cap. Set whenever the cap
+            // steps at this node; NaN fallback covers continuous nodes.
+            if (capL != capR) {
+                node.xMaxL = std::min(envCont, capL);
+                node.xMaxR = std::min(envCont, capR);
+                node.xMaxL *= node.xMaxL;
+                node.xMaxR *= node.xMaxR;
+            }
+
+            // Point constraint: tighter of both sides plus stamps.
+            double env = std::min({envCont, capL, capR});
             // Corner stamps are point constraints — exact at junctions.
             env = std::min(env, stampAt(s));
 
@@ -334,7 +398,38 @@ public:
                 static_cast<double>(limits_.path.maxPathAcceleration);
             node.constraints.push_back({1.0, 0.0, -amax});
             node.constraints.push_back({-1.0, 0.0, -amax});
-            if (haveDerivs) {
+
+            // Per-axis coupling with certified INTERVAL enclosures:
+            // for s in [s_i, s_{i+1}], x(s) = x_i + 2uσ, σ ∈ [0, ds],
+            //   g(s) = u·(T(s) + 2σκ(s)) + x_i·κ(s).
+            // With T ∈ [tlo,thi], κ ∈ [klo,khi] (certified), the exact
+            // robust counterpart over the coefficient box is the corner
+            // set (x ≥ 0 always, so b-extremes are one-sided):
+            //   u·Alo + x·khi ≤ amax,  u·Ahi + x·khi ≤ amax
+            //   −u·Alo − x·klo ≤ amax, −u·Ahi − x·klo ≤ amax
+            // with Alo = tlo + min(0, 2·ds·klo),
+            //      Ahi = thi + max(0, 2·ds·khi).
+            if (haveDerivs && i + 1 < positions.size()) {
+                const double ds = positions[i + 1] - s;
+                const auto enc = enclosureAt(s, positions[i + 1]);
+                for (size_t d = 0; d < Dim && d < enc.size(); ++d) {
+                    const double ad = static_cast<double>(
+                        limits_.axis.maxAcceleration[static_cast<int>(d)]);
+                    if (!(ad > 0.0) || !std::isfinite(ad)) continue;
+                    const auto& r = enc[d];
+                    if (!std::isfinite(r.klo) || !std::isfinite(r.khi))
+                        continue;  // degenerate — coupling inoperative
+                    const double aLo =
+                        r.tlo + std::min(0.0, 2.0 * ds * r.klo);
+                    const double aHi =
+                        r.thi + std::max(0.0, 2.0 * ds * r.khi);
+                    node.constraints.push_back({aLo, r.khi, -ad});
+                    node.constraints.push_back({aHi, r.khi, -ad});
+                    node.constraints.push_back({-aLo, -r.klo, -ad});
+                    node.constraints.push_back({-aHi, -r.klo, -ad});
+                }
+            } else if (haveDerivs) {
+                // Terminal node: no outgoing interval — pointwise.
                 for (size_t d = 0; d < Dim && d < derivs.tangent.dim();
                      ++d) {
                     const double Td = derivs.tangent[static_cast<int>(d)];
@@ -342,7 +437,6 @@ public:
                     const double ad = static_cast<double>(
                         limits_.axis.maxAcceleration[static_cast<int>(d)]);
                     if (!(ad > 0.0) || !std::isfinite(ad)) continue;
-                    // |T_d·u + κ_d·x| ≤ amax_d
                     node.constraints.push_back({Td, Kd, -ad});
                     node.constraints.push_back({-Td, -Kd, -ad});
                 }
