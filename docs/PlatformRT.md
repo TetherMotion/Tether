@@ -21,6 +21,38 @@ debug jitter.
 | `PosixSocket.hpp` | Socket helpers |
 | `EspCompat.hpp` | ESP32/embedded shims |
 
+## Lock-free utilities (`tether/utils`)
+
+The cyclic path also leans on a set of allocation-free, lock-free
+helpers in `include/tether/utils/`:
+
+| Header | Purpose |
+|---|---|
+| `SPSCRing.hpp` | `SPSCRing<T, N>` — single-producer/single-consumer ring for cyclic data handoff |
+| `SPSCByteRing.hpp` | Byte-oriented variant used by IO streaming |
+| `SeqLockBuffer.hpp` | `SeqLockBuffer<T>` — seqlock for atomic multi-word reads (writer updates, readers retry) |
+| `SpinBarrier.hpp` | `SpinBarrier` — sense-reversing barrier for cyclic thread rendezvous |
+| `RtHistogram.hpp` | `RtHistogram` — fixed-bucket latency histogram; `record(ns)` on the hot path, `Snapshot` off it |
+| `FaultInterlock.hpp` | `FaultInterlock` — multi-member fault voting/inhibit for redundant axes |
+| `SignalHandler.hpp` | `SignalHandler` — SIGINT/SIGTERM → `stop_requested()` for clean shutdown |
+| `Crc.hpp` | `crc16`/`crc32` helpers |
+| `StateChangeLogger.hpp`, `StreamPrint.hpp`, `ByteUtils.hpp`, `EventSource.hpp`, `FramedChild.hpp`, `FramePump.hpp`, `PDO.hpp`, `ColoredBitsetFormatter.hpp` | Logging/formatting/framing helpers |
+
+```cpp
+// SPSC handoff between IO thread and cyclic thread:
+SPSCRing<CyclicFrame, 64> ring;
+ring.produce([&](CyclicFrame& slot){ slot = next_frame; });  // producer
+ring.drain([&](const CyclicFrame& slot){ apply(slot); }, 8); // consumer
+
+// Latency histogram on the cyclic path:
+RtHistogram hist;
+hist.record(cycle_ns);            // hot path — no allocation
+auto snap = hist.snapshot();      // off the hot path
+```
+
+These are the building blocks behind `CyclicLatencyDiagnosis` and
+the IO streaming path — see [IO Protocol Streaming](IOProtocolStreaming.md).
+
 ## Real-time memory: `RtMemory.hpp`
 
 The cyclic path must not page fault. The typical setup:

@@ -16,6 +16,7 @@ Welcome to the Tether library documentation. Tether is a modular C++ library for
    EtherCATStack
    CiAProfiles
    BeckhoffTerminals
+   Axia80Sensor
    PlatformRT
    SlaveEmulation
    EXTRACT_ESI
@@ -71,6 +72,7 @@ Welcome to the Tether library documentation. Tether is a modular C++ library for
    LiveTune
    SnapSpaceVelocityProfiler
    KINEMATIC_MODELS
+   CommonInterfaces
    motion/Architecture
    motion/GeometryFoundations
    motion/BlendingAlgorithm

@@ -198,6 +198,48 @@ clear faults via the standard controlword reset bit). Synapticon has
 the standard 0x60xx/0x23xx/0x37xx parameters through `CoEManager` —
 useful for applying the same tuning profile across vendors.
 
+## ETG.5000 modular devices (`include/tether/etg5000/`)
+
+ETG.5000.1 is the EtherCAT Technology Group profile for **modular
+devices with hot-swappable I/O modules** — the slave-side counterpart
+of the terminal model in [Beckhoff Terminals](BeckhoffTerminals.md),
+but for third-party modular blocks. `ETG5000ModularDevice.hpp`
+provides `ETG5000::ModularDevice`, bound to a slave's `CoEManager`:
+
+```cpp
+ETG5000::ModularDevice dev(coe_manager);
+dev.initialize();
+
+// Declare the expected module set (slot, type, vendor/product IDs):
+dev.setExpectedConfiguration({
+    { /*slot*/ 0, ETG5000::ModuleType::DigitalInput,  vendor, product},
+    { /*slot*/ 1, ETG5000::ModuleType::AnalogInput,   vendor, product,
+      /*optional=*/false, /*allow_compatible=*/true },
+});
+dev.scanModules();            // detect what's actually plugged in
+dev.validateConfiguration();  // missing/mismatched/extra slots
+
+// Cyclic side — feed TxPDO bytes in, take RxPDO bytes out:
+dev.processTxPDO(rx_bytes, rx_len);
+size_t n = dev.prepareRxPDO(tx_buf, sizeof(tx_buf));
+
+// Per-slot data (runs over the module's process image):
+dev.readModuleInput(slot, buf, len);
+dev.writeModuleOutput(slot, buf, len);
+```
+
+Hot-swap and diagnostics surface through `DeviceState`/`ModuleState`
+(statusword bits like `ConfigMismatch`, `ModuleError`, `HotSwapEvent`)
+and callbacks: `setModuleEventCallback` (insert/remove/operational),
+`setConfigChangeCallback`, `setDiagnosticCallback`,
+`setErrorCallback`. `enableModule(slot)`, `resetModuleErrors`,
+`resetModuleToDefaults` cover recovery.
+
+`ETG5000Defs.hpp` holds the object-dictionary layout (index ranges
+0xF000–0xF05F for module config/identity/diagnostics/process data/
+parameters) — read it when integrating a device whose module layout
+differs from the assumptions baked into `ModularDevice`.
+
 ## Caveats
 
 - **Cyclic exchange must be running before `enableDrive()`.** The
