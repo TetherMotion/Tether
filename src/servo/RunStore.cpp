@@ -578,6 +578,12 @@ void RunStore::flushPendingLocked() {
         auto hp = impl_->hdrPath(id);
         uint64_t rows = e.flushedRows;
         if (!e.pending.empty()) {
+            // Self-heal a .bin that ensureBinFile failed to create at
+            // createRun (its result is ignored there): safe only while
+            // no rows have been flushed — recreating later would drop
+            // already-flushed rows.
+            if (e.flushedRows == 0 && !fs::exists(bp))
+                ensureBinFile(bp);
             if (!appendRows(bp, e.pending.data(), e.pending.size(), rows))
                 continue;  // disk error — retry next interval
             e.flushedRows = rows;
@@ -650,6 +656,8 @@ void RunStore::sealRun(uint64_t runId, MetricsResult metrics,
     auto hp = impl_->hdrPath(runId);
     uint64_t rows = e.flushedRows;
     if (!e.pending.empty()) {
+        if (e.flushedRows == 0 && !fs::exists(bp))
+            ensureBinFile(bp);
         if (appendRows(bp, e.pending.data(), e.pending.size(), rows)) {
             e.flushedRows = rows;
             e.pending.clear();
@@ -751,13 +759,26 @@ bool RunStore::exportSamples(uint64_t runId, size_t offset, size_t maxRows,
 
     auto bp = impl_->binPath(runId);
     std::ifstream f(bp, std::ios::binary);
-    if (!f) return false;
-    BinHeader bh{};
-    f.read(reinterpret_cast<char*>(&bh), sizeof bh);
-    if (!f || std::memcmp(bh.magic, kBinMagic, 8) != 0 ||
-        bh.version != kBinVersion)
-        return false;
-    uint64_t rows = bh.rowCount;
+    uint64_t rows = 0;
+    bool binOk = false;
+    if (f) {
+        BinHeader bh{};
+        f.read(reinterpret_cast<char*>(&bh), sizeof bh);
+        if (f && std::memcmp(bh.magic, kBinMagic, 8) == 0 &&
+            bh.version == kBinVersion) {
+            rows = bh.rowCount;
+            binOk = true;
+        }
+    }
+    if (!binOk) {
+        // A missing/unreadable .bin only loses data once rows have been
+        // flushed; with flushedRows == 0 every sample still lives in
+        // pending, so export can proceed without the file. (createRun
+        // ignores ensureBinFile's result — a transient failure there
+        // must not wedge exports for the run's whole lifetime.)
+        if (it->second.flushedRows != 0) return false;
+        rows = 0;
+    }
     // Include pending (unflushed) rows in the logical row count.
     uint64_t pending = it->second.pending.size();
     totalRows = size_t(rows + pending);

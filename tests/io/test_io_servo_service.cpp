@@ -255,8 +255,11 @@ struct ServoFixture {
         if (client) client->close();
         if (session) session->requestStop();
         if (sessionThread.joinable()) sessionThread.join();
-        // service/store/rig/drive destruct here; RunStore dtor flushes and
-        // stops its writer thread before an owned temp dir is removed.
+        // Tear down service/store before removing the data dir: members
+        // destruct after this body, so without the resets RunStore's
+        // writer thread and final flush would run against deleted files.
+        service.reset();
+        store.reset();
         // Caller-provided dirs (restart test) are left for the test to manage.
         if (ownsDataDir && !dataDir.empty()) {
             std::error_code ec;

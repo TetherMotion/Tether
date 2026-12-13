@@ -193,6 +193,58 @@ TEST(RunStore, PinExemptsFromRetention) {
     fs::remove_all(dir);
 }
 
+TEST(RunStore, ExportServesPendingWhenBinMissingBeforeFlush) {
+    auto dir = makeTempDir("nobin_pending");
+    servo::RunStore store(dir);
+    store.setWriterIntervalMs(60000);  // keep all rows pending
+    uint64_t id = store.createRun(makeHeader());
+    for (int i = 0; i < 10; ++i) store.appendSample(id, makeSample(i));
+
+    // Simulate ensureBinFile having failed at createRun: nothing was
+    // ever flushed, so export must still serve the pending rows.
+    fs::remove(dir / "servo-runs" /
+               ("run-" + std::to_string(id) + ".bin"));
+
+    std::vector<servo::RunSample> out;
+    size_t total = 0;
+    ASSERT_TRUE(store.exportSamples(id, 0, 100, out, total));
+    EXPECT_EQ(total, 10u);
+    ASSERT_EQ(out.size(), 10u);
+    EXPECT_DOUBLE_EQ(out[3].tauSec, 3e-6);
+
+    // sealRun self-heals the missing .bin (flushedRows was still 0).
+    store.sealRun(id, servo::MetricsResult{}, servo::ExecEndState::Completed,
+                  "done");
+    EXPECT_TRUE(fs::exists(dir / "servo-runs" /
+                           ("run-" + std::to_string(id) + ".bin")));
+    out.clear();
+    total = 0;
+    ASSERT_TRUE(store.exportSamples(id, 0, 100, out, total));
+    EXPECT_EQ(total, 10u);
+    EXPECT_EQ(out.size(), 10u);
+
+    fs::remove_all(dir);
+}
+
+TEST(RunStore, ExportFailsWhenFlushedBinMissing) {
+    auto dir = makeTempDir("nobin_flushed");
+    servo::RunStore store(dir);
+    uint64_t id = store.createRun(makeHeader());
+    for (int i = 0; i < 10; ++i) store.appendSample(id, makeSample(i));
+    store.sealRun(id, servo::MetricsResult{}, servo::ExecEndState::Completed,
+                  "done");
+
+    // Rows are durable in .bin — deleting it is genuine data loss and
+    // export must fail rather than silently drop the flushed rows.
+    fs::remove(dir / "servo-runs" /
+               ("run-" + std::to_string(id) + ".bin"));
+    std::vector<servo::RunSample> out;
+    size_t total = 0;
+    EXPECT_FALSE(store.exportSamples(id, 0, 100, out, total));
+
+    fs::remove_all(dir);
+}
+
 TEST(RunStore, RemoveDeletesFiles) {
     auto dir = makeTempDir("remove");
     servo::RunStore store(dir);
