@@ -7,6 +7,8 @@
 
 #include "tether/motion_planner/geometry/NurbsCurve.hpp"
 
+#include <Eigen/Dense>
+
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -529,19 +531,133 @@ double NurbsCurve::quadrature(double a, double b, double tol) const {
     return quadratureRecursive(a, b, tol, 0);
 }
 
+// ============================================================================
+// Circular-arc fast path
+// ============================================================================
+
+void NurbsCurve::ensureCircularArc() const {
+    if (circArcState_ != 0) return;
+    circArcState_ = -1;
+
+    // Structural gate: single-span degree-2 with symmetric end weights —
+    // exactly the NurbsCurve::fromArc() representation. Anything else
+    // keeps the general quadrature/Newton arc-length machinery.
+    if (degree_ != 2 || dim_ < 2 || controlPoints_.size() != 3 ||
+        weights_.size() != 3 || knots_.size() != 6 ||
+        weights_[0] != weights_[2]) {
+        return;
+    }
+    const double u0 = knotMin();
+    const double u1 = knotMax();
+    if (!(u1 > u0) || knots_[0] != u0 || knots_[1] != u0 ||
+        knots_[2] != u0 || knots_[3] != u1 || knots_[4] != u1 ||
+        knots_[5] != u1) {
+        return;
+    }
+
+    const int d = static_cast<int>(dim_);
+    using Vec = Eigen::Matrix<double, Eigen::Dynamic, 1>;
+    const RVec& P0 = controlPoints_[0];
+    const RVec& P2 = controlPoints_[2];
+    const RVec M = evaluate(0.5 * (u0 + u1));
+
+    Vec p0(d), p2(d), pm(d);
+    for (int i = 0; i < d; ++i) {
+        p0[i] = P0.unchecked(i);
+        p2[i] = P2.unchecked(i);
+        pm[i] = M.unchecked(i);
+    }
+
+    // Circumcenter of (P0, M, P2): O = P0 + x·a + y·b with a = M−P0,
+    // b = P2−P0 solving the 2×2 Gram system
+    //   [a·a a·b; a·b b·b]·[x;y] = ½·[a·a; b·b].
+    const Vec a = pm - p0;
+    const Vec b = p2 - p0;
+    const double aa = a.squaredNorm();
+    const double bb = b.squaredNorm();
+    const double ab = a.dot(b);
+    const double det = aa * bb - ab * ab;
+    if (!(det > 1e-24 * aa * bb)) return; // (numerically) collinear
+    const double x = bb * (aa - ab) / (2.0 * det);
+    const double y = aa * (bb - ab) / (2.0 * det);
+    const Vec O = p0 + x * a + y * b;
+
+    // In-plane orthonormal frame: axis1 radial at the start point,
+    // axis2 toward the mid-arc side (absorbs the sweep sign, so the
+    // stored sweep is always positive).
+    Vec e1 = p0 - O;
+    const double e1n = e1.norm();
+    if (!(e1n > 0.0) || !std::isfinite(e1n)) return;
+    e1 /= e1n;
+    const Vec m = pm - O;
+    Vec mPerp = m - m.dot(e1) * e1;
+    const double mPerpN = mPerp.norm();
+    if (!(mPerpN > 0.0) || !std::isfinite(mPerpN)) return;
+    const Vec e2 = mPerp / mPerpN;
+    const double radius = e1n;
+
+    auto angleOf = [&](const Vec& X) {
+        const Vec d = X - O;
+        return std::atan2(d.dot(e2), d.dot(e1));
+    };
+    const double aMid = angleOf(pm); // > 0 by construction of e2
+    const double sweep = angleOf(p2); // principal value, expect 2·aMid
+    if (!(aMid > 0.0) || !(sweep > 0.0) || sweep >= 3.0 ||
+        std::abs(sweep - 2.0 * aMid) > 1e-9) {
+        return;
+    }
+
+    // Verify circularity and the closed-form angle map
+    //   tan((θ(t) − aMid)/2) = (2t − 1)·tan(sweep/4),  t = (u−u0)/(u1−u0)
+    // at interior parameters — rejects near-circular non-arcs and any
+    // parameterization the half-angle map does not describe.
+    const double k = std::tan(0.25 * sweep);
+    const double tolR = 1e-9 * std::max(radius, 1.0);
+    const double tolT = 1e-8;
+    for (double t : {0.19, 0.37, 0.61, 0.83}) {
+        const RVec X = evaluate(u0 + t * (u1 - u0));
+        Vec Xe(d);
+        for (int i = 0; i < d; ++i) Xe[i] = X.unchecked(i);
+        if (std::abs((Xe - O).norm() - radius) > tolR) return;
+        const double th = angleOf(Xe);
+        if (std::abs(std::tan(0.5 * (th - aMid)) - (2.0 * t - 1.0) * k) >
+            tolT) {
+            return;
+        }
+    }
+
+    CircArcParams c;
+    c.radius = radius;
+    c.halfSweep = 0.5 * sweep;
+    c.tanQuarter = k;
+    c.uMin = u0;
+    c.uMax = u1;
+    circArc_ = c;
+    circArcState_ = 1;
+}
+
+// ============================================================================
+// Arc length
+// ============================================================================
+
 double NurbsCurve::length() const {
     if (cachedLength_ >= 0.0) return cachedLength_;
     double result;
     if (isPolyline()) {
         result = polylineArcLengthTo(knotMax()); // exact, no quadrature
     } else {
-        // Tolerance relative to the control-polygon scale.
-        double scale = 0.0;
-        for (std::size_t i = 1; i < controlPoints_.size(); ++i) {
-            scale += controlPoints_[i].distanceTo(controlPoints_[i - 1]);
+        ensureCircularArc();
+        if (circArcState_ == 1) {
+            result = circArc_.radius * 2.0 * circArc_.halfSweep;
+        } else {
+            // Tolerance relative to the control-polygon scale.
+            double scale = 0.0;
+            for (std::size_t i = 1; i < controlPoints_.size(); ++i) {
+                scale += controlPoints_[i].distanceTo(controlPoints_[i - 1]);
+            }
+            const double tol = 1e-11 * std::max(scale, 1.0);
+            result = quadrature(knotMin(), knotMax(), tol);
         }
-        const double tol = 1e-11 * std::max(scale, 1.0);
-        result = quadrature(knotMin(), knotMax(), tol);
     }
     cachedLength_ = result;
     return result;
@@ -586,6 +702,18 @@ double NurbsCurve::arcLengthTo(double u) const {
     if (u >= knotMax()) return length();
     if (isPolyline()) return polylineArcLengthTo(u);
 
+    // Closed form for detected circular arcs: the tangent half-angle is
+    // linear in the Bézier parameter, so θ(t) = aMid + 2·atan((2t−1)·k)
+    // and s = r·θ.
+    ensureCircularArc();
+    if (circArcState_ == 1) {
+        const CircArcParams& c = circArc_;
+        const double t = (u - c.uMin) / (c.uMax - c.uMin);
+        const double theta =
+            c.halfSweep + 2.0 * std::atan((2.0 * t - 1.0) * c.tanQuarter);
+        return c.radius * theta;
+    }
+
     // LUT acceleration: integrate only the residual sub-interval
     // instead of the full [knotMin, u] range.
     ensureArcLengthLut();
@@ -604,6 +732,19 @@ double NurbsCurve::invertLength(double s) const {
     if (s <= 0.0) return knotMin();
     if (s >= L) return knotMax();
     if (isPolyline()) return polylineInvertLength(s);
+
+    // Closed-form inverse for detected circular arcs:
+    // θ* = s/r, then t = ½·(1 + tan((θ*−aMid)/2)/tan(sweep/4)).
+    ensureCircularArc();
+    if (circArcState_ == 1) {
+        const CircArcParams& c = circArc_;
+        const double theta = s / c.radius;
+        const double t = std::clamp(
+            0.5 * (1.0 +
+                   std::tan(0.5 * (theta - c.halfSweep)) / c.tanQuarter),
+            0.0, 1.0);
+        return c.uMin + t * (c.uMax - c.uMin);
+    }
 
     // Newton–Raphson on f(u) = arcLengthTo(u) − s, f'(u) = |C'(u)| > 0,
     // bracketed by bisection (monotone, eq. (G.26)).
