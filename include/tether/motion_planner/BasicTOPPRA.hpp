@@ -45,6 +45,8 @@
 #include "ScalarTOPP.hpp"
 #include "analytical/ExactEnvelope.hpp"
 #include "analytical/CouplingEnclosure.hpp"
+#include <chrono>
+#include <cstdio>
 #include <vector>
 #include <array>
 #include <algorithm>
@@ -194,10 +196,20 @@ public:
         const double L = static_cast<double>(path.totalLength());
         if (!(L > 0.0)) return std::make_unique<SampledVelocityProfile>();
 
+        const bool dbgTiming = std::getenv("TOPPRA_TIMING") != nullptr;
+        const auto tstart = std::chrono::steady_clock::now();
+        const auto lap = [&](const char* what) {
+            if (dbgTiming)
+                std::fprintf(stderr, "[topra-time] %-24s %.2fs\n", what,
+                    std::chrono::duration<double>(
+                        std::chrono::steady_clock::now() - tstart).count());
+        };
+
         // ---- 1. Certified envelope analysis: grid positions. --------
         const auto envRes =
             analytical::ExactEnvelope<Dim, T>().analyze(
                 path, limits_, feedRate, 0.0, L);
+        lap("envelope");
 
         const double epsS = 1e-9 * L + 1e-12;
         std::vector<double> pos;
@@ -242,13 +254,32 @@ public:
         grid.front() = 0.0;
         grid.back() = L;
 
-        // Uniform refinement of wide intervals (coupling accuracy).
+        // Adaptive refinement of wide intervals. The per-interval
+        // coupling constraints are certified by Bernstein enclosure, so
+        // refinement is NOT a correctness requirement — it only reduces
+        // conservatism where coefficients actually vary across an
+        // interval. On straight pieces the coefficients are exactly
+        // constant: refinement there is pure cost, and at production
+        // scale (multi-kilometer toolpaths) uniform refinement would
+        // multiply the node count beyond reach. Criterion: refine only
+        // intervals whose piece carries significant curvature.
         {
+            const auto& innerRef = path.inner();
             std::vector<double> refined;
             refined.reserve(grid.size());
             for (size_t i = 0; i + 1 < grid.size(); ++i) {
                 refined.push_back(grid[i]);
                 const double w = grid[i + 1] - grid[i];
+                if (w <= maxGridInterval_) continue;
+                // Curvature probe at the interval midpoint: lines are
+                // exactly zero, curves trigger refinement.
+                double kappa = 0.0;
+                if (innerRef.numPieces() > 0) {
+                    const double mid = 0.5 * (grid[i] + grid[i + 1]);
+                    kappa = innerRef.evaluate(
+                        std::clamp(mid, 0.0, L), 2).curvature.norm();
+                }
+                if (kappa < 1e-9) continue;  // straight — coefficients constant
                 const int nSub = static_cast<int>(
                     std::ceil(w / maxGridInterval_));
                 for (int k = 1; k < nSub; ++k)
@@ -258,6 +289,9 @@ public:
             grid = std::move(refined);
         }
 
+        if (dbgTiming)
+            std::fprintf(stderr, "[topra-time] grid nodes = %zu\n", grid.size());
+        lap("grid");
         // ---- 2. Envelope/geometry evaluation per node. --------------
         const auto& inner = path.inner();
         const double capGlobal = std::min(
@@ -368,13 +402,17 @@ public:
                 }
             }
             // Interior one-sided ceilings (velocity space): continuous
-            // terms plus the one-sided feed cap. Set whenever the cap
-            // steps at this node; NaN fallback covers continuous nodes.
-            if (capL != capR) {
-                node.xMaxL = std::min(envCont, capL);
-                node.xMaxR = std::min(envCont, capR);
-                node.xMaxL *= node.xMaxL;
-                node.xMaxR *= node.xMaxR;
+            // terms plus the one-sided feed cap. These are ALWAYS the
+            // continuous envelope — never the point constraint. Stamps,
+            // dwells and rest endpoints constrain the velocity AT the
+            // node only; the interior ceiling line that the insertion
+            // detection interpolates must not collapse toward them, or
+            // no switch position near a hard node ever validates.
+            {
+                const double contL = std::min(envCont, capL);
+                const double contR = std::min(envCont, capR);
+                node.xMaxL = contL * contL;
+                node.xMaxR = contR * contR;
             }
 
             // Point constraint: tighter of both sides plus stamps.
@@ -480,14 +518,67 @@ public:
 
         scalar_topp::Result result;
         {
-            constexpr int kMaxInsertionIters = 12;
-            const double minSep = 1e-11 * L + 1e-13;
+            // Insertion iteration. Positions computed against the exact
+            // node tube are exact for piecewise-constant constraint
+            // structure; for varying coefficients (curved pieces) they
+            // are refined iteratively. Empirically the entire attainable
+            // time gain materializes in the first pass — later iterations
+            // chase floating-point noise: positions re-fire near
+            // existing nodes because clamped-interval detection cannot
+            // distinguish a true switch from quantization residue. Since
+            // positional error costs time only to second order, the
+            // physically meaningful convergence criterion is the total
+            // time improvement, not positional stagnation.
+            // Budget: sparse grids need several genuine fixed-point
+            // rounds (an accel→ceiling switch must exist before the
+            // cruise→brake switch behind it becomes detectable); dense
+            // grids terminate on the time criterion long before this.
+            constexpr int kMaxInsertionIters = 8;
+            // Positions closer than this to an existing node are
+            // duplicates. The scale is physical: a micron of switch
+            // position error costs time only to second order (below
+            // nanoseconds at print speeds), while the floating-point
+            // noise floor of the crossing computation — cancellation
+            // against x-magnitudes up to v² ~ 1e4–1e5 — re-fires
+            // positions well under it.
+            const double minSep = std::max(1e-11 * L, 1e-3) + 1e-13;
+            double prevTotalTime = std::numeric_limits<double>::infinity();
+            auto totalTimeOf = [](const scalar_topp::Result& r) {
+                double tSum = 0.0;
+                for (const auto& sg : r.segments) {
+                    const double v0 = std::sqrt(std::max(sg.x0, 0.0));
+                    const double v1 = std::sqrt(std::max(sg.x1, 0.0));
+                    if (v0 + v1 > 1e-12)
+                        tSum += 2.0 * (sg.s1 - sg.s0) / (v0 + v1);
+                }
+                return tSum;
+            };
             for (int iter = 0;; ++iter) {
                 auto nodes = buildNodes(grid);
+                lap("  buildNodes");
                 result = solveLenient(nodes);
+                lap("  solve");
+                const double totalTime = totalTimeOf(result);
+                if (dbgTiming)
+                    std::fprintf(stderr,
+                        "[topra-time] iter %d: insertions=%zu T=%.6f\n",
+                        iter, result.insertions.size(), totalTime);
+                // Physically meaningful convergence: sub-millisecond
+                // print-time gains are noise — positional error costs
+                // time only to second order. Exact cases terminate on
+                // empty insertions before this ever engages.
+                const double improvement = prevTotalTime - totalTime;
+                // Noise-floor scaling: positional noise grows with the
+                // x-magnitudes and node count, so the stopping
+                // improvement scales with total time; the absolute
+                // floor keeps small cases strict.
+                const double timeTol = std::max(1e-6 * totalTime, 1e-3);
+                const bool converged =
+                    iter > 0 && improvement >= 0.0 && improvement < timeTol;
                 if (!result.feasible || result.insertions.empty() ||
-                    iter >= kMaxInsertionIters)
+                    converged || iter >= kMaxInsertionIters)
                     break;
+                prevTotalTime = totalTime;
                 // Merge insertion positions into the grid.
                 std::vector<double> merged;
                 merged.reserve(grid.size() + result.insertions.size());

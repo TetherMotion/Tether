@@ -382,7 +382,16 @@ inline Result solve(const std::vector<Node>& nodes,
                     }
                 }
                 // Candidate 2: forward line meets the brake tube.
-                if (mb < 0.0 && std::abs(mFwd - mb) > 1e-30) {
+                // Skip when the state already rides the tube: the switch
+                // happened upstream — the lines then intersect at t = 0
+                // and fp noise would project phantom crossings into the
+                // interval interior, refining fractally forever.
+                const double tube0 = hi[i + 1] - mb * ds;  // tubeAt(0)
+                const double rideTol =
+                    1e-9 * (1.0 + std::abs(x) + std::abs(tube0));
+                const bool ridingTube =
+                    mb < 0.0 && tube0 - x >= 0.0 && tube0 - x < rideTol;
+                if (mb < 0.0 && !ridingTube && std::abs(mFwd - mb) > 1e-30) {
                     const double t =
                         (hi[i + 1] - mb * ds - x) / (mFwd - mb);
                     if (t > 1e-12 * ds && t < ds * (1.0 - 1e-12) &&

@@ -197,6 +197,52 @@ public:
     explicit PieceCouplingEnclosure(const tether::motion::NurbsCurve& piece)
         : piece_(piece) {
         dim_ = piece.dim();
+        // Straight-line fast path: a degree-1 curve whose control points
+        // are collinear has exactly constant tangent and zero curvature
+        // — the enclosure is a point set, invariant over intervals, so
+        // the per-query Bernstein machinery never runs. Scanline-heavy
+        // production paths are overwhelmingly straight pieces.
+        if (piece.isPolyline() && dim_ > 0) {
+            const auto& cps = piece.controlPoints();
+            if (cps.size() >= 2) {
+                const auto& c0 = cps.front();
+                const auto& cN = cps.back();
+                double dirLen2 = 0.0;
+                for (std::size_t d = 0; d < dim_; ++d) {
+                    const double dd = cN.unchecked(d) - c0.unchecked(d);
+                    dirLen2 += dd * dd;
+                }
+                if (dirLen2 > 0.0) {
+                    const double inv = 1.0 / std::sqrt(dirLen2);
+                    bool collinear = true;
+                    for (std::size_t i = 1;
+                         i + 1 < cps.size() && collinear; ++i) {
+                        // Cross-product magnitude of the interior point's
+                        // deviation from the chord — must vanish.
+                        double dev2 = 0.0, along = 0.0;
+                        for (std::size_t d = 0; d < dim_; ++d) {
+                            const double rel =
+                                cps[i].unchecked(d) - c0.unchecked(d);
+                            const double dir =
+                                (cN.unchecked(d) - c0.unchecked(d)) * inv;
+                            dev2 += rel * rel;
+                            along += rel * dir;
+                        }
+                        dev2 -= along * along;
+                        const double scale = 1e-24 * dirLen2 + 1e-30;
+                        if (!(dev2 <= scale)) collinear = false;
+                    }
+                    if (collinear) {
+                        straight_ = true;
+                        straightT_.assign(dim_, 0.0);
+                        for (std::size_t d = 0; d < dim_; ++d)
+                            straightT_[d] =
+                                (cN.unchecked(d) - c0.unchecked(d)) * inv;
+                        return;
+                    }
+                }
+            }
+        }
         spans_ = piece.bezierDecompose();
         forms_.reserve(spans_.size());
         for (const auto& sp : spans_)
@@ -211,6 +257,12 @@ public:
     std::vector<AxisCoeffRange> enclose(double s0, double s1,
                                         bool& exact) const {
         exact = true;
+        if (straight_) {
+            std::vector<AxisCoeffRange> out(dim_);
+            for (std::size_t ax = 0; ax < dim_; ++ax)
+                out[ax] = {straightT_[ax], straightT_[ax], 0.0, 0.0};
+            return out;
+        }
         const double len = piece_.length();
         s0 = std::clamp(s0, 0.0, len);
         s1 = std::clamp(s1, 0.0, len);
@@ -344,6 +396,8 @@ public:
 private:
     const tether::motion::NurbsCurve& piece_;
     std::size_t dim_ = 0;
+    bool straight_ = false;
+    std::vector<double> straightT_;
     std::vector<tether::motion::NurbsCurve> spans_;
     std::vector<enclosure_detail::SpanForms> forms_;
 };
