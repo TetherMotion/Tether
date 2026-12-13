@@ -345,6 +345,7 @@ set(MOTION_PLANNER_INTEGRATION_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/ExactEnvelopeTest.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/ExactScalarToppraTest.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/SnapSpaceContractTest.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/SnapBrakingOracleTest.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/DiagTest.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/VelocityProfileTest.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/RoundedSquareGCodeTest.cpp"
