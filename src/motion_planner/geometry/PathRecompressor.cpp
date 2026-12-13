@@ -34,28 +34,15 @@ RecompressResult recompressPiecewiseNurbs(
     const std::vector<std::size_t>& hardBreakPieces) {
     using namespace tether::motion::recompress;
 
-    PipelineConfig pc;
-    pc.maxThreads = 1;  // legacy path stays sequential — bit-exact regression
-    pc.boundaries = {
-        std::make_shared<DegreeBoundary>(),
-        std::make_shared<DiscontinuityBoundary>(cfg.tolerance * 0.1),
-        std::make_shared<CornerAngleBoundary>(cfg.cornerAngleDeg),
-    };
-    pc.hardBreakPieces = hardBreakPieces;
-
-    PassConfig pass;
-    pass.name = "bspline-legacy";
-    pass.tolerance = cfg.tolerance;
-    pass.fitterChain = {
-        std::make_shared<CollinearCollapseFitter>(),
-        std::make_shared<LeastSquaresBSplineFitter>(
-            BSplineFitConfig{cfg.degree, cfg.maxControlPoints, 0}),
-    };
-    pass.refine = RefinePolicy{cfg.maxSplitDepth, cfg.minRunPieces};
-    pc.passes = {pass};
-
-    RecompressionPipeline pipeline;
-    PipelineResult pr = pipeline.run(src, pc);
+    // The facade now delegates to the standard slicer pipeline: self-
+    // segmenting circular arcs first, collinear collapse second. The legacy
+    // single-pass B-spline chain is obsolete for two reasons: no downstream
+    // consumer can execute B-splines (Klipper), and the self-segmenting
+    // collinear fitter — which always succeeds — would swallow every curve
+    // into small lines before the B-spline fitter ever ran. Sequential
+    // execution is kept so the regression surface stays deterministic.
+    PipelineResult pr = recompressSlicerPath(src, cfg.tolerance,
+                                             hardBreakPieces, 1);
 
     RecompressResult result(std::move(pr.path));
     result.sourceMap.reserve(pr.sourceMap.size());

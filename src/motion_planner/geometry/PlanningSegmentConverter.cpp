@@ -126,22 +126,16 @@ recompress::PipelineResult runRecompressionPipeline(
 {
     using namespace recompress;
 
-    PipelineConfig cfg;
-    cfg.maxThreads = opts.maxThreads;
-    cfg.boundaries = {
-        std::make_shared<DegreeBoundary>(),
-        std::make_shared<DiscontinuityBoundary>(opts.tolerance * 0.1),
-        std::make_shared<CornerAngleBoundary>(opts.cornerAngleDeg),
-    };
-    cfg.hardBreakPieces = hardBreaks;
-
-    PassConfig collinear;
-    collinear.name = "collinear";
-    collinear.tolerance = opts.tolerance;
-    collinear.fitterChain = {std::make_shared<CollinearCollapseFitter>()};
-    collinear.refine = {2, 2};
-
     if (!opts.useArcFitting) {
+        PipelineConfig cfg;
+        cfg.maxThreads = opts.maxThreads;
+        cfg.boundaries = {
+            std::make_shared<DegreeBoundary>(),
+            std::make_shared<DiscontinuityBoundary>(opts.tolerance * 0.1),
+            std::make_shared<CornerAngleBoundary>(opts.cornerAngleDeg),
+        };
+        cfg.hardBreakPieces = hardBreaks;
+
         PassConfig legacy;
         legacy.name = "bspline-legacy";
         legacy.tolerance = opts.tolerance;
@@ -152,27 +146,16 @@ recompress::PipelineResult runRecompressionPipeline(
         };
         legacy.refine = {10, 3};
         cfg.passes = {legacy};
-    } else {
-        PassConfig arcs;
-        arcs.name = "arcs";
-        arcs.tolerance = opts.tolerance;
-        arcs.fitterChain = {std::make_shared<CircularArcFitter>()};
-        arcs.refine = {4, 3};
-
-        PassConfig bsplines;
-        bsplines.name = "bsplines";
-        bsplines.tolerance = opts.tolerance;
-        bsplines.fitterChain = {
-            std::make_shared<CollinearCollapseFitter>(),
-            std::make_shared<LeastSquaresBSplineFitter>(
-                BSplineFitConfig{opts.degree, opts.maxControlPoints, 0}),
-        };
-        bsplines.refine = {10, 3};
-        cfg.passes = {collinear, arcs, bsplines};
+        RecompressionPipeline pipeline;
+        return pipeline.run(path, cfg);
     }
 
-    RecompressionPipeline pipeline;
-    return pipeline.run(path, cfg);
+    // Arc path: the standard slicer pipeline — self-segmenting circular
+    // arcs first, collinear collapse second, no corner-angle breaking and
+    // no B-splines (no downstream consumer can execute them).
+    (void)opts.cornerAngleDeg;
+    return recompressSlicerPath(path, opts.tolerance, hardBreaks,
+                                static_cast<std::size_t>(opts.maxThreads));
 }
 
 } // namespace

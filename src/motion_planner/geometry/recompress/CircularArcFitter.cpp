@@ -10,6 +10,8 @@
 #include <cmath>
 #include <limits>
 #include <vector>
+#include <cstdio>
+#include <cstdlib>
 
 namespace tether::motion::recompress {
 
@@ -75,18 +77,6 @@ double goldenMin(const Fn& f, double a, double b, int iters = 120) {
         }
     }
     return 0.5 * (a + b);
-}
-
-/**Is the span planar (Z spread within tolerance)? */
-bool isPlanar(const std::vector<RVec>& vts, double zTol) {
-    if (vts.empty() || vts.front().dim() < 3) return true;
-    double zmin = std::numeric_limits<double>::infinity();
-    double zmax = -std::numeric_limits<double>::infinity();
-    for (const auto& v : vts) {
-        zmin = std::min(zmin, v[2]);
-        zmax = std::max(zmax, v[2]);
-    }
-    return (zmax - zmin) <= zTol;
 }
 
 /**
@@ -308,6 +298,24 @@ std::vector<RVec> windowVertices(const std::vector<RVec>& vts, std::size_t s,
 ArcCandidate tryArcWindow(const SpanInput& span, std::size_t s, std::size_t e,
                           const CircularArcFitConfig& cfg, double tolerance,
                           const HausdorffCertifier& certifier) {
+    // Planarity is a per-window property: the self-segmenting driver skips
+    // non-planar pieces (z-hops, layer-change vertices) individually, so a
+    // single z-moving piece must not poison arc fitting for its neighbours.
+    // A helix-like window is not a planar arc and is rejected here before
+    // the (much more expensive) circle fit and certification run.
+    if (span.vertices.front().dim() >= 3) {
+        double zmin = span.vertices[s][2], zmax = span.vertices[s][2];
+        for (std::size_t i = s + 1; i <= e; ++i) {
+            zmin = std::min(zmin, span.vertices[i][2]);
+            zmax = std::max(zmax, span.vertices[i][2]);
+        }
+        if (zmax - zmin > cfg.planeZTolerance) {
+            ArcCandidate rej;
+            rej.reason = "non-planar-window";
+            rej.splitHint = s + (e - s) / 2;
+            return rej;
+        }
+    }
     ArcCandidate cand = fitCircleThroughEndpoints(span.vertices, s, e, cfg);
     if (!cand.ok) {
         cand.splitHint = s + (e - s) / 2;
@@ -424,11 +432,8 @@ FitOutcome CircularArcFitter::tryFit(const SpanInput& span, double tolerance,
         out.splitHint = n > 2 ? n / 2 : 0;
         return out;
     }
-    if (!isPlanar(vts, cfg_.planeZTolerance)) {
-        out.declineReason = "non-planar";
-        out.splitHint = n / 2;
-        return out;
-    }
+    // No span-level planarity check: z-moving pieces are skipped
+    // individually by the driver below (per-window planarity test).
 
     // ── Step 5: closed loops ────────────────────────────────────────────────
     if (span.closedLoop) {
@@ -538,115 +543,103 @@ FitOutcome CircularArcFitter::tryFit(const SpanInput& span, double tolerance,
         return out;
     }
 
-    // ── Step 1/2: single arc over the whole span (fast path) ───────────────
-    {
-        ArcCandidate cand = tryArcWindow(span, 0, n - 1, cfg_, tolerance,
-                                         certifier);
-        if (cand.ok && std::abs(cand.sweep) >= cfg_.minSweepRad) {
-            try {
-                out.pieces.push_back(buildArc(vts, 0, cand));
-            } catch (const std::exception&) {
-                out.declineReason = "degenerate-arc";
-                out.splitHint = n / 2;
-                return out;
-            }
-            out.success = true;
-            out.pieceRanges = {{span.sourcePieceBegin, span.sourcePieceEnd}};
-            out.certifiedDeviation = cand.deviation;
-            if (!piecesChained(out.pieces, vts.front(), vts.back(), true)) {
-                out.pieces.clear();
-                out.pieceRanges.clear();
-                out.success = false;
-                out.declineReason = "not-g0-chained";
-                out.splitHint = n / 2;
-            }
-            return out;
-        }
-    }
-
-    // ── Step 3: greedy growing over tangent-continuous arcs ────────────────
+    // ── Self-segmenting greedy driver ─────────────────────────────────────
+    //
+    // Sweep the span left to right. At every vertex, grow the largest
+    // certifiable arc window; when even the minimum window cannot be a
+    // certified arc (corner, zigzag, straight section, z-moving piece) the
+    // single source piece at that vertex is emitted as an exact degree-1
+    // line — the source geometry itself, deviation zero — and the sweep
+    // advances one piece. Spans therefore come back fully covered in one
+    // pass: arcs where the geometry is circular, exact lines elsewhere.
+    // The collinear pass afterwards merges the straight runs; no recursive
+    // splitting is needed for the common case, which the old design could
+    // not represent at all (it declined the whole span when any tail piece
+    // was unfittable, and the depth-capped refiner then fell back to
+    // verbatim for long chains).
     std::vector<NurbsCurve> pieces;
     std::vector<std::pair<std::size_t, std::size_t>> ranges;
     double worstDev = 0.0;
     std::size_t s = 0;
-    std::size_t emitted = 0;
-    while (s + cfg_.minVertices - 1 <= n - 1) {
-        const std::size_t eMin = s + cfg_.minVertices - 1;
-        ArcCandidate first = tryArcWindow(span, s, eMin, cfg_, tolerance,
-                                          certifier);
-        if (!first.ok) {
-            if (emitted == 0) {
-                out.declineReason = first.reason;
-                out.splitHint = std::clamp<std::size_t>(first.splitHint, 1,
-                                                        n - 2);
-                return out;
-            }
-            out.declineReason = "tail-not-arc";
-            out.splitHint = std::clamp<std::size_t>(s, 1, n - 2);
-            return out;
-        }
+    const std::size_t last = n - 1;
 
-        // Bisect for the largest passing window [s..e] (quality is monotone
-        // in e for genuine arc data).
-        std::size_t lo = eMin, hi = n - 1;
-        ArcCandidate best = first;
-        if (hi > lo) {
-            ArcCandidate whole = tryArcWindow(span, s, hi, cfg_, tolerance,
+    while (s < last) {
+        bool advanced = false;
+        if (s + cfg_.minVertices - 1 <= last) {
+            const std::size_t eMin = s + cfg_.minVertices - 1;
+            ArcCandidate first = tryArcWindow(span, s, eMin, cfg_, tolerance,
                                               certifier);
-            if (whole.ok) {
-                lo = hi;
-                best = whole;
-            } else {
-                while (hi - lo > 1) {
-                    const std::size_t mid = lo + (hi - lo) / 2;
-                    ArcCandidate c = tryArcWindow(span, s, mid, cfg_, tolerance,
-                                                  certifier);
-                    if (c.ok) { lo = mid; best = c; }
-                    else { hi = mid; }
+            if (first.ok) {
+                // Exponential growth up to maxGrowBatch extra vertices, then
+                // bisect inside the failing bracket. Jumping straight at the
+                // span end is not viable: contiguous chains can be tens of
+                // thousands of vertices long, and every window evaluation is
+                // linear in the window size, so the naive whole-span probe
+                // is quadratic in the span length. Capping the growth only
+                // means an over-long circular run becomes two adjacent arcs
+                // instead of one — compression is barely affected.
+                std::size_t lo = eMin;
+                ArcCandidate best = first;
+                const std::size_t cap =
+                    std::min(last, s + cfg_.minVertices - 1 +
+                                       cfg_.maxGrowBatch);
+                // Grow: double the window extension until failure or cap.
+                std::size_t step = cfg_.minVertices;
+                std::size_t probe = lo;
+                while (probe < cap) {
+                    std::size_t next = std::min(cap, probe + step);
+                    if (next == probe) break;
+                    ArcCandidate c = tryArcWindow(span, s, next, cfg_,
+                                                  tolerance, certifier);
+                    if (!c.ok) {
+                        // Bisect between probe (passing) and next (failing).
+                        std::size_t good = probe, bad = next;
+                        while (bad - good > 1) {
+                            const std::size_t mid = good + (bad - good) / 2;
+                            ArcCandidate bc = tryArcWindow(span, s, mid, cfg_,
+                                                           tolerance, certifier);
+                            if (bc.ok) { good = mid; best = bc; }
+                            else { bad = mid; }
+                        }
+                        probe = good;
+                        break;
+                    }
+                    best = c;
+                    probe = next;
+                    step *= 2;
+                }
+                lo = probe;
+
+                if (std::abs(best.sweep) >= cfg_.minSweepRad) {
+                    try {
+                        pieces.push_back(buildArc(vts, s, best));
+                    } catch (const std::exception&) {
+                        out.declineReason = "degenerate-arc";
+                        out.splitHint = std::clamp<std::size_t>(s, 1, n - 2);
+                        return out;
+                    }
+                    ranges.emplace_back(span.sourcePieceBegin + s,
+                                        span.sourcePieceBegin + lo);
+                    worstDev = std::max(worstDev, best.deviation);
+                    s = lo;
+                    advanced = true;
                 }
             }
         }
-
-        // Quality guard: an emitted arc must cover a meaningful sweep,
-        // otherwise the span is a general curve and belongs to the B-spline
-        // fitter (see CircularArcFitConfig::minSweepRad).
-        if (std::abs(best.sweep) < cfg_.minSweepRad) {
-            if (emitted == 0) {
-                out.declineReason = "sweep-too-small";
-                out.splitHint = std::clamp<std::size_t>(
-                    s + (n - 1 - s) / 2, 1, n - 2);
+        if (!advanced) {
+            // Exact source piece: a degree-1 line over the piece's own
+            // vertices is the source geometry itself (deviation zero).
+            try {
+                pieces.push_back(NurbsCurve::fromLine(vts[s], vts[s + 1]));
+            } catch (const std::exception&) {
+                out.declineReason = "degenerate-line";
+                out.splitHint = std::clamp<std::size_t>(s, 1, n - 2);
                 return out;
             }
-            out.declineReason = "tail-not-arc";
-            out.splitHint = std::clamp<std::size_t>(s, 1, n - 2);
-            return out;
+            ranges.emplace_back(span.sourcePieceBegin + s,
+                                span.sourcePieceBegin + s + 1);
+            s += 1;
         }
-
-        try {
-            pieces.push_back(buildArc(vts, s, best));
-        } catch (const std::exception&) {
-            out.declineReason = "degenerate-arc";
-            out.splitHint = std::clamp<std::size_t>(s, 1, n - 2);
-            return out;
-        }
-        ranges.emplace_back(span.sourcePieceBegin + s,
-                            span.sourcePieceBegin + lo);
-        worstDev = std::max(worstDev, best.deviation);
-        ++emitted;
-        s = lo;
-    }
-
-    if (emitted == 0) {
-        out.declineReason = "no-arc";
-        out.splitHint = n / 2;
-        return out;
-    }
-    // A leftover tail that no minimal window can cover is not worth a rump
-    // arc — let the refiner split the span instead.
-    if (s != n - 1) {
-        out.declineReason = "tail-too-short";
-        out.splitHint = std::clamp<std::size_t>(s, 1, n - 2);
-        return out;
     }
 
     out.success = true;

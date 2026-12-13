@@ -95,7 +95,9 @@ struct CircularArcFitConfig {
      * handles the span.
      */
     double minSweepRad = 0.15;
-    std::size_t maxGrowBatch = 64;    ///< reserved (bisection uses log growth)
+    std::size_t maxGrowBatch = 512;   ///< cap on window growth (vertices);
+                                      ///< longer circular runs become
+                                      ///< adjacent arcs — cost guard only
 };
 
 class CircularArcFitter final : public ISpanFitter {

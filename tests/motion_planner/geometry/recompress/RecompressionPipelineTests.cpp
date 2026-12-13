@@ -2,6 +2,8 @@
 /// @brief Multipass composition, provenance and certification tests
 
 #include "tether/motion_planner/geometry/recompress/RecompressionPipeline.hpp"
+#include "tether/motion_planner/geometry/recompress/CircularArcFitter.hpp"
+#include "tether/motion_planner/geometry/recompress/SpanPartitioner.hpp"
 #include "tether/motion_planner/geometry/recompress/CollinearCollapseFitter.hpp"
 #include "tether/motion_planner/geometry/recompress/LeastSquaresBSplineFitter.hpp"
 #include "TestHelpers.hpp"
@@ -54,7 +56,33 @@ TEST(RecompressionPipeline, MultipassArcThenSpline) {
     const PiecewiseNurbsPath src = polylinePath(vts);
     const std::size_t arcPieces = arcVts.size() - 1;
 
-    const auto res = recompressSlicerPath(src, 0.02, {}, 1);
+    // B-splines are an opt-in feature (no Klipper support downstream), so
+    // this test configures the passes explicitly: arcs first, then a
+    // B-spline pass, then collinear cleanup.
+    PipelineConfig cfg;
+    cfg.maxThreads = 1;
+    cfg.boundaries = {
+        std::make_shared<DegreeBoundary>(),
+        std::make_shared<DiscontinuityBoundary>(0.002),
+    };
+    PassConfig arcs;
+    arcs.name = "arcs";
+    arcs.tolerance = 0.02;
+    arcs.fitterChain = {std::make_shared<CircularArcFitter>()};
+    arcs.refine = {4, 3};
+    PassConfig splines;
+    splines.name = "splines";
+    splines.tolerance = 0.02;
+    splines.fitterChain = {std::make_shared<LeastSquaresBSplineFitter>()};
+    splines.refine = {10, 4};
+    PassConfig collinear;
+    collinear.name = "collinear";
+    collinear.tolerance = 0.02;
+    collinear.fitterChain = {std::make_shared<CollinearCollapseFitter>()};
+    collinear.refine = {2, 4};
+    cfg.passes = {arcs, splines, collinear};
+    RecompressionPipeline pipeline;
+    const auto res = pipeline.run(src, cfg);
     ASSERT_GE(res.passStats.size(), 3u);
     EXPECT_LT(res.path.numPieces(), src.numPieces() / 2);
     EXPECT_LE(res.maxCertifiedDeviation, 0.02);

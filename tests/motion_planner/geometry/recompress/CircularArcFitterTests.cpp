@@ -161,20 +161,28 @@ TEST(CircularArcFitter, RoundedRectangleMultiArc) {
         EXPECT_EQ(out.pieceRanges[i].second, out.pieceRanges[i + 1].first);
 }
 
-TEST(CircularArcFitter, NonPlanarDeclines) {
+TEST(CircularArcFitter, NonPlanarWindowsBecomeExactLines) {
+    // Helically tessellated arc: windows containing z-variation cannot be
+    // planar arcs. The self-segmenting driver must not decline the span —
+    // it emits exact degree-1 lines for the non-planar pieces instead
+    // (deviation zero: the pieces are the source geometry).
     auto vts = tessellateArc(RVec{0.0, 0.0, 0.0}, 20.0, 0.0, M_PI / 2, 100);
     for (std::size_t i = 0; i < vts.size(); ++i)
         vts[i][2] = 0.1 * i / (vts.size() - 1);
     const auto span = spanFor(vts);
     CircularArcFitter fitter;
     const auto out = fitter.tryFit(span, 0.02, kCert);
-    EXPECT_FALSE(out.success);
-    EXPECT_EQ(out.declineReason, "non-planar");
+    ASSERT_TRUE(out.success) << out.declineReason;
+    EXPECT_EQ(out.pieces.size(), 100u);  // one exact line per source piece
+    for (const auto& p : out.pieces) EXPECT_EQ(p.degree(), 1u);
+    EXPECT_LE(out.certifiedDeviation, 0.02);
 }
 
-TEST(CircularArcFitter, TangentViolationDeclines) {
+TEST(CircularArcFitter, TangentViolationFallsBackToLines) {
     // A perfectly tessellated arc, but the tangent gate is tightened below the
-    // half-chord angle of the tessellation → must decline.
+    // half-chord angle of the tessellation. Arc windows then fail and the
+    // driver covers the span with exact degree-1 lines; with the default gate
+    // the same span collapses into arc pieces.
     const auto vts = tessellateArc(RVec{0.0, 0.0, 0.0}, 25.0, 0.0,
                                    M_PI / 2, 200);
     const auto span = spanFor(vts);
@@ -183,14 +191,25 @@ TEST(CircularArcFitter, TangentViolationDeclines) {
     cfg.tangentDeviationDeg = 0.1;  // half-chord angle here is ~0.225°
     CircularArcFitter strict(cfg);
     const auto out = strict.tryFit(span, 0.02, kCert);
-    EXPECT_FALSE(out.success);
+    ASSERT_TRUE(out.success) << out.declineReason;
+    std::size_t arcs = 0;
+    for (const auto& p : out.pieces)
+        if (p.degree() == 2) ++arcs;
+    EXPECT_EQ(arcs, 0u) << "strict tangent gate must suppress arcs";
+    EXPECT_EQ(out.pieces.size(), 200u);
 
     CircularArcFitter relaxed;
-    EXPECT_TRUE(relaxed.tryFit(span, 0.02, kCert).success);
+    const auto relaxedOut = relaxed.tryFit(span, 0.02, kCert);
+    ASSERT_TRUE(relaxedOut.success);
+    std::size_t relaxedArcs = 0;
+    for (const auto& p : relaxedOut.pieces)
+        if (p.degree() == 2) ++relaxedArcs;
+    EXPECT_GT(relaxedArcs, 0u);
 }
 
-TEST(CircularArcFitter, LineLikeHugeRadiusDeclines) {
+TEST(CircularArcFitter, LineLikeHugeRadiusBecomesLines) {
     // Shallow arc of radius 1000; the configured cap says "that is a line".
+    // Windows then cannot be arcs and the driver emits exact lines.
     const auto vts = tessellateArc(RVec{0.0, 0.0, 0.0}, 1000.0, 0.0,
                                    M_PI / 2, 400);
     const auto span = spanFor(vts);
@@ -199,8 +218,8 @@ TEST(CircularArcFitter, LineLikeHugeRadiusDeclines) {
     cfg.maxRadiusMm = 100.0;
     CircularArcFitter fitter(cfg);
     const auto out = fitter.tryFit(span, 0.02, kCert);
-    EXPECT_FALSE(out.success);
-    EXPECT_EQ(out.declineReason, "line-like");
+    ASSERT_TRUE(out.success) << out.declineReason;
+    for (const auto& p : out.pieces) EXPECT_EQ(p.degree(), 1u);
 }
 
 TEST(CircularArcFitter, NoiseWithinTolStillFits) {

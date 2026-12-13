@@ -202,33 +202,38 @@ PipelineResult recompressSlicerPath(
     const std::vector<std::size_t>& hardBreakPieces, std::size_t maxThreads) {
     PipelineConfig cfg;
     cfg.maxThreads = maxThreads;
+    // Geometric boundaries only: degree changes and real discontinuities.
+    // Corner-angle breaking was dropped deliberately — a fixed angle
+    // threshold is geometrically wrong in both directions: it shatters
+    // tessellated small-radius arcs (10-30 deg per segment) before the arc
+    // fitter can see them, while sharp corners on short legs can be merged
+    // legally within tolerance. Both fitters are self-segmenting now, so
+    // the certified fit — not a heuristic pre-filter — decides what merges.
     cfg.boundaries = {
         std::make_shared<DegreeBoundary>(),
         std::make_shared<DiscontinuityBoundary>(toleranceMm * 0.1),
-        std::make_shared<CornerAngleBoundary>(10.0),
     };
     cfg.hardBreakPieces = hardBreakPieces;
 
-    PassConfig collinear;
-    collinear.name = "collinear";
-    collinear.tolerance = toleranceMm;
-    collinear.fitterChain = {std::make_shared<CollinearCollapseFitter>()};
-    collinear.refine = {2, 2};
-
+    // Arcs first: circular geometry is the more specific primitive. The
+    // self-segmenting arc fitter emits exact degree-1 lines wherever the
+    // geometry is not circular; the collinear pass afterwards collapses the
+    // straight runs. B-splines are deliberately absent from the default
+    // chain: no downstream consumer (Klipper) can execute them — they remain
+    // available as an opt-in pass configuration.
     PassConfig arcs;
     arcs.name = "arcs";
     arcs.tolerance = toleranceMm;
     arcs.fitterChain = {std::make_shared<CircularArcFitter>()};
     arcs.refine = {4, 3};
 
-    PassConfig bsplines;
-    bsplines.name = "bsplines";
-    bsplines.tolerance = toleranceMm;
-    bsplines.fitterChain = {std::make_shared<CollinearCollapseFitter>(),
-                            std::make_shared<LeastSquaresBSplineFitter>()};
-    bsplines.refine = {10, 3};
+    PassConfig collinear;
+    collinear.name = "collinear";
+    collinear.tolerance = toleranceMm;
+    collinear.fitterChain = {std::make_shared<CollinearCollapseFitter>()};
+    collinear.refine = {2, 4};
 
-    cfg.passes = {collinear, arcs, bsplines};
+    cfg.passes = {arcs, collinear};
 
     RecompressionPipeline pipeline;
     return pipeline.run(src, cfg);
