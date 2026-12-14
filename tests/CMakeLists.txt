@@ -1645,12 +1645,55 @@ if(TETHER_BUILD_KLIPPER)
     if(TETHER_ENABLE_PRESSURE_ADVANCE)
         list(APPEND _klipper_test_defs "TETHER_ENABLE_PRESSURE_ADVANCE=1")
     endif()
-    create_module_test_timeout(klipper
-        "${KLIPPER_TEST_SOURCES}"
-        "tether_klipper;tether_common;tether_motion_planner;tether_gcode;tether_export;tether_controls;tether_simulation;tether_io_protocol"
-        "${_klipper_test_defs}"
-        120
+    set(_klipper_test_libs
+        "tether_klipper;tether_common;tether_motion_planner;tether_gcode;tether_export;tether_controls;tether_simulation;tether_io_protocol")
+
+    # The suite used to be a single ~120-TU binary: any header edit recompiled
+    # everything and the link step stayed monolithic. Split it into per-domain
+    # binaries so an edit rebuilds (and relinks) only the affected quarter and
+    # the binaries build in parallel. Sources not matched by a group below fall
+    # through to the "core" binary, so new test files are never dropped.
+    set(_klipper_test_groups
+        "host2:.*/test_klipper_host2_.*\\.cpp$"
+        "motion:.*/test_klipper_(stepcompress|steppersync|itersolve|trapq|move_algebra|step_scheduler|steppers_rails|motion_dispatcher|motion_e2e|motion_ext|motion_translator|toolhead|extruder|gcode_move|gcode_executor|cnc_gcodes|homing|thermal|thermal_integration|heater_modules|temperature_probe|shaper_calibrate|tmc_advanced|tmc_host2|calibration|autotuning_bridge|posdrive|rotary_delta|polar_winch)\\.cpp$"
+        "features:.*/test_klipper_(e1_endpoints|e2_features|e3_features|e4_wiring|e2e|e2e_ext|tier_b|tier_cd|tier_features|advanced|advanced_probes|audit_fixes|reliability|reliability_ext|led|display|tsl1401cl|can_hal|service_backend|uds|peripherals|filesystem|klippy_host|instance_motion|megaplan|extrusion_compensation|export_command_parser|test_gcode_export_move_parity|multi_mcu_sync|fake_helpers|test_helpers)\\.cpp$"
     )
+    set(_klipper_remaining ${KLIPPER_TEST_SOURCES})
+    set(_klipper_test_targets "")
+    foreach(_group IN LISTS _klipper_test_groups)
+        string(REGEX REPLACE ":.*$" "" _group_name "${_group}")
+        string(REGEX REPLACE "^[^:]*:" "" _group_regex "${_group}")
+        set(_group_sources ${_klipper_remaining})
+        list(FILTER _group_sources INCLUDE REGEX "${_group_regex}")
+        if(_group_sources)
+            list(REMOVE_ITEM _klipper_remaining ${_group_sources})
+            create_module_test_timeout(klipper_${_group_name}
+                "${_group_sources}"
+                "${_klipper_test_libs}"
+                "${_klipper_test_defs}"
+                120
+            )
+            list(APPEND _klipper_test_targets tether_klipper_${_group_name}_tests)
+        endif()
+    endforeach()
+    if(_klipper_remaining)
+        create_module_test_timeout(klipper_core
+            "${_klipper_remaining}"
+            "${_klipper_test_libs}"
+            "${_klipper_test_defs}"
+            120
+        )
+        list(APPEND _klipper_test_targets tether_klipper_core_tests)
+    endif()
+
+    # Backwards-compatible aggregate target: `--target tether_klipper_tests`
+    # still builds the whole suite (as four binaries instead of one).
+    add_custom_target(tether_klipper_tests DEPENDS ${_klipper_test_targets})
+
+    unset(_klipper_test_groups)
+    unset(_klipper_remaining)
+    unset(_klipper_test_targets)
+    unset(_klipper_test_libs)
     unset(_klipper_test_defs)
 endif()
 

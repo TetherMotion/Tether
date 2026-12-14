@@ -224,9 +224,10 @@ cmake -B build-pi-test -G Ninja \
 
 cmake --build build-pi-test -j$(nproc) --target tether_klipper_tests
 
-# Ship and run
+# Ship and run (the suite builds as four per-domain binaries)
 rsync -avz build-pi-test/bin/tests/ pi@<pi-host>:/home/pi/tether-tests/
-ssh pi@<pi-host> '/home/pi/tether-tests/tether_klipper_tests --gtest_filter="-ThermalIntegrationTest.*"'
+ssh pi@<pi-host> 'cd /home/pi/tether-tests && for t in core host2 motion features; do
+    ./tether_klipper_${t}_tests --gtest_filter="-ThermalIntegrationTest.*" || exit 1; done'
 ```
 
 ## Alternative toolchains

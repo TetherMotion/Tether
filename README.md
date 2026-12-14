@@ -423,10 +423,10 @@ ctest --test-dir build -j8
 # A specific suite
 ./build/bin/tests/tether_ethercat_master_tests
 ./build/bin/tests/tether_motion_planner_tests
-./build/bin/tests/tether_klipper_tests --gtest_filter='KlippyUdsTest.*'
+./build/bin/tests/tether_klipper_features_tests --gtest_filter='KlippyUdsTest.*'
 
 # Fuzz / property tests
-./build/bin/tests/tether_klipper_tests --gtest_filter='*Fuzz*:*Property*'
+./build/bin/tests/tether_klipper_core_tests --gtest_filter='*Fuzz*:*Property*'
 ```
 
 Notable suites: `tether_ethercat_{master,protocol,pdo,timing,supervisor}_tests`,

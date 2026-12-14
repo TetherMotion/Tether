@@ -64,6 +64,14 @@ propagated to outer targets.
 > (or any other build tool).  Do NOT use `-j$(nproc)` — the build machine
 > has limited RAM and higher parallelism causes OOM kills.
 
+> **ccache** is enabled automatically when installed (`-DTETHER_USE_CCACHE=OFF`
+> disables it). Header edits that don't change preprocessed output (doc/comment
+> edits, rebase mtime churn) then recompile in ~0.2 s instead of minutes.
+
+> **`/tmp` is a small tmpfs on the dev box** and other sessions fill it. If a
+> build dies with `error writing to /tmp/ccXXXX.s: Disk quota exceeded`, re-run
+> with `TMPDIR=/home/uli/.cache/tmp-build` (any dir on `/`).
+
 ```bash
 # Configure (with Klipper support)
 cmake -B build -DTETHER_ENABLE_KLIPPER=1
@@ -75,7 +83,8 @@ cmake -B build -DTETHER_ENABLE_KLIPPER=1 -DTETHER_ENABLE_PRESSURE_ADVANCE=ON
 # Build all
 cmake --build build -j8
 
-# Build only klipper tests
+# Build all klipper test binaries (four per-domain binaries; the target
+# name is a backwards-compatible aggregate)
 cmake --build build --target tether_klipper_tests -j8
 
 # Build klipper HTTP server (requires Drogon)
@@ -85,14 +94,35 @@ cmake --build build --target tether_klipper_http_shared -j8
 cmake --build build --target tether_klipper_http_tests -j8
 
 # Run klipper tests (excluding slow thermal simulation)
-./build/bin/tests/tether_klipper_tests --gtest_filter='-ThermalIntegrationTest.*'
+for t in core host2 motion features; do
+    ./build/bin/tests/tether_klipper_${t}_tests \
+        --gtest_filter='-ThermalIntegrationTest.*' || exit 1
+done
 
 # Run klipper HTTP tests
 ./build/bin/tests/tether_klipper_http_tests
 
 # Run all klipper tests (including thermal, takes ~6 min)
-./build/bin/tests/tether_klipper_tests
+for t in core host2 motion features; do
+    ./build/bin/tests/tether_klipper_${t}_tests || exit 1
+done
 ```
+
+The klipper suite is split into four binaries so a header edit only rebuilds
+and relinks the affected quarter (the compile step is additionally cached by
+ccache, enabled by default via `-DTETHER_USE_CCACHE=ON`):
+
+| Binary | Contents |
+|--------|----------|
+| `tether_klipper_core_tests` | protocol/dict/config/transport/parsers, plus any test file not matched by another group |
+| `tether_klipper_host2_tests` | all `test_klipper_host2_*` MCU-emulation end-to-end tests |
+| `tether_klipper_motion_tests` | steppersync/stepcompress/trapq/toolhead/extruder/thermal/tmc/calibration |
+| `tether_klipper_features_tests` | e2e/tier/feature, reliability, uds/service, display/led, misc integration |
+
+Grouping lives in `tests/CMakeLists.txt` (`_klipper_test_groups`); a new test
+file that matches no group lands in the `core` binary automatically. Tests are
+still discovered individually by `ctest`, so `ctest -R <Suite>` works across
+all four binaries.
 
 ## Cross compilation (Raspberry Pi)
 
@@ -148,17 +178,18 @@ ESC211Controller build (`cmake --preset rpi5` from the repo root).
 > list the targets explicitly) before attributing a failure to code.
 
 ```bash
-# Build + run a specific test binary
+# Build + run a specific test binary (pick the group the suite lives in —
+# see the table above; `tether_klipper_tests` builds all four)
 cmake --build build --target tether_klipper_tests -j8
 
 # Run specific test suite
-./build/bin/tests/tether_klipper_tests --gtest_filter='KlippyUdsTest.*'
+./build/bin/tests/tether_klipper_features_tests --gtest_filter='KlippyUdsTest.*'
 
 # Run fuzz tests
-./build/bin/tests/tether_klipper_tests --gtest_filter='*Fuzz*:*Property*'
+./build/bin/tests/tether_klipper_core_tests --gtest_filter='*Fuzz*:*Property*'
 
 # Run with verbose output
-./build/bin/tests/tether_klipper_tests --gtest_print_time=0
+./build/bin/tests/tether_klipper_host2_tests --gtest_print_time=0
 
 # Motion-planner binaries (Pareto velocity planner is header-heavy —
 # every consumer must be rebuilt after editing its headers)
@@ -940,8 +971,8 @@ cmake --build build --target tether_control_extrusion_tests -j8
 ./build/bin/tests/tether_control_extrusion_tests
 
 # Build klipper-level extrusion compensation tests (requires TETHER_ENABLE_KLIPPER=1)
-cmake --build build --target tether_klipper_tests -j8
-./build/bin/tests/tether_klipper_tests --gtest_filter='*ExtrusionCompensation*:*ExtrusionFlowTracker*:*ExtrusionInstance*'
+cmake --build build --target tether_klipper_features_tests -j8
+./build/bin/tests/tether_klipper_features_tests --gtest_filter='*ExtrusionCompensation*:*ExtrusionFlowTracker*:*ExtrusionInstance*'
 ```
 
 ### Key source files

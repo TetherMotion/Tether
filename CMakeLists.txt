@@ -44,6 +44,26 @@ include(${CMAKE_CURRENT_LIST_DIR}/cmake/TetherVersion.cmake)
 project(Tether VERSION ${TETHER_VERSION} LANGUAGES C CXX)
 
 # =============================================================================
+# Compiler launcher (ccache)
+# =============================================================================
+# The test tree is header-heavy: a single header edit invalidates hundreds of
+# translation units. Routing compilations through ccache makes those rebuilds
+# near-instant when the preprocessed output is unchanged (the common case for
+# doc/comment edits, rebases and mtime churn). An explicitly provided launcher
+# (e.g. -DCMAKE_CXX_COMPILER_LAUNCHER=sccache) always wins.
+option(TETHER_USE_CCACHE "Use ccache as the compiler launcher when available" ON)
+if(TETHER_USE_CCACHE
+   AND NOT CMAKE_C_COMPILER_LAUNCHER
+   AND NOT CMAKE_CXX_COMPILER_LAUNCHER)
+    find_program(TETHER_CCACHE_PROGRAM ccache)
+    if(TETHER_CCACHE_PROGRAM)
+        set(CMAKE_C_COMPILER_LAUNCHER "${TETHER_CCACHE_PROGRAM}")
+        set(CMAKE_CXX_COMPILER_LAUNCHER "${TETHER_CCACHE_PROGRAM}")
+        message(STATUS "Using ccache: ${TETHER_CCACHE_PROGRAM}")
+    endif()
+endif()
+
+# =============================================================================
 # Git Submodule Check
 # =============================================================================
 set(MAGIC_ENUM_PATH "${CMAKE_CURRENT_SOURCE_DIR}/dependencies/magic_enum")
