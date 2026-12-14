@@ -2699,10 +2699,26 @@ Required cross-cutting fixes already visible in source:
   `addObject("probe", ...)`, which throws `bad_weak_ptr` before `make_shared`
   completes — every `[probe_eddy_current]` config would have failed at load;
   the registration is now deferred to `registerProbeAlias()` called by the
-  factory (same pattern `LoadCellProbe` already uses). Remaining for
-  `probe_eddy_current`: descend/tap/scan probe-session wire sequences
-  (`trigger_analog_set_raw_range`/`set_trigger`/`trigger_analog_home` +
-  `trsync` dispatch) and `PROBE_EDDY_CURRENT_CALIBRATE`/`NEXT` gcode flows.
+  factory (same pattern `LoadCellProbe` already uses). The descend probe
+  session is now E2E as well (`EddyProbe.DescendProbeFiresTriggerAnalogAndReportsZ`):
+  full cartesian config + `G28 Z` homing, then `PROBE` drives
+  `EddyDescend::runProbe` → `probingMove` → `trigger_analog_home` arm /
+  `trsync` dispatch / `stepper_stop_on_trigger` binding / mid-move trigger /
+  `clearHome` disarm + `trigger_analog_query_state` → `trigger_analog_state`,
+  with the LDC1612 bulk stream feeding the `[lastTrigger+0.05,+0.15]` gather
+  window and `eddyProbeResultsFromAvg` producing the reported z. `TrsyncEmu`
+  gained the `trigger_analog_home`/`trigger_analog_query_state` handlers
+  (reusing the stepper-travel trigger model; `monitor_ticks==0` disarms per
+  upstream `command_trigger_analog_home`). Writing it surfaced and fixed two
+  real bugs: `McuTriggerAnalog::clearHome` sent 8 params to the 7-param
+  `trigger_analog_home` format (every probe session died with "Failed to
+  encode"), and `PrinterEddyProbe`'s ctor built `LookupZSteppers` as a
+  temporary whose `klippy:mcu_identify` handler dangled (now a
+  `zSteppers_` member). The emu also had to mirror upstream
+  `ta->homing_clock` semantics (armed clock → trigger time, survives disarm)
+  or `clearHome` read back 0 and the host reported "No trigger". Remaining
+  for `probe_eddy_current`: tap/scan probe-session wire sequences and
+  `PROBE_EDDY_CURRENT_CALIBRATE`/`NEXT` gcode flows.
 
 - Test-suite build ergonomics (not parity work, but it gates every R-item): the
   Klipper suite is split into `tether_klipper_{core,host2,motion,features}_tests`
