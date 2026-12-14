@@ -27,6 +27,7 @@
 #include "tether/klipper/host/Printer.hpp"
 #include "tether/klipper/host/Reactor.hpp"
 #include "tether/klipper/host/ToolHead.hpp"
+#include "tether/klipper/host/Webhooks.hpp"
 #include "tether/klipper/motion/MotionQueuing.hpp"
 #include "tether/klipper/transport/LoopbackTransport.hpp"
 
@@ -112,6 +113,7 @@ struct ThFixture {
         printer->addObject("pins", std::make_shared<PrinterPins>());
         printer->addObject("gcode",
                            std::make_shared<GcodeDispatch>(*printer));
+        addEarlyPrinterObjectsWebhooks(*printer);
         registerMotionSupportModules(printer->moduleRegistry());
 
         fileconfig_ =
@@ -471,4 +473,36 @@ TEST(ToolHeadCommands, G4DwellAdvancesPrintTime)
     f.printer->sendEvent("klippy:ready");
     gcode->processCommands({"G4 P100"}, false); // 100 ms -> 0.1 s
     EXPECT_GT(th->printTime(), before);
+}
+
+TEST(ToolHeadCommands, M400BlocksCommandStreamUntilMovesFinish)
+{
+    // Upstream cmd_M400 blocks the g-code thread inside wait_moves;
+    // host2 registers M400 as an async command so the stream stalls
+    // until the MCU move queue catches up with print_time.
+    ThFixture f;
+    ConfigWrapper root = f.rootSection();
+    addPrinterObjectsToolhead(root);
+    auto th = std::dynamic_pointer_cast<ToolHead>(
+        f.printer->lookupObject("toolhead", nullptr));
+    ASSERT_NE(th, nullptr);
+    f.homeAllAxes(*th);
+    f.printer->sendEvent("klippy:ready");
+    auto* gcode = dynamic_cast<GcodeDispatch*>(
+        f.printer->lookupObject("gcode", nullptr).get());
+    ASSERT_NE(gcode, nullptr);
+    std::string out;
+    gcode->registerOutputHandler(
+        [&](const std::string& msg) { out += msg; });
+
+    // G4 advances print_time by 0.3s; the trailing ECHO must not run
+    // (or ack) until the wait completes.
+    auto done = gcode->processCommands(
+        {"G4 P300", "M400", "ECHO after=m400"});
+    EXPECT_FALSE(done.test());
+    EXPECT_EQ(out.find("after=m400"), std::string::npos);
+
+    f.reactor.pause(f.reactor.monotonic() + 1.0);
+    EXPECT_TRUE(done.test());
+    EXPECT_NE(out.find("after=m400"), std::string::npos);
 }

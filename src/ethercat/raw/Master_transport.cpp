@@ -234,6 +234,15 @@ void Master::setMailboxOverride(SlaveAddress slave_address, uint16_t wr_addr, ui
 
 bool Master::sendRawFrame(const void* buf, size_t len)
 {
+    if (wireTxPaused()) {
+#ifdef ENETDOWN
+        errno = ENETDOWN;
+#else
+        errno = EIO;
+#endif
+        last_tx_errno_.store(errno, std::memory_order_relaxed);
+        return false;
+    }
     if (debug_flags_.txPackets) {
         PacketDebugger::printEtherCATFrame(reinterpret_cast<const uint8_t*>(buf), len, true, false);
     }
@@ -246,6 +255,16 @@ bool Master::sendSingleDatagram(Command cmd, uint8_t idx,
                                          bool roundtrip)
 {
     using namespace Raw;
+
+    if (wireTxPaused()) {
+#ifdef ENETDOWN
+        errno = ENETDOWN;
+#else
+        errno = EIO;
+#endif
+        last_tx_errno_.store(errno, std::memory_order_relaxed);
+        return false;
+    }
 
     constexpr uint8_t dst_mac[6] = {0x01, 0x01, 0x05, 0x00, 0x00, 0x00};
     constexpr size_t kMinEthFrameNoFcs = 60;
@@ -397,6 +416,15 @@ size_t Master::sendMultiDatagram(const MultiDatagramSpec* specs, size_t count)
     using namespace Raw;
 
     if (count == 0 || !specs) return 0;
+    if (wireTxPaused()) {
+#ifdef ENETDOWN
+        errno = ENETDOWN;
+#else
+        errno = EIO;
+#endif
+        last_tx_errno_.store(errno, std::memory_order_relaxed);
+        return 0;
+    }
 
     // Test seam: without a live interface, drive the batch through the
     // register-level test callbacks — each datagram is answered by

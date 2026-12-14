@@ -4,12 +4,14 @@
  */
 
 #include "tether/klipper/host/Mcu.hpp"
+#include "tether/klipper/host/HubPowerControl.hpp"
 #include "tether/klipper/host/McuAdc.hpp"
 #include "tether/klipper/host/McuDigitalOut.hpp"
 #include "tether/klipper/host/McuEndstop.hpp"
 #include "tether/klipper/host/McuPwm.hpp"
 #include "tether/klipper/host/Printer.hpp"
 #include "tether/klipper/host/ModuleRegistry.hpp"
+#include "tether/klipper/host/SerialLineControl.hpp"
 #include "tether/klipper/host/Errors.hpp"
 #include "tether/klipper/motion/MotionQueuing.hpp"
 #include "tether/utils/Crc.hpp"
@@ -17,11 +19,14 @@
 #include "tether/klipper/transport/PipeTransport.hpp"
 
 #include <cerrno>
+#include <chrono>
 #include <cmath>
+#include <exception>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
 #include <format>
+#include <thread>
 #include <unistd.h>
 
 namespace tether::klipper::host {
@@ -123,6 +128,10 @@ Mcu::Mcu(ConfigWrapper& config, std::shared_ptr<McuClockSync> clocksync,
             pc.noTermios = true;
         } else {
             pc.baudRate = static_cast<uint32_t>(baud_);
+            // Upstream connect_uart passes lookup_attach_uart_rts() to the
+            // serial handle: RTS deasserted for 'cheetah' so the stateful
+            // bootloader is not triggered on attach.
+            pc.deassertRts = !lookupAttachUartRts();
         }
         transport = std::make_shared<transport::PipeTransport>(pc);
     }
@@ -334,9 +343,20 @@ void Mcu::onConnectEvent() { connectQueryConfig(); }
 
 void Mcu::connectQueryConfig()
 {
+    // The reply callbacks run inside the serial pump (outside _connect's
+    // try block upstream), so route failures through the shared connect
+    // error mapping instead of the reactor error handler.
     serial_->sendWithResponseCb(
         "get_config", "config",
-        [this](const ResponseParams& p) { connectConfigReply1(p); }, {}, 5);
+        [this](const ResponseParams& p) {
+            try {
+                connectConfigReply1(p);
+            } catch (...) {
+                reportConnectFailure(*printer_,
+                                     std::current_exception());
+            }
+        },
+        {}, 5);
 }
 
 void Mcu::connectConfigReply1(const ResponseParams& params)
@@ -387,7 +407,15 @@ void Mcu::connectConfigReply1(const ResponseParams& params)
     // Second get_config to confirm.
     serial_->sendWithResponseCb(
         "get_config", "config",
-        [this](const ResponseParams& p) { connectConfigReply2(p); }, {}, 5);
+        [this](const ResponseParams& p) {
+            try {
+                connectConfigReply2(p);
+            } catch (...) {
+                reportConnectFailure(*printer_,
+                                     std::current_exception());
+            }
+        },
+        {}, 5);
 }
 
 void Mcu::sendConfigInitCommands(const std::vector<std::string>& cmds)
@@ -443,6 +471,7 @@ void Mcu::connectConfigReply2(const ResponseParams& params)
         "Configured MCU '" + name_ + "' (" + std::to_string(moveCount) +
         " moves)";
     printer_->setRolloverInfo(name_, logInfo + "\n" + moveMsg, false);
+    configDone_ = true;
 }
 
 void Mcu::finalizeConfig()
@@ -848,11 +877,15 @@ void Mcu::restartViaCommand()
     if (resetCmd_.empty()) {
         printer_->log("Attempting MCU '" + name_ + "' config_reset command");
         forceLocalShutdown();
+        // Upstream reactor.pause(+0.015) between shutdown and send, and
+        // again before disconnect (host2 runs synchronously: sleep_for).
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
         serial_->sendCommandLine(configResetCmd_);
     } else {
         printer_->log("Attempting MCU '" + name_ + "' reset command");
         serial_->sendCommandLine(resetCmd_);
     }
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
     serial_->disconnect();
 }
 
@@ -860,21 +893,42 @@ void Mcu::restartArduino()
 {
     printer_->log("Attempting MCU '" + name_ + "' reset");
     serial_->disconnect();
-    // TODO(KLIPPY): stk500v2_leave serial toggle (serialhdl.arduino_reset).
+    // Upstream serialhdl.arduino_reset: DTR toggle at 2400 baud on a
+    // transient handle. Non-UART transports have no device path and skip.
+    if (auto* devPath = serial_->serialDevicePath()) {
+        if (!SerialLineControl::arduinoReset(*devPath))
+            printer_->log("Unable to open serial port '" + *devPath +
+                          "' for MCU '" + name_ + "' reset");
+    }
 }
 
 void Mcu::restartCheetah()
 {
     printer_->log("Attempting MCU '" + name_ + "' Cheetah-style reset");
     serial_->disconnect();
-    // TODO(KLIPPY): cheetah_reset RTS/DTR toggle (serialhdl.cheetah_reset).
+    // Upstream serialhdl.cheetah_reset: RTS/DTR dance at 2400 baud.
+    if (auto* devPath = serial_->serialDevicePath()) {
+        if (!SerialLineControl::cheetahReset(*devPath))
+            printer_->log("Unable to open serial port '" + *devPath +
+                          "' for MCU '" + name_ + "' reset");
+    }
 }
 
 void Mcu::restartRpiUsb()
 {
     printer_->log("Attempting MCU '" + name_ + "' reset via rpi usb power");
     serial_->disconnect();
-    // TODO(KLIPPY): chelper.run_hub_ctrl power toggle.
+    // Upstream chelper.run_hub_ctrl(0/1): power-cycle hub port 2. Upstream
+    // reactor.pause(2s) yields cooperatively; host2 runs this synchronously
+    // so the delay is a blocking sleep — the wall-clock timing is identical
+    // and the reactor is already tearing down for the restart.
+    if (!setUsbHubPortPower(false))
+        printer_->log("Unable to disable USB hub port power for MCU '" +
+                      name_ + "'");
+    std::this_thread::sleep_for(std::chrono::seconds(2));
+    if (!setUsbHubPortPower(true))
+        printer_->log("Unable to enable USB hub port power for MCU '" +
+                      name_ + "'");
 }
 
 void Mcu::firmwareRestart(bool force)
@@ -919,7 +973,8 @@ std::shared_ptr<PrinterObject> Mcu::setupPin(
 // add_printer_objects equivalent
 // ---------------------------------------------------------------------------
 
-void addPrinterObjectsMcu(ConfigWrapper& config)
+void addPrinterObjectsMcu(ConfigWrapper& config,
+                          McuTransportFactory transportFactory)
 {
     Printer* printer = config.getPrinter();
     if (!printer)
@@ -931,15 +986,29 @@ void addPrinterObjectsMcu(ConfigWrapper& config)
     // 'serial', matching upstream), 'mcu <name>' -> SecondarySync.
     auto mainsync = std::make_shared<McuClockSync>(reactor);
 
+    auto makeTransport = [&](const std::string& section,
+                             const std::string& mcuName) {
+        if (!transportFactory)
+            return std::shared_ptr<transport::IByteStreamTransport>{};
+        return transportFactory(section, mcuName);
+    };
+
     ConfigWrapper mcuConfig = config.getSection("mcu");
-    printer->addObject("mcu",
-                       std::make_shared<Mcu>(mcuConfig, mainsync));
+    printer->addObject(
+        "mcu",
+        std::make_shared<Mcu>(mcuConfig, mainsync,
+                              makeTransport("mcu", "mcu")));
 
     for (auto& sec : config.getPrefixSections("mcu ")) {
         auto secondary =
             std::make_shared<SecondaryMcuClockSync>(reactor, *mainsync);
-        printer->addObject(sec.getName(),
-                           std::make_shared<Mcu>(sec, secondary));
+        const std::string section = sec.getName();
+        const std::string mcuName =
+            section.rfind("mcu ", 0) == 0 ? section.substr(4) : section;
+        printer->addObject(
+            section,
+            std::make_shared<Mcu>(sec, secondary,
+                                  makeTransport(section, mcuName)));
     }
 }
 

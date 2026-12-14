@@ -16,6 +16,7 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -148,6 +149,16 @@ public:
 
     LockOperation lock() { return LockOperation(m_state); }
 
+    /**
+     * Non-suspending acquire for synchronous contexts that cannot
+     * co_await (e.g. webhooks endpoint callbacks, which upstream runs
+     * under `with gcode.get_mutex()`). Returns an empty optional when
+     * the mutex is held; callers must not busy-wait on the reactor
+     * thread (a held mutex implies a suspended coroutine that only the
+     * reactor can resume).
+     */
+    std::optional<Guard> tryLock();
+
     /// True while the mutex is held.
     bool test() const;
 
@@ -240,6 +251,13 @@ public:
     void setErrorHandler(ErrorHandler handler);
     /// The exception that stopped the reactor, if any.
     std::exception_ptr lastError() const;
+    /**
+     * Route an exception captured by an uncaught coroutine (Task) to the
+     * reactor error path, matching upstream greenlet exceptions reaching
+     * the reactor run loop. Deferred through the async queue because the
+     * coroutine frame is still unwinding when unhandled_exception runs.
+     */
+    void reportTaskError(std::exception_ptr ep);
 
 private:
     struct Impl;

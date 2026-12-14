@@ -7,6 +7,7 @@
 #include <gmock/gmock.h>
 #include <set>
 #include <vector>
+#include <atomic>
 #include <cstring>
 
 #include "tether/ethercat/LogicalAddressManager.hpp"
@@ -22,10 +23,10 @@ using ::testing::Invoke;
 using ::testing::NiceMock;
 
 // ============================================================================
-// MockPDOTransport
+// LAMMockPDOTransport
 // ============================================================================
 
-class MockPDOTransport : public IPDOTransport {
+class LAMMockPDOTransport : public IPDOTransport {
 public:
     MOCK_METHOD(bool, writeRegister,
                 (uint16_t adp, uint16_t ado, const void* data, uint16_t len, unsigned int timeout_ms),
@@ -51,9 +52,14 @@ public:
                 (override));
     MOCK_METHOD(uint8_t, allocIdx, (), (override));
     MOCK_METHOD(uint16_t, adpForSlaveIndex, (uint16_t slave_index), (override));
+
+    bool wireTxPaused() const override {
+        return wire_tx_paused_.load(std::memory_order_relaxed);
+    }
+    std::atomic<bool> wire_tx_paused_{false};
 };
 
-using NiceMockTransport = ::testing::NiceMock<MockPDOTransport>;
+using NiceMockTransport = ::testing::NiceMock<LAMMockPDOTransport>;
 
 // ============================================================================
 // AddressMap tests
@@ -61,7 +67,7 @@ using NiceMockTransport = ::testing::NiceMock<MockPDOTransport>;
 
 class LogicalAddressManagerTest : public ::testing::Test {
 protected:
-    NiceMock<MockPDOTransport> transport;
+    NiceMock<LAMMockPDOTransport> transport;
     LogicalAddressManager mgr{transport};
 
     void SetUp() override {
@@ -177,7 +183,7 @@ TEST_F(LogicalAddressManagerTest, BuildAddressMapRebuild) {
 
 class LRWExchangeTest : public ::testing::Test {
 protected:
-    NiceMock<MockPDOTransport> transport;
+    NiceMock<LAMMockPDOTransport> transport;
     LogicalAddressManager mgr{transport};
     PDOMapping mapping;
 
@@ -343,6 +349,21 @@ TEST_F(LRWExchangeTest, ExchangeAllLRWSendFail) {
 
     auto stats = mgr.getStats();
     EXPECT_EQ(stats.send_errors, 1u);
+}
+
+TEST_F(LRWExchangeTest, WireTxPausedSkipsPolledTransmit) {
+    transport.wire_tx_paused_ = true;
+    EXPECT_TRUE(transport.wireTxPaused());
+    IPDOTransport& base_transport = transport;
+    EXPECT_TRUE(base_transport.wireTxPaused());
+    EXPECT_CALL(transport, preRegisterResponseWaiter(_, _, _)).Times(0);
+    EXPECT_CALL(transport, sendSingleDatagram(_, _, _, _, _, _, _)).Times(0);
+
+    EXPECT_FALSE(mgr.exchangeAllLRW(mapping));
+
+    const auto stats = mgr.getStats();
+    EXPECT_EQ(stats.send_errors, 1u);
+    EXPECT_EQ(stats.timeout_errors, 0u);
 }
 
 TEST_F(LRWExchangeTest, ExchangeLRWForSlaves) {
@@ -692,6 +713,9 @@ public:
     bool supportsCyclicFastPath() const override {
         return fast_path_;
     }
+    bool wireTxPaused() const override {
+        return wire_tx_paused_.load(std::memory_order_relaxed);
+    }
     size_t maxEtherCATPayloadPerFrame() const override { return payload_; }
     uint64_t cyclicSlotToken(uint8_t slot) override {
         return slot <= kCyclicDcPoolPos ? tokens_[slot] : 0;
@@ -918,6 +942,7 @@ public:
     uint16_t resp_len_[kMaxScripted]{};
     uint16_t resp_wkc_[kMaxScripted]{};
     bool     send_ok_ = true;
+    std::atomic<bool> wire_tx_paused_{false};
     int      send_calls = 0;        ///< image LRW datagrams only
     int      send_calls_total_ = 0; ///< every datagram incl. counter/DC
     int      mask_calls = 0;
@@ -1006,6 +1031,21 @@ TEST_F(CyclicWkcTest, DeriveWkcCountsSlavesPerDirection) {
     // Rx +2 → expected WKC = 2 + 1 + 2 = 5.
     EXPECT_EQ(mgr.expectedWkc(0), 5u);
     EXPECT_EQ(mgr.expectedWkc(1), LogicalAddressManager::kWkcUnknown);
+}
+
+TEST_F(CyclicWkcTest, WireTxPausedSkipsCyclicTransmitAndRecovers) {
+    buildTwoSlaveMap();
+    transport.wire_tx_paused_ = true;
+
+    EXPECT_FALSE(mgr.cyclicSend(mapping, nullptr, 1'000'000));
+    EXPECT_EQ(transport.send_calls, 0);
+    EXPECT_EQ(transport.send_calls_total_, 0);
+    EXPECT_EQ(transport.pool_frame_calls, 0);
+    EXPECT_EQ(mgr.getStats().send_errors, 1u);
+
+    transport.wire_tx_paused_ = false;
+    EXPECT_TRUE(mgr.cyclicSend(mapping, nullptr, 1'000'000));
+    EXPECT_GT(transport.send_calls, 0);
 }
 
 TEST_F(CyclicWkcTest, StrictWkcMismatchFailsCollect) {

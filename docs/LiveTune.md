@@ -77,6 +77,44 @@ A comprehensive C++ framework for closed-loop motion **analysis** and **paramete
 - Differential analysis
 - Interactive 3D plots
 
+## Analytic Trajectories & Servo Test Catalog (Servo Magician)
+
+Two headers extend LiveTune for the real-time servo testbench
+(`machine.servo.*` IO surface, ServoMagigianPlan.md):
+
+- **`tether/livetune/AnalyticTrajectories.hpp`** — `AnalyticTrajectory`:
+  closed-form, τ-parametrized evaluators (`evaluate(tau, pos, vel)`)
+  for every MachineTester shape (step, ramp, sinusoid, triangular,
+  trapezoidal, S-curve, circle, ellipse, helix, Lissajous, square,
+  rounded square, diagonal box). Unlike `MachineTester`, which
+  pre-generates offline sample vectors, these evaluate on demand so a
+  `tether::motion::TrajectoryClock` can scale time (speed override /
+  stall freeze) without touching geometry. The math is ported 1:1 from
+  `MachineTesterTrajectory.cpp` — parity tests in
+  `tests/livetune/test_AnalyticTrajectories.cpp` prove equivalence at
+  MachineTester's own sample times. `estimatePeaks()` returns sampled
+  peak velocity/acceleration for arm-time limit validation.
+  `DiagonalBox` (chamfered square, constant arc-length speed) exists
+  only here — MachineTester leaves it as TODO.
+
+- **`tether/livetune/ServoTestCatalog.hpp`** — data-driven
+  `TestKind`/`TestSpec`/`TestParamSpec`/`TestConfig` table (16 kinds)
+  consumed by the Web UI for test selection and geometry editing, plus
+  Servo-Magician-native shapes `Chirp`, `FrictionSweep` and `Reversal`.
+  `makeServoTrajectory(TestConfig)` validates axes/params against the
+  spec (defaults for missing keys, rejection of unknown/out-of-range
+  values) and returns an `AnalyticTrajectory`.
+  `consumedParamKeys()` + a consistency test guarantee every declared
+  param is actually read by its generator.
+
+- **TypeScript mirror** — `TetherWebUI/src/servo/trajectory.ts`
+  duplicates the evaluators for client-side geometry preview. Parity
+  is enforced by `test-fixtures/servo/trajectory-vectors.json`, emitted
+  by `examples/servo_trajectory_vectors` (`cmake --build build
+  --target servo_trajectory_vectors`, then run it with an output path);
+  a vitest asserts agreement to 1e-9 mm. Regenerate the vectors
+  whenever the C++ evaluators change.
+
 ## Directory Structure
 
 ```

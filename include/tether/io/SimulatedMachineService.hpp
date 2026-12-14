@@ -477,7 +477,7 @@ public:
 
     MachineDiagnosticsV1 read() override {
         MachineDiagnosticsV1 d;
-        d.timestampUs = detail::nowUs();
+        d.timestampUs = io::detail::nowUs();
         const auto axes = static_cast<uint16_t>(fleet_.axisCount());
         d.slavesDetected = axes;
         d.lastWkc = static_cast<uint32_t>(axes * 2);

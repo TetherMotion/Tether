@@ -417,6 +417,21 @@ public:
     virtual std::string txFailureDiagnostics() { return {}; }
 
     /**
+     * @brief Whether wire transmission is intentionally paused because the
+     *        link is down.
+     *
+     * This query sits on the realtime path and must therefore be a plain
+     * atomic/cached read — implementations must not perform ioctls, sysfs
+     * access, locking, or allocation here.  The slow link probing belongs
+     * to a non-RT monitor which updates the cached state.  Callers use it
+     * to skip a cycle without emitting a frame; the exchange still fails
+     * closed instead of pretending that outputs reached the slaves.
+     *
+     * @return true while the transport suppresses TX until carrier returns.
+     */
+    virtual bool wireTxPaused() const { return false; }
+
+    /**
      * errno from the most recent failed TX send (0 = none/unsupported).
      * The kernel's own verdict for the failure-path log: ENOBUFS = TX
      * ring wedged / carrier lost, ENETDOWN = interface down, ENODEV =

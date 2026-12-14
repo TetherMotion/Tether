@@ -165,3 +165,198 @@ TEST(PlanningSegmentConverter, AllZeroLengthThrows) {
         std::invalid_argument
     );
 }
+
+// ---------------------------------------------------------------------------
+// Provenance and zero-length auxiliary-event metadata
+// ---------------------------------------------------------------------------
+
+namespace {
+
+PlanningSegment makeLineSegment(const Position& a, const Position& b) {
+    PlanningSegment seg;
+    seg.start = a;
+    seg.end = b;
+    seg.motionType = SegmentMotionType::Linear;
+    seg.feedRate = 3000.0;
+    seg.segmentLength = seg.start.linearDistance(seg.end);
+    return seg;
+}
+
+PlanningSegment makeZeroLengthExtrusion(const Position& at, double eDelta) {
+    PlanningSegment seg;
+    seg.start = at;
+    seg.end = at;
+    seg.motionType = SegmentMotionType::Linear;
+    seg.feedRate = 1200.0;
+    seg.segmentLength = 0.0;
+    seg.extrusionDelta = eDelta;
+    return seg;
+}
+
+} // namespace
+
+TEST(PlanningSegmentConverterTest, SourceSegmentIndicesIgnoreSkippedZeroLengthSegments) {
+    Position a{}, b{}, c{};
+    b[0] = 10.0;
+    c[0] = 20.0;
+    std::vector<PlanningSegment> segs;
+    segs.push_back(makeLineSegment(a, b));
+    segs.push_back(makeZeroLengthExtrusion(b, 0.5));
+    segs.push_back(makeLineSegment(b, c));
+
+    auto result = piecewiseNurbsFromSegments(segs);
+    ASSERT_EQ(result.path.numPieces(), 2u);
+    ASSERT_EQ(result.sourceSegmentIndices.size(), 2u);
+    EXPECT_EQ(result.sourceSegmentIndices[0], 0u);
+    EXPECT_EQ(result.sourceSegmentIndices[1], 2u);
+}
+
+TEST(PlanningSegmentConverterTest, ZeroLengthExtrusionBecomesAuxEvent) {
+    Position a{}, b{}, c{};
+    b[0] = 10.0;
+    c[0] = 20.0;
+    std::vector<PlanningSegment> segs;
+    segs.push_back(makeLineSegment(a, b));
+    segs.push_back(makeZeroLengthExtrusion(b, 0.5));
+    segs.push_back(makeLineSegment(b, c));
+
+    auto result = piecewiseNurbsFromSegments(segs);
+    ASSERT_EQ(result.zeroLengthAuxMotions.size(), 1u);
+    EXPECT_NEAR(result.zeroLengthAuxMotions[0].arcLength, 10.0, 1e-9);
+    EXPECT_NEAR(result.zeroLengthAuxMotions[0].extrusionDelta, 0.5, 1e-12);
+    EXPECT_EQ(result.zeroLengthAuxMotions[0].sourceSegmentIndex, 1u);
+}
+
+TEST(PlanningSegmentConverterTest, AuxEventOrderingStableAtSameArcLength) {
+    Position a{}, b{}, c{};
+    b[0] = 10.0;
+    c[0] = 20.0;
+    std::vector<PlanningSegment> segs;
+    segs.push_back(makeLineSegment(a, b));
+    segs.push_back(makeZeroLengthExtrusion(b, 0.1));
+    segs.push_back(makeZeroLengthExtrusion(b, 0.2));
+    segs.push_back(makeLineSegment(b, c));
+
+    auto result = piecewiseNurbsFromSegments(segs);
+    ASSERT_EQ(result.zeroLengthAuxMotions.size(), 2u);
+    EXPECT_EQ(result.zeroLengthAuxMotions[0].sourceSegmentIndex, 1u);
+    EXPECT_EQ(result.zeroLengthAuxMotions[1].sourceSegmentIndex, 2u);
+    EXPECT_NEAR(result.zeroLengthAuxMotions[0].extrusionDelta, 0.1, 1e-12);
+    EXPECT_NEAR(result.zeroLengthAuxMotions[1].extrusionDelta, 0.2, 1e-12);
+}
+
+// ---------------------------------------------------------------------------
+// Passthrough command anchoring
+// ---------------------------------------------------------------------------
+
+TEST(PlanningSegmentConverterTest, PassthroughCommandsGetArcLengthAnchors) {
+    Position a{}, b{}, c{};
+    b[0] = 10.0;
+    c[0] = 20.0;
+    std::vector<PlanningSegment> segs;
+    segs.push_back(makeLineSegment(a, b));   // arc length [0,10]
+    segs.push_back(makeLineSegment(b, c));   // arc length [10,20]
+
+    std::vector<GCode::PlanningCommand> cmds;
+    cmds.push_back({7, "; header comment", 0});
+    cmds.push_back({11, "M106 S200", 1});
+    cmds.push_back({15, "; trailing comment", 2});
+
+    auto result = piecewiseNurbsFromSegments(
+        segs, SegmentRecompressOptions{}, &cmds);
+    ASSERT_EQ(result.commands.size(), 3u);
+
+    EXPECT_EQ(result.commands[0].text, "; header comment");
+    EXPECT_EQ(result.commands[0].sourceOrder, 7);
+    EXPECT_NEAR(result.commands[0].arcLength, 0.0, 1e-9);
+
+    EXPECT_EQ(result.commands[1].text, "M106 S200");
+    EXPECT_NEAR(result.commands[1].arcLength, 10.0, 1e-9);
+
+    EXPECT_EQ(result.commands[2].text, "; trailing comment");
+    EXPECT_NEAR(result.commands[2].arcLength, 20.0, 1e-9);
+}
+
+TEST(PlanningSegmentConverterTest, PassthroughCommandsOrderAtSameAnchor) {
+    Position a{}, b{};
+    b[0] = 10.0;
+    std::vector<PlanningSegment> segs;
+    segs.push_back(makeLineSegment(a, b));
+
+    // Two commands anchored at the same segment boundary keep their
+    // source-line order.
+    std::vector<GCode::PlanningCommand> cmds;
+    cmds.push_back({20, "M107", 1});
+    cmds.push_back({9, "; earlier comment", 1});
+
+    auto result = piecewiseNurbsFromSegments(
+        segs, SegmentRecompressOptions{}, &cmds);
+    ASSERT_EQ(result.commands.size(), 2u);
+    EXPECT_EQ(result.commands[0].text, "; earlier comment");
+    EXPECT_EQ(result.commands[1].text, "M107");
+}
+
+TEST(PlanningSegmentConverterTest, PassthroughCommandForcesRecompressionBreak) {
+    // Four collinear 1 mm pieces would recompress into a single fitted
+    // piece. A command anchored between pieces 1 and 2 must survive as a
+    // hard break AND its arc length must be remapped onto the recompressed
+    // path's coordinate.
+    Position pts[5];
+    for (int i = 0; i < 5; ++i) pts[i][0] = static_cast<double>(i);
+    std::vector<PlanningSegment> segs;
+    for (int i = 0; i < 4; ++i)
+        segs.push_back(makeLineSegment(pts[i], pts[i + 1]));
+
+    std::vector<GCode::PlanningCommand> cmds;
+    cmds.push_back({50, "M106 S128", 2});
+
+    SegmentRecompressOptions opts;
+    opts.enabled = true;
+    opts.tolerance = 0.02;
+    auto result = piecewiseNurbsFromSegments(segs, opts, &cmds);
+
+    ASSERT_EQ(result.commands.size(), 1u);
+    // The command sits at source boundary 2 mm along the path; the
+    // remapped arc length must still be 2 mm (the break guarantees an
+    // output piece boundary there).
+    EXPECT_NEAR(result.commands[0].arcLength, 2.0, 1e-9);
+    // Recompression must not have merged across the command: at least
+    // two output pieces remain (one per side of the break).
+    EXPECT_GE(result.path.numPieces(), 2u);
+}
+
+TEST(PlanningSegmentConverterTest, PassthroughCommandCarriesParsedMetadata) {
+    // A structured parse attached to a PlanningCommand (e.g. by the
+    // Klipper bridge) must survive conversion onto the PassthroughCommand.
+    Position a{}, b{};
+    b[0] = 10.0;
+    std::vector<PlanningSegment> segs;
+    segs.push_back(makeLineSegment(a, b));
+
+    GCode::PlanningCommand cmd;
+    cmd.lineNumber = 5;
+    cmd.text = "SET_PRESSURE_ADVANCE ADVANCE=0.04";
+    cmd.afterSegmentIndex = 1;
+    cmd.parsed.emplace();
+    cmd.parsed->code = "SET_PRESSURE_ADVANCE";
+    cmd.parsed->namedParams["ADVANCE"] = "0.04";
+    std::vector<GCode::PlanningCommand> cmds{cmd};
+
+    auto result = piecewiseNurbsFromSegments(
+        segs, SegmentRecompressOptions{}, &cmds);
+    ASSERT_EQ(result.commands.size(), 1u);
+    ASSERT_TRUE(result.commands[0].parsed.has_value());
+    EXPECT_EQ(result.commands[0].parsed->code, "SET_PRESSURE_ADVANCE");
+    EXPECT_EQ(result.commands[0].parsed->getNamed("ADVANCE"), "0.04");
+}
+
+TEST(PlanningSegmentConverterTest, NoCommandsKeepsLegacyBehaviour) {
+    Position a{}, b{};
+    b[0] = 10.0;
+    std::vector<PlanningSegment> segs;
+    segs.push_back(makeLineSegment(a, b));
+
+    auto result = piecewiseNurbsFromSegments(
+        segs, SegmentRecompressOptions{}, nullptr);
+    EXPECT_TRUE(result.commands.empty());
+}

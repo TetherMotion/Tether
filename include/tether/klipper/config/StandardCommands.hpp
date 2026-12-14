@@ -104,6 +104,35 @@ inline KlipperConfig& withStandardCommands(KlipperConfig& config, uint32_t clock
           .addCommand("i2c_transfer oid=%c write=%*s read_len=%u")
           .addResponse("i2c_response oid=%c i2c_bus_status=%c"
                        " response=%*s");
+    // src/i2ccmds.c DECL_ENUMERATIONs — values from src/i2ccmds.h.
+    config.addEnumValue("i2c_bus_status", "SUCCESS", 0);
+    config.addEnumValue("i2c_bus_status", "NACK", 1);
+    config.addEnumValue("i2c_bus_status", "BUS_TIMEOUT", 2);
+    config.addEnumValue("i2c_bus_status", "START_NACK", 3);
+    config.addEnumValue("i2c_bus_status", "START_READ_NACK", 4);
+
+    // DS18B20 1-Wire temperature sensor — upstream firmware
+    // src/onewire.c (dict ids -6/-7/149).
+    config.addCommand("config_ds18b20 oid=%c serial=%*s"
+                      " max_error_count=%c")
+          .addCommand("query_ds18b20 oid=%c clock=%u rest_ticks=%u"
+                      " min_value=%i max_value=%i")
+          .addResponse("ds18b20_result oid=%c next_clock=%u value=%i"
+                       " fault=%u");
+
+    // SPI thermocouple/RTD temperature sensors — upstream firmware
+    // src/thermocouple.c (dict ids 70/71/144); the MCU performs the
+    // SPI transactions and streams thermocouple_result frames.
+    config.addCommand("config_thermocouple oid=%c spi_oid=%c"
+                      " thermocouple_type=%c")
+          .addCommand("query_thermocouple oid=%c clock=%u rest_ticks=%u"
+                      " min_value=%u max_value=%u max_invalid_count=%c")
+          .addResponse("thermocouple_result oid=%c next_clock=%u"
+                       " value=%u fault=%c");
+    config.addEnumValue("thermocouple_type", "MAX31855", 0);
+    config.addEnumValue("thermocouple_type", "MAX31856", 1);
+    config.addEnumValue("thermocouple_type", "MAX31865", 2);
+    config.addEnumValue("thermocouple_type", "MAX6675", 3);
 
     // Analog in
     config.addCommand("config_analog_in oid=%c pin=%u")
@@ -164,6 +193,99 @@ inline KlipperConfig& withStandardCommands(KlipperConfig& config, uint32_t clock
           .addCommand("query_mpu9250 oid=%c rest_ticks=%u")
           .addCommand("query_mpu9250_status oid=%c");
 
+    // LDC1612 inductive distance sensor — upstream firmware
+    // src/sensor_ldc1612.c (dict ids -25..-29).  I2C carries the
+    // register file; samples stream via sensor_bulk_data.
+    config.addCommand("config_ldc1612 oid=%c i2c_oid=%c")
+          .addCommand("config_ldc1612_with_intb oid=%c i2c_oid=%c"
+                      " intb_pin=%c")
+          .addCommand("ldc1612_attach_trigger_analog oid=%c"
+                      " trigger_analog_oid=%c")
+          .addCommand("query_ldc1612 oid=%c rest_ticks=%u")
+          .addCommand("query_status_ldc1612 oid=%c");
+    // src/sensor_ldc1612.c DECL_ENUMERATION.
+    config.addEnumValue("ldc1612_error:", "SENSOR_REPORTS_ERROR", 0);
+    config.addEnumValue("ldc1612_error:", "I2C_STATUS_ERROR", 1);
+    config.addEnumValue("ldc1612_error:", "I2C_DATA_ERROR", 2);
+    config.addEnumValue("ldc1612_error:", "INVALID_READ_DATA", 3);
+
+    // ADS1220 24-bit SPI ADC — upstream src/sensor_ads1220.c.
+    config.addCommand("config_ads1220 oid=%c spi_oid=%c"
+                      " data_ready_pin=%u")
+          .addCommand("query_ads1220 oid=%c rest_ticks=%u")
+          .addCommand("query_ads1220_status oid=%c")
+          .addCommand("ads1220_attach_trigger_analog oid=%c"
+                      " trigger_analog_oid=%c");
+
+    // ADS131M02/M04 multi-channel SPI ADC — upstream
+    // src/sensor_ads131m0x.c.
+    config.addCommand("config_ads131m0x oid=%c spi_oid=%c channel=%c"
+                      " num_channels=%c data_ready_pin=%u")
+          .addCommand("query_ads131m0x oid=%c rest_ticks=%u")
+          .addCommand("query_ads131m0x_status oid=%c")
+          .addCommand("ads131m0x_attach_trigger_analog oid=%c"
+                      " trigger_analog_oid=%c");
+    config.addEnumValue("ads131m0x_error:", "SENSOR_ERROR_CRC", 1);
+    config.addEnumValue("ads131m0x_error:", "SENSOR_ERROR_RESET", 2);
+
+    // HX71x load-cell ADC — upstream src/sensor_hx71x.c.
+    config.addCommand("config_hx71x oid=%c gain_channel=%c dout_pin=%u"
+                      " sclk_pin=%u")
+          .addCommand("query_hx71x oid=%c rest_ticks=%u")
+          .addCommand("query_hx71x_status oid=%c")
+          .addCommand("hx71x_attach_trigger_analog oid=%c"
+                      " trigger_analog_oid=%c");
+
+    // MCU analog-in trigger attachment (analog_in.c).
+    config.addCommand("analog_in_attach_trigger_analog oid=%c"
+                      " trigger_analog_oid=%c");
+
+    // Trigger-analog + SOS filter — upstream src/trigger_analog.c,
+    // src/sos_filter.c (dict ids -12..-21, 148).  Used by
+    // probe_eddy_current's descend/tap probe sessions.
+    config.addCommand("config_sos_filter oid=%c max_sections=%c")
+          .addCommand("sos_filter_set_section oid=%c section_idx=%c"
+                      " sos0=%i sos1=%i sos2=%i sos3=%i sos4=%i")
+          .addCommand("sos_filter_set_state oid=%c section_idx=%c"
+                      " state0=%i state1=%i")
+          .addCommand("sos_filter_set_offset_scale oid=%c offset=%i"
+                      " scale=%i scale_frac_bits=%c auto_offset=%c")
+          .addCommand("sos_filter_set_active oid=%c n_sections=%c"
+                      " coeff_frac_bits=%c")
+          .addCommand("config_trigger_analog oid=%c sos_filter_oid=%c")
+          .addCommand("trigger_analog_set_trigger oid=%c"
+                      " trigger_analog_type=%c trigger_value=%i")
+          .addCommand("trigger_analog_set_raw_range oid=%c raw_min=%i"
+                      " raw_max=%i")
+          .addCommand("trigger_analog_home oid=%c trsync_oid=%c"
+                      " trigger_reason=%c error_reason=%c clock=%u"
+                      " monitor_ticks=%u monitor_max=%u")
+          .addCommand("trigger_analog_query_state oid=%c")
+          .addResponse("trigger_analog_state oid=%c homing=%c"
+                       " homing_clock=%u");
+    config.addEnumValue("trigger_analog_type", "abs_ge", 0);
+    config.addEnumValue("trigger_analog_type", "gt", 1);
+    config.addEnumValue("trigger_analog_type", "diff_peak_gt", 2);
+    config.addEnumValue("trigger_analog_error:", "RAW_RANGE", 0);
+    config.addEnumValue("trigger_analog_error:", "OVERFLOW", 1);
+    config.addEnumValue("trigger_analog_error:", "MONITOR", 2);
+    config.addEnumValue("trigger_analog_error:", "SENSOR_SPECIFIC", 3);
+
+    // SPI angle sensors (AS5047D/A1333/TLE5012B/MT6816/MT6826S) —
+    // upstream src/spi_angle.c.
+    config.addCommand("config_spi_angle oid=%c spi_oid=%c"
+                      " spi_angle_type=%c")
+          .addCommand("query_spi_angle oid=%c clock=%u rest_ticks=%u"
+                      " time_shift=%c")
+          .addCommand("spi_angle_transfer oid=%c data=%*s")
+          .addResponse("spi_angle_transfer_response oid=%c clock=%u"
+                       " response=%*s");
+    config.addEnumValue("spi_angle_type", "a1333", 0);
+    config.addEnumValue("spi_angle_type", "as5047d", 1);
+    config.addEnumValue("spi_angle_type", "tle5012b", 2);
+    config.addEnumValue("spi_angle_type", "mt6816", 3);
+    config.addEnumValue("spi_angle_type", "mt6826s", 4);
+
     // TMC UART — upstream tmcuart command set (src/tmcuart.c @ ce7002b).
     config.addCommand("config_tmcuart oid=%c rx_pin=%u pull_up=%c"
                       " tx_pin=%u bit_time=%u")
@@ -172,6 +294,9 @@ inline KlipperConfig& withStandardCommands(KlipperConfig& config, uint32_t clock
 
     // Constants
     config.addConstant("CLOCK_FREQ", static_cast<int64_t>(clockFreqHz));
+    // src/*/adc.c DECL_CONSTANT — 12-bit ADC full scale (the common
+    // case; hc32f460 derives it from ADC1_PRECISION).
+    config.addConstant("ADC_MAX", 4095);
     // Float constants travel as strings (ConstantValue has no double).
     config.addConstantString("STATS_SUMSQ_BASE", "0.000256");
     config.addConstant("STEPPER_BOTH_EDGE", 1);

@@ -4,6 +4,7 @@
  */
 
 #include "tether/klipper/host/Reactor.hpp"
+#include "tether/klipper/host/ReactorTask.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -336,6 +337,18 @@ void Reactor::reportError(std::exception_ptr ep)
     stop();
 }
 
+void Reactor::reportTaskError(std::exception_ptr ep)
+{
+    if (!ep)
+        return;
+    // Defer through the async queue: unhandled_exception runs while the
+    // coroutine frame unwinds inside dispatch; reporting synchronously
+    // would reenter shutdown handlers mid-unwind.
+    post([this, ep = std::move(ep)]() mutable {
+        reportError(std::move(ep));
+    });
+}
+
 void Reactor::setErrorHandler(ErrorHandler handler)
 {
     m_impl->errorHandler = std::move(handler);
@@ -381,6 +394,14 @@ void Reactor::setFdWake(FdHandle handle, bool readWake, bool writeWake)
 bool Reactor::dispatchCycle(int timeoutMs)
 {
     Impl& impl = *m_impl;
+    // Mark this thread as the reactor dispatch context so coroutine
+    // promises can route uncaught task exceptions to the error path.
+    struct ReactorContextGuard {
+        Reactor* prev;
+        explicit ReactorContextGuard(Reactor* r)
+            : prev(detail::t_currentReactor) { detail::t_currentReactor = r; }
+        ~ReactorContextGuard() { detail::t_currentReactor = prev; }
+    } contextGuard(this);
     auto pollFds = buildPollSet(impl.fds, impl.pipeReadFd);
 
     if (!pollFds.empty())
@@ -711,6 +732,17 @@ bool ReactorMutex::test() const
         return false;
     std::lock_guard<std::mutex> lock(m_state->mutex);
     return m_state->locked;
+}
+
+std::optional<ReactorMutex::Guard> ReactorMutex::tryLock()
+{
+    if (!m_state)
+        return Guard{};
+    std::lock_guard<std::mutex> lock(m_state->mutex);
+    if (m_state->locked)
+        return std::nullopt;
+    m_state->locked = true;
+    return Guard(m_state);
 }
 
 bool ReactorMutex::LockOperation::await_ready()

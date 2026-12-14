@@ -80,14 +80,17 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <deque>
 #include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -1056,44 +1059,121 @@ public:
     T timeAtArcLength(T s_query) const override {
         double s = static_cast<double>(s_query);
         if (arcs_.empty()) return T(0);
-        for (const auto& arc : arcs_) {
-            if (s <= arc.s1) {
-                if (arc.type == WeightedArcType::DWELL) {
-                    return static_cast<T>(arc.t0);
-                }
-                double dsLocal = s - arc.s0;
-                dsLocal = std::clamp(dsLocal, 0.0, arc.s1 - arc.s0);
-                double tau = 0.0;
-                if (arc.type == WeightedArcType::WALL) {
-                    tau = wallDuration(arc.s0, arc.s0 + dsLocal);
-                } else if (dsLocal >= arc.s1 - arc.s0 -
-                                      1e-13 * (1.0 + arc.length())) {
-                    tau = arc.duration;
-                } else {
-                    // A stored trajectory is forward-moving by construction.
-                    // Bisection over its known duration is therefore monotone
-                    // and avoids quartic/cubic roots beyond a deceleration arc.
-                    double lo = 0.0;
-                    double hi = arc.duration;
-                    for (int iter = 0; iter < 100; ++iter) {
-                        const double mid = 0.5 * (lo + hi);
-                        const double distance =
-                            arc.type == WeightedArcType::SINGULAR
-                                ? SingularJSeg::ds(arc.v0, arc.a0,
-                                                   arc.j_star, mid)
-                                : SnapSeg::ds(arc.v0, arc.a0, arc.j0,
-                                              arc.sigma, mid);
-                        if (distance < dsLocal) lo = mid;
-                        else hi = mid;
-                        if (hi - lo <= 1e-13 * (1.0 + arc.duration)) break;
-                    }
-                    tau = 0.5 * (lo + hi);
-                }
-                return static_cast<T>(arc.t0 + tau);
+        // Binary search for the first arc with s1 >= s. The arcs tile the
+        // path consecutively (a forward-moving trajectory), so the s1
+        // sequence is non-decreasing — zero-length dwells share their
+        // position key, which the partition point tolerates. This finds
+        // exactly the arc the former linear scan would return.
+        std::size_t lo = 0, hi = arcs_.size();
+        while (lo < hi) {
+            const std::size_t mid = (lo + hi) / 2;
+            if (arcs_[mid].s1 < s) lo = mid + 1;
+            else hi = mid;
+        }
+        if (lo < arcs_.size()) {
+            const auto& arc = arcs_[lo];
+            if (arc.type == WeightedArcType::DWELL) {
+                return static_cast<T>(arc.t0);
             }
+            return static_cast<T>(arc.t0 + invertNonzeroArcAtPosition(arc, s));
         }
         return static_cast<T>(totalTime_);
     }
+
+    /**
+     * @brief Side-aware time queries: exact at dwell boundaries.
+     */
+    T timeAtArcLengthLeft(T s_query) const override {
+        const double q = static_cast<double>(s_query);
+        if (arcs_.empty()) return T(0);
+        const double eps = std::max(
+            1e-12, static_cast<double>(this->totalLength()) * 1e-12);
+        if (q <= eps) return T(0);
+        // Binary search for the first arc with s1 >= q - eps, then scan
+        // forward with the original windowed condition. Arcs before the
+        // partition point have s1 < q - eps and so fail q <= s1 + eps —
+        // they can never match, hence skipping them is exact. The forward
+        // scan only traverses the local dwell cluster before the matching
+        // nonzero-length arc.
+        std::size_t lo = 0, hi = arcs_.size();
+        while (lo < hi) {
+            const std::size_t mid = (lo + hi) / 2;
+            if (arcs_[mid].s1 < q - eps) lo = mid + 1;
+            else hi = mid;
+        }
+        for (std::size_t i = lo; i < arcs_.size(); ++i) {
+            const auto& arc = arcs_[i];
+            if (arc.s1 > arc.s0 + eps && q >= arc.s0 - eps &&
+                q <= arc.s1 + eps) {
+                return static_cast<T>(arc.t0 +
+                                      invertNonzeroArcAtPosition(arc, q));
+            }
+            // Once s0 passes q + eps the window can never match again
+            // (s0 is non-decreasing along the consecutive tiling).
+            if (arc.s0 > q + eps) break;
+        }
+        // Beyond the last nonzero-progress motion: return its end time
+        // (this excludes trailing dwells). Scan backwards — the first
+        // nonzero-length arc from the end is the last one overall.
+        for (std::size_t i = arcs_.size(); i-- > 0;) {
+            if (arcs_[i].s1 > arcs_[i].s0 + eps)
+                return static_cast<T>(arcs_[i].t0 + arcs_[i].duration);
+        }
+        return T(0);
+    }
+
+    /**
+     * @brief Side-aware time queries: exact at dwell boundaries.
+     */
+    T timeAtArcLengthRight(T s_query) const override {
+        const double q = static_cast<double>(s_query);
+        if (arcs_.empty()) return T(0);
+        const double eps = std::max(
+            1e-12, static_cast<double>(this->totalLength()) * 1e-12);
+        if (q <= eps) {
+            double t = 0.0;
+            for (const auto& arc : arcs_) {
+                if (std::abs(arc.s0) <= eps && std::abs(arc.s1) <= eps) {
+                    t = std::max(t, arc.t0 + arc.duration);
+                } else {
+                    break;
+                }
+            }
+            return static_cast<T>(t);
+        }
+        // Same binary-search + local scan acceleration as
+        // timeAtArcLengthLeft — exact because arcs before the partition
+        // point cannot satisfy the window condition.
+        std::size_t lo = 0, hi = arcs_.size();
+        while (lo < hi) {
+            const std::size_t mid = (lo + hi) / 2;
+            if (arcs_[mid].s1 < q - eps) lo = mid + 1;
+            else hi = mid;
+        }
+        for (std::size_t i = lo; i < arcs_.size(); ++i) {
+            const auto& arc = arcs_[i];
+            if (arc.s1 > arc.s0 + eps && q >= arc.s0 - eps &&
+                q <= arc.s1 + eps) {
+                double t = arc.t0 + invertNonzeroArcAtPosition(arc, q);
+                if (std::abs(q - arc.s1) <= eps) {
+                    for (std::size_t j = i + 1; j < arcs_.size(); ++j) {
+                        const auto& nx = arcs_[j];
+                        if (std::abs(nx.s0 - q) <= eps &&
+                            std::abs(nx.s1 - q) <= eps) {
+                            t = std::max(t, nx.t0 + nx.duration);
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                return static_cast<T>(t);
+            }
+            if (arc.s0 > q + eps) break;
+        }
+        return static_cast<T>(totalTime_);
+    }
+
+    bool hasSideAwareTimeAtArcLength() const override { return true; }
 
     Vec<Dim, T> position(T t) const override {
         auto [arcIdx, tau, s, v, a, eta] = locateAndState(t);
@@ -1360,6 +1440,39 @@ private:
         }
 
         return {idx, tau, s, v, a, jerk};
+    }
+
+    /**
+     * @brief Invert one nonzero-progress arc at arc length s.
+     * @param arc Arc to invert (must have s1 > s0).
+     * @param s   Arc length within the arc.
+     * @return Elapsed time from the arc start.
+     */
+    double invertNonzeroArcAtPosition(const Arc& arc, double s) const {
+        double dsLocal = s - arc.s0;
+        dsLocal = std::clamp(dsLocal, 0.0, arc.s1 - arc.s0);
+        if (arc.type == WeightedArcType::WALL) {
+            return wallDuration(arc.s0, arc.s0 + dsLocal);
+        }
+        if (dsLocal >= arc.s1 - arc.s0 - 1e-13 * (1.0 + arc.length())) {
+            return arc.duration;
+        }
+        // A stored trajectory is forward-moving by construction. Bisection
+        // over its known duration is therefore monotone and avoids
+        // quartic/cubic roots beyond a deceleration arc.
+        double lo = 0.0;
+        double hi = arc.duration;
+        for (int iter = 0; iter < 100; ++iter) {
+            const double mid = 0.5 * (lo + hi);
+            const double distance =
+                arc.type == WeightedArcType::SINGULAR
+                    ? SingularJSeg::ds(arc.v0, arc.a0, arc.j_star, mid)
+                    : SnapSeg::ds(arc.v0, arc.a0, arc.j0, arc.sigma, mid);
+            if (distance < dsLocal) lo = mid;
+            else hi = mid;
+            if (hi - lo <= 1e-13 * (1.0 + arc.duration)) break;
+        }
+        return 0.5 * (lo + hi);
     }
 
     /**
@@ -2617,12 +2730,79 @@ private:
                 static_cast<T>(s), T(0), T(0), path_));
         }
 
+        // Worst-case jerk the pulse construction can command. The
+        // coupling reserve for the c·T·η term must cover the jerk that
+        // can physically coincide with high acceleration inside a pulse.
+        // The pulse construction itself caps peak jerk at
+        // min(jerkBound, sqrt(accel·snap)) — see makePulse() — so the
+        // reserve uses that pulse-realizable jerk rather than the raw
+        // configured jerk limit (which no pulse ever reaches, and whose
+        // use would make realistic extruder configurations infeasible
+        // outright). Because the pulse-realizable jerk depends on the
+        // accel bound and the reserve is computed before the pass, the
+        // initial (largest) accel budget is used — the piece accel bound
+        // only shrinks from here, so the reserve stays sound throughout.
+        // ── Jerk/accel consistency resolution for coupled axes ──────
+        // The worst-case coincidence reserve |f′·T|·η in the coupled
+        // acceleration constraint assumes pulse jerk peaks simultaneously
+        // with peak acceleration — realizable for triangular pulses, so
+        // the reserve is genuine, not pessimistic slack. When tight
+        // coupled limits make that reserve alone exceed the axis
+        // acceleration budget, the correct planner response is to reduce
+        // the jerk the pulse may command: the pair (A, J) is a joint
+        // control-space tradeoff, and feasibility only requires *some*
+        // consistent combination. The split chosen here caps the reserve
+        // at half the axis acceleration budget — reserving the other
+        // half as acceleration authority — because move time is far more
+        // sensitive to acceleration than to jerk. The reduced budget is
+        // enforced on the piece jerk bound itself, so the pulse can
+        // never command jerk beyond what the reserve accounted for:
+        // the reserve stays sound by construction. Gain coverage uses
+        // the law's upper bound over the piece velocity range (exact
+        // for linear laws, conservative for velocity-dependent ones).
+        if (limits_.axis.hasFeedforwardCoupling()) {
+            double jerkCap = bounds.jerk;
+            const double vRange = std::max(bounds.velocity, 1.0);
+            for (std::size_t pi = 0; pi < authCoeffs.size(); ++pi) {
+                const auto& c = authCoeffs[pi];
+                for (std::size_t i = 0; i < Dim && i < c.tangent.size(); ++i) {
+                    const double Ti = std::abs(c.tangent[i]);
+                    if (Ti < 1e-9) continue;
+                    double gmax = 0.0;
+                    if (limits_.axis.feedforwardLaws[i]) {
+                        gmax = limits_.axis.feedforwardLaws[i]->maxGain(vRange);
+                    } else {
+                        gmax = std::abs(static_cast<double>(
+                            limits_.axis.velocityFeedforward[i]));
+                    }
+                    if (gmax * Ti < 1e-12) continue;
+                    const double amaxI =
+                        static_cast<double>(limits_.axis.maxAcceleration[i]);
+                    if (amaxI <= 0.0) continue;
+                    // Reserve cap: half the axis budget for jerk
+                    // coincidence, half retained as accel authority.
+                    const double cap = 0.5 * amaxI / (gmax * Ti);
+                    jerkCap = std::min(jerkCap, cap);
+                }
+            }
+            if (jerkCap < bounds.jerk) {
+                bounds.jerk = std::max(jerkCap, 1.0);
+            }
+        }
+
+        const double etaBudgetShared = std::min(
+            bounds.jerk,
+            std::sqrt(std::max(bounds.acceleration, 1.0) * bounds.snap));
+        // Worst-case snap budget for the c·snap jerk-coupling reserve.
+        const double snapBudget = bounds.snap;
         const auto accelBoundsAt = [&](size_t i, double velocity) {
-            return accelBoundsFromCoeffs(authCoeffs[i], velocity);
+            return accelBoundsFromCoeffs(authCoeffs[i], velocity,
+                                         etaBudgetShared);
         };
         const auto etaBoundsAt = [&](size_t i, double velocity,
                                      double accel) -> EtaBounds {
-            return etaBoundsFromCoeffs(authCoeffs[i], velocity, accel);
+            return etaBoundsFromCoeffs(authCoeffs[i], velocity, accel,
+                                       snapBudget);
         };
 
         // Acceleration constraints depend on speed. The symmetric
@@ -2686,9 +2866,21 @@ private:
                 const auto [aMin, aMax] = accelBoundsAt(pi, v);
                 return std::min(aMax, -aMin);
             };
+            // Coupled velocity feasibility: the physical velocity demand
+            // of feedforward-coupled axes (v + c·a in the worst-case
+            // sign alignment) must fit the axis velocity limit. The
+            // trial accel is the piece's own symmetric authority at v,
+            // capped by the running accel bound — consistent with what
+            // the pulse can actually command here.
+            const auto coupledVelOk = [&](double v, double aSym) {
+                return coupledVelocityFeasible(
+                    authCoeffs[pi], v,
+                    std::min(aSym, bounds.acceleration));
+            };
 
             double symmetric = symmetricAt(vLocal);
             if (symmetric < accelHeadroom ||
+                !coupledVelOk(vLocal, symmetric) ||
                 !pulseFits(vLocal,
                            std::min(symmetric, bounds.acceleration),
                            bounds.jerk)) {
@@ -2697,6 +2889,7 @@ private:
                     const double mid = 0.5 * (lo + hi);
                     const double sym = symmetricAt(mid);
                     if (sym >= accelHeadroom &&
+                        coupledVelOk(mid, sym) &&
                         pulseFits(mid,
                                   std::min(sym, bounds.acceleration),
                                   bounds.jerk)) lo = mid;
@@ -3469,36 +3662,299 @@ private:
         return std::max(limit, 0.0);
     }
 
-    /**Acceleration bounds [a_min, a_max] from point coefficients. */
+    /**
+     * @brief Effective compensation-law jet for an axis at a point.
+     *
+     * Evaluates the axis's feedforward law at the instantaneous axis
+     * velocity `T_axis·v` and returns its derivative jet
+     * `(f, f′, f″, f‴)`. Resolution: a non-null entry in
+     * `feedforwardLaws` takes precedence over the scalar
+     * `velocityFeedforward` coefficient (the degenerate linear law).
+     * Returns the zero jet — no coupling — when neither is configured,
+     * or when the `feedforwardRequiresOtherAxes` gate applies and no
+     * other axis has a significant tangent component here (the classic
+     * pressure-advance gate: no coupling on extrusion-only motion).
+     *
+     * The law itself implements one-sidedness and clamping: power-law
+     * and Cross-WLF compensation return the zero jet for non-positive
+     * axis velocity and vanishing derivatives beyond their compensation
+     * clamp, reproducing the application-side semantics exactly.
+     */
+    /**
+     * @brief Coupling coefficients for constraint evaluation at a point.
+     *
+     * `jet` is the law's derivative jet at the maximum-gain velocity of
+     * the transit range (the gain-position coefficients); `hmax` and
+     * `qmax` are the worst-case magnitudes of the second and third
+     * derivatives over the same range — needed because the curvature
+     * extrema generally occur at velocities other than the gain
+     * extremum, and piece-uniform control bounds must cover them
+     * independently. Zero throughout when no coupling applies.
+     */
+    struct CouplingCoeffs {
+        FeedforwardLawEval jet{};
+        double hmax = 0.0;
+        double qmax = 0.0;
+    };
+
+    CouplingCoeffs couplingCoeffsAtPoint(
+        const KinematicCoefficients& c, std::size_t axis, double v) const {
+        CouplingCoeffs out{};
+        const auto& law = limits_.axis.feedforwardLaws[axis];
+        const double ci =
+            static_cast<double>(limits_.axis.velocityFeedforward[axis]);
+        if (!law && ci == 0.0) return out;
+        if (limits_.axis.feedforwardRequiresOtherAxes[axis]) {
+            bool otherMoving = false;
+            for (std::size_t j = 0; j < c.dim; ++j) {
+                if (j != axis && std::abs(c.tangent[j]) > 1e-3) {
+                    otherMoving = true;
+                    break;
+                }
+            }
+            if (!otherMoving) return CouplingCoeffs{};
+        }
+        if (law) {
+            // Worst-case coefficients over the velocity range the pulse
+            // transits within the piece — see the law interface's
+            // evalAtMaxGain contract. The range in axis-velocity units
+            // is (0, T·v] for forward extrusion; for reverse axis motion
+            // the one-sided laws yield zero coupling themselves.
+            const double uMax = c.tangent[axis] * v;
+            if (uMax <= 0.0) return CouplingCoeffs{};
+            out.jet = law->evalAtMaxGain(uMax);
+            out.hmax = law->maxAbsSecondDeriv(uMax);
+            out.qmax = law->maxAbsThirdDeriv(uMax);
+            return out;
+        }
+        out.jet.f0 = ci * c.tangent[axis] * v;
+        out.jet.f1 = ci;
+        return out;
+    }
+
+    /**
+     * @brief Interval of the quadratic slack inequality containing zero.
+     *
+     * Solves |A·a² + B·a + C| ≤ budget for the connected component of
+     * feasible accelerations that contains a = 0, given that a = 0 is
+     * itself feasible (|C| ≤ budget — checked by the caller). The
+     * component ends in each direction at the nearest root of either
+     * boundary equation; directions without roots are unbounded and
+     * reported as ±infinity (the intersection with the path-level
+     * acceleration bound makes them finite downstream).
+     *
+     * Uses the numerically stable root formula. Caller guarantees A is
+     * non-negligible (the linear case is handled separately).
+     */
+    static std::pair<double, double> quadraticSlackInterval(
+        double A, double B, double C, double budget) {
+        double aLo = -std::numeric_limits<double>::infinity();
+        double aHi =  std::numeric_limits<double>::infinity();
+        for (const double sign : {1.0, -1.0}) {
+            // A·a² + B·a + (C − sign·budget) = 0
+            const double Cp = C - sign * budget;
+            const double disc = B * B - 4.0 * A * Cp;
+            if (disc < 0.0) continue;  // boundary never reached this side
+            const double sq = std::sqrt(disc);
+            // Stable form: q0 avoids the catastrophic cancellation.
+            const double q0 = -0.5 * (B + (B >= 0.0 ? sq : -sq));
+            double roots[2];
+            int nRoots = 0;
+            if (q0 != 0.0) {
+                roots[nRoots++] = q0 / A;
+                if (Cp != 0.0) roots[nRoots++] = Cp / q0;
+                else roots[nRoots++] = 0.0;
+            } else {
+                // B ± sq both ~0: degenerate double root at 0 or flat.
+                roots[nRoots++] = -B / (2.0 * A);
+            }
+            for (int r = 0; r < nRoots; ++r) {
+                const double x = roots[r];
+                if (!std::isfinite(x)) continue;
+                if (x > 0.0) aHi = std::min(aHi, x);
+                else if (x < 0.0) aLo = std::max(aLo, x);
+                else {
+                    // Boundary passes exactly through the origin: the
+                    // zero-control state sits on the constraint edge
+                    // (|C| = budget). The feasible component extends
+                    // only into the direction where the parabola
+                    // re-enters the band; the exit direction is the
+                    // sign of q′(0)·sign(C) = B·sign(C).
+                    if (B * (C >= 0.0 ? 1.0 : -1.0) > 0.0) {
+                        aHi = std::min(aHi, 0.0);
+                    } else {
+                        aLo = std::max(aLo, 0.0);
+                    }
+                }
+            }
+        }
+        return {aLo, aHi};
+    }
+
+    /**
+     * @brief Acceleration bounds [a_min, a_max] from point coefficients.
+     *
+     * For axes with a feedforward compensation law f, the constraint
+     * applies to the *physical* acceleration the hardware executes.
+     * With u = T_i·v the instantaneous axis velocity and
+     * (g, h) = (f′(u), f″(u)) the law's first two derivatives there,
+     * the demand chain gives
+     *
+     *   a_phys,i = a_e + f′(v_e)·j_e + f″(v_e)·a_e²
+     *            = h·T_i²·a²
+     *            + (T_i + 2h·T_i·κ_i·v² + 3g·κ_i·v)·a
+     *            + (κ_i·v² + h·κ_i²·v⁴ + g·jounce_i·v³)
+     *            + g·T_i·η
+     *
+     * — a quadratic in the control variable a with velocity-dependent
+     * scalar coefficients, plus the not-yet-bounded jerk term. The
+     * nonlinear structure appears because differentiating the offset
+     * chain twice picks up f″·(dv_e/dt)²: the physical acceleration
+     * responds quadratically to the nominal one whenever the
+     * compensation gain itself changes with velocity. For the linear
+     * law (h = 0, g = c constant) the expression collapses exactly to
+     * the original coupled-linear form.
+     *
+     * The jerk η is worst-cased over ±etaBudget exactly as in the
+     * linear treatment (the reserve is sound because piece jerk bounds
+     * only shrink). The quadratic slack inequality
+     * |A·a² + B·a + C| ≤ budget is then solved analytically for the
+     * connected feasible component containing a = 0 — see
+     * quadraticSlackInterval(). Law coefficients are worst-case over
+     * the velocity range the pulse transits (the laws'
+     * evalAtMaxGain/maxAbsSecondDeriv contracts), since piece-uniform
+     * control bounds apply across the whole range — instantaneous
+     * evaluation at the probe velocity provably escapes the
+     * amplification where the clamp zeroes derivatives at cruise.
+     * The remaining within-piece approximation class is identical to
+     * the classical geometric terms (κv² etc. are likewise only
+     * evaluated at probe points). The post-planning certifier closes
+     * the loop exactly.
+     */
     std::pair<double, double> accelBoundsFromCoeffs(
-        const KinematicCoefficients& c, double v) const {
+        const KinematicCoefficients& c, double v, double etaBudget = 0.0) const {
         double a_min = -static_cast<double>(limits_.path.maxPathAcceleration);
         double a_max =  static_cast<double>(limits_.path.maxPathAcceleration);
 
         double v2 = v * v;
+        double v3 = v2 * v;
+        double v4 = v2 * v2;
         for (size_t i = 0; i < Dim && i < c.tangent.size(); ++i) {
             double Ti = c.tangent[i];
-            double kappai_v2 = c.curvature[i] * v2;
+            double ki = c.curvature[i];
+            double kappai_v2 = ki * v2;
             double axMaxI = static_cast<double>(limits_.axis.maxAcceleration[i]);
 
-            if (std::abs(Ti) > static_cast<double>(MathConstants::EPSILON)) {
-                double a_lo = (-axMaxI - kappai_v2) / Ti;
-                double a_hi = ( axMaxI - kappai_v2) / Ti;
-                if (a_lo > a_hi) std::swap(a_lo, a_hi);
-                a_min = std::max(a_min, a_lo);
-                a_max = std::min(a_max, a_hi);
-            } else {
-                if (std::abs(kappai_v2) > axMaxI) {
-                    return {1.0, -1.0};  // infeasible
-                }
+            const CouplingCoeffs cc = couplingCoeffsAtPoint(c, i, v);
+            const double g = cc.jet.f1;
+            const double hmax = cc.hmax;
+            // Worst-case reserve for the uncontrolled jerk contribution.
+            const double reserve = std::abs(g * Ti) * etaBudget;
+            const double budget = axMaxI - reserve;
+
+            // Reserve collapse: even the zero-control state violates the
+            // axis budget — no feasible acceleration exists here.
+            if (budget <= 0.0) {
+                return {1.0, -1.0};  // infeasible
             }
+
+            // The physical acceleration's coefficients in the control
+            // variable a are *linear* in the law curvature h (see the
+            // demand-chain expansion). The true h at any instant lies
+            // within ±hmax, so evaluating the slack inequality at both
+            // extreme signs covers every intermediate value rigorously:
+            // for fixed a the polynomial is linear in h, hence its value
+            // at any interior h is a convex combination of the extremes
+            // and cannot exceed them in magnitude. Each extreme is a
+            // self-consistent quadratic slack problem; the feasible
+            // acceleration must lie in the intersection.
+            double axisLo = -std::numeric_limits<double>::infinity();
+            double axisHi =  std::numeric_limits<double>::infinity();
+            bool axisInfeasible = false;
+            const double hSigns[2] = {1.0, -1.0};
+            for (int hs = 0; hs < 2; ++hs) {
+                const double h = hmax * hSigns[hs];
+                // Quadratic/linear/constant coefficients of the physical
+                // acceleration in the control variable a; identical to
+                // the uncoupled form when g = h = 0 and to the original
+                // linear coupling when h = 0.
+                const double A2 = h * Ti * Ti;
+                const double B =
+                    Ti + 2.0 * h * Ti * ki * v2 + 3.0 * g * ki * v;
+                const double constTerm =
+                    kappai_v2 + h * ki * ki * v4 + g * c.jounce[i] * v3;
+
+                if (std::abs(A2) > 1e-12) {
+                    if (std::abs(constTerm) > budget) {
+                        axisInfeasible = true;
+                        break;
+                    }
+                    const auto [qLo, qHi] =
+                        quadraticSlackInterval(A2, B, constTerm, budget);
+                    axisLo = std::max(axisLo, qLo);
+                    axisHi = std::min(axisHi, qHi);
+                } else if (std::abs(B) >
+                           static_cast<double>(MathConstants::EPSILON)) {
+                    double a_lo = (-budget - constTerm) / B;
+                    double a_hi = ( budget - constTerm) / B;
+                    if (a_lo > a_hi) std::swap(a_lo, a_hi);
+                    axisLo = std::max(axisLo, a_lo);
+                    axisHi = std::min(axisHi, a_hi);
+                } else {
+                    if (std::abs(constTerm) > budget) {
+                        axisInfeasible = true;
+                        break;
+                    }
+                }
+                // Linear coupling (hmax = 0): both sign passes are
+                // identical — one suffices.
+                if (hmax == 0.0) break;
+            }
+            if (axisInfeasible) {
+                return {1.0, -1.0};  // infeasible
+            }
+            a_min = std::max(a_min, axisLo);
+            a_max = std::min(a_max, axisHi);
         }
         return {a_min, a_max};
     }
 
-    /**Eta bounds [eta_min, eta_max] from point coefficients. */
+    /**
+     * @brief Eta bounds [eta_min, eta_max] from point coefficients.
+     *
+     * For coupled axes the physical jerk demand generalizes the linear
+     * j_phys = j + c·s chain. Differentiating the acceleration demand
+     * once more gives
+     *
+     *   j_phys,i = j_e + f′·s_e + 3f″·a_e·j_e + f‴·a_e³
+     *
+     * with a_e = T_i·a + κ_i·v² at the trial acceleration a and
+     * j_e = T_i·η + jounce_i·v³ + 3κ_i·v·a. Collecting the control
+     * variable η — which enters both j_e directly and the mixed term
+     * 3f″·a_e·j_e — yields the linear-in-η constraint
+     *
+     *   |alpha_eff·η + beta_eff| ≤ jmax_i − reserve
+     *
+     *   alpha_eff = T_i·(1 + 3h·(T_i·a + κ_i·v²))
+     *   beta_eff  = (jounce_i·v³ + 3κ_i·v·a)·(1 + 3h·(T_i·a + κ_i·v²))
+     *             + q·(T_i·a + κ_i·v²)³
+     *
+     * with (g, h, q) = (f′, f″, f‴) at the instantaneous axis velocity.
+     * The coefficient of η can pass through zero where
+     * 3f″·a_e ≈ −1 — the physical jerk there is locally insensitive to
+     * the tangential jerk control, a genuine nonlinear effect the
+     * constant-term branch handles. With h = q = 0 the form collapses
+     * exactly to the linear coupling.
+     *
+     * The snap reserve worst-cases the tangential snap component
+     * f′·T_i·σ over ±snapBudget — the same documented limitation as
+     * the linear treatment: geometric snap contributions would require
+     * fourth-order arc-length derivatives the path interface does not
+     * expose.
+     */
     EtaBounds etaBoundsFromCoeffs(
-        const KinematicCoefficients& c, double v, double a) const {
+        const KinematicCoefficients& c, double v, double a,
+        double snapBudget = 0.0) const {
         EtaBounds b;
         b.eta_min = -static_cast<double>(limits_.path.maxPathJerk);
         b.eta_max =  static_cast<double>(limits_.path.maxPathJerk);
@@ -3516,7 +3972,8 @@ private:
             b.eta_max = std::min(b.eta_max,  jEff);
         }
 
-        double v3 = v * v * v;
+        double v2 = v * v;
+        double v3 = v2 * v;
         double va = v * a;
         for (size_t i = 0; i < Dim && i < c.tangent.size(); ++i) {
             double alpha = c.tangent[i];
@@ -3524,6 +3981,71 @@ private:
             double jMaxI = static_cast<double>(limits_.axis.maxJerk[i]);
 
             if (!limits_.axis.jerkLimitEnabled || jMaxI <= 0.0) continue;
+
+            // Generalized coupling: worst-case derivative coverage over
+            // the transit range. The gain-position coefficients use the
+            // maximum-gain jet; the curvature h in the mixed term is
+            // worst-cased by evaluating both sign extremes (rigorous
+            // coverage — alpha/beta are linear in h, so interior values
+            // are convex combinations), and the cubic coefficient q is
+            // worst-cased as an additive reserve on the constant side:
+            // |X + q·a_e³| ≤ |X| + |q|·|a_e|³, so tightening the budget
+            // by |qmax·a_e³| is sound for every q in range.
+            const CouplingCoeffs cc = couplingCoeffsAtPoint(c, i, v);
+            const double g = cc.jet.f1;
+            if (g != 0.0 || cc.hmax != 0.0 || cc.qmax != 0.0) {
+                const double ae = alpha * a + c.curvature[i] * v2;
+                const double qReserve =
+                    std::abs(cc.qmax * ae * ae * ae);
+                double axisEtaLo =
+                    -std::numeric_limits<double>::infinity();
+                double axisEtaHi =
+                    std::numeric_limits<double>::infinity();
+                bool etaInfeasible = false;
+                for (const double hSign : {1.0, -1.0}) {
+                    const double h = cc.hmax * hSign;
+                    const double mix = 1.0 + 3.0 * h * ae;
+                    const double alphaH = alpha * mix;
+                    const double betaH = beta * mix;
+                    double jMaxIH =
+                        jMaxI - std::abs(g * c.tangent[i]) * snapBudget -
+                        qReserve;
+                    if (jMaxIH <= 0.0) {
+                        etaInfeasible = true;
+                        break;
+                    }
+                    if (std::abs(alphaH) >
+                        static_cast<double>(MathConstants::EPSILON)) {
+                        double lo = (-jMaxIH - betaH) / alphaH;
+                        double hi = ( jMaxIH - betaH) / alphaH;
+                        if (lo > hi) std::swap(lo, hi);
+                        axisEtaLo = std::max(axisEtaLo, lo);
+                        axisEtaHi = std::min(axisEtaHi, hi);
+                    } else {
+                        if (std::abs(betaH) > jMaxIH) {
+                            etaInfeasible = true;
+                            break;
+                        }
+                    }
+                    if (cc.hmax == 0.0) break;  // signs identical
+                }
+                if (etaInfeasible) {
+                    b.eta_min = 1.0;
+                    b.eta_max = -1.0;
+                    return b;
+                }
+                b.eta_min = std::max(b.eta_min, axisEtaLo);
+                b.eta_max = std::min(b.eta_max, axisEtaHi);
+                continue;
+            }
+
+            // Coupling reserve: worst-case f′·snap contribution.
+            jMaxI -= std::abs(g * c.tangent[i]) * snapBudget;
+            if (jMaxI <= 0.0) {
+                b.eta_min = 1.0;
+                b.eta_max = -1.0;
+                return b;
+            }
 
             if (std::abs(alpha) > static_cast<double>(MathConstants::EPSILON)) {
                 double eta_lo = (-jMaxI - beta) / alpha;
@@ -3540,6 +4062,46 @@ private:
             }
         }
         return b;
+    }
+
+    /**
+     * @brief Coupled velocity feasibility at (coeffs, v, aBudget).
+     *
+     * The physical velocity demand of a coupled axis is
+     *
+     *   v_phys,i = T_i·v + f′(u)·(T_i·a + κ_i·v²),   u = T_i·v
+     *
+     * which the planner must keep within ±vmax_i. The gain f′ is the
+     * law's derivative at the instantaneous axis velocity — constant c
+     * for linear PA, velocity-dependent for nonlinear laws. Since the
+     * velocity envelope is evaluated before the pulse shape is known,
+     * the accel contribution is worst-cased over ±aBudget with sign
+     * alignment:
+     *
+     *   |T_i|·v + |f′·T_i|·aBudget + |f′·κ_i|·v² ≤ vmax_i
+     *
+     * This is conservative during cruise (where a = 0 and the coupling
+     * term vanishes) but sound everywhere. Purely geometric for
+     * uncoupled axes — with f′ = 0 the check reduces to the classical
+     * per-axis velocity limit already present in the envelope.
+     */
+    bool coupledVelocityFeasible(const KinematicCoefficients& c, double v,
+                                 double aBudget) const {
+        if (!limits_.axis.hasFeedforwardCoupling()) return true;
+        const double v2 = v * v;
+        for (size_t i = 0; i < Dim && i < c.tangent.size(); ++i) {
+            const CouplingCoeffs cc = couplingCoeffsAtPoint(c, i, v);
+            const double g = cc.jet.f1;
+            if (g == 0.0) continue;
+            const double Ti = std::abs(c.tangent[i]);
+            const double demand = Ti * v +
+                                  std::abs(g * c.tangent[i]) * aBudget +
+                                  std::abs(g * c.curvature[i]) * v2;
+            if (demand > static_cast<double>(limits_.axis.maxVelocity[i])) {
+                return false;
+            }
+        }
+        return true;
     }
 
 
@@ -4777,6 +5339,69 @@ public:
 
             // Phase 3 — solve each non-empty piece between its effective
             // boundaries; original boundary velocities at the path ends.
+            //
+            // The per-piece solves are independent (each Solver owns its
+            // trimmed sub-path and mutable caches), so they run on a
+            // worker pool; arc assembly stays sequential to preserve
+            // ordering and first-failure semantics.
+            std::vector<std::vector<typename WSS::Arc>> subResults(
+                pcs.size());
+            std::vector<char> subOk(pcs.size(), 1);
+            std::vector<std::string> subFail(pcs.size());
+            {
+                std::atomic<size_t> work{0};
+                const size_t nWork = pcs.size();
+                const auto solveOne = [&](size_t i) {
+                    auto& pc = pcs[i];
+                    if (pc.sEnd - pc.sStart < 1e-9 || !pc.solver) return;
+                    const T subV0 = (i == 0)
+                        ? v0 : static_cast<T>(effB[i - 1]);
+                    const T subVEnd = (i == sp.size())
+                        ? endVelocity : static_cast<T>(effB[i]);
+                    auto subArcs =
+                        pc.solver->solve(subV0, subVEnd, pc.cacheSize);
+                    if (subArcs.empty()) {
+                        subOk[i] = 0;
+                        subFail[i] = pc.solver->failureReason();
+                        return;
+                    }
+                    for (auto& arc : subArcs) {
+                        arc.s0 += pc.sStart;
+                        arc.s1 += pc.sStart;
+                    }
+                    subResults[i] = std::move(subArcs);
+                };
+                unsigned hw = std::thread::hardware_concurrency();
+                const char* envT = std::getenv("TETHER_PLANNER_THREADS");
+                size_t nThreads = envT ? std::strtoul(envT, nullptr, 10)
+                                       : static_cast<size_t>(hw);
+                if (nThreads == 0) nThreads = 1;
+                nThreads = std::min(nThreads, std::max<size_t>(nWork, 1));
+                if (nThreads <= 1 || nWork < 64) {
+                    for (size_t i = 0; i < nWork; ++i) solveOne(i);
+                } else {
+                    // Hand out contiguous blocks: pieces solved
+                    // together were allocated together in Phase 1, so a
+                    // worker sweeping a block keeps its solver data
+                    // cache-local instead of chasing scattered pieces.
+                    constexpr size_t BLOCK = 256;
+                    std::vector<std::thread> pool;
+                    pool.reserve(nThreads);
+                    for (size_t t = 0; t < nThreads; ++t) {
+                        pool.emplace_back([&]() {
+                            for (;;) {
+                                const size_t i = work.fetch_add(BLOCK);
+                                if (i >= nWork) break;
+                                const size_t e =
+                                    std::min(i + BLOCK, nWork);
+                                for (size_t j = i; j < e; ++j)
+                                    solveOne(j);
+                            }
+                        });
+                    }
+                    for (auto& th : pool) th.join();
+                }
+            }
             for (size_t i = 0; i <= sp.size(); ++i) {
                 auto& pc = pcs[i];
 
@@ -4791,34 +5416,21 @@ public:
                 // Skip zero-length sub-paths (consecutive splits)
                 if (pc.sEnd - pc.sStart < 1e-9) continue;
 
-                const T subV0 = (i == 0)
-                    ? v0 : static_cast<T>(effB[i - 1]);
-                const T subVEnd = (i == sp.size())
-                    ? endVelocity : static_cast<T>(effB[i]);
-
-                auto subArcs =
-                    pc.solver->solve(subV0, subVEnd, pc.cacheSize);
-
-                if (subArcs.empty()) {
-                    failReason = pc.solver->failureReason();
+                if (!subOk[i]) {
+                    failReason = subFail[i];
                     return false;
                 }
-
                 if (firstSolve) {
                     tmpAStar = pc.solver->optimalAStar();
                     firstSolve = false;
                 }
                 tmpCost += pc.solver->costValue();
 
-                // Offset arc positions from sub-path local to global
-                for (auto& arc : subArcs) {
-                    arc.s0 += pc.sStart;
-                    arc.s1 += pc.sStart;
-                }
-
                 tmpArcs.insert(tmpArcs.end(),
-                               std::make_move_iterator(subArcs.begin()),
-                               std::make_move_iterator(subArcs.end()));
+                               std::make_move_iterator(
+                                   subResults[i].begin()),
+                               std::make_move_iterator(
+                                   subResults[i].end()));
             }
 
             arcs = std::move(tmpArcs);

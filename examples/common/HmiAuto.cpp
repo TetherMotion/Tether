@@ -205,36 +205,87 @@ HmiScreen autoScreen(const std::vector<CatalogSignal>& entries) {
 
 // ---- screen JSON ------------------------------------------------------
 
+/** Authored WebUI widget kind → native widget type. The native renderer
+ *  has display widgets; control widgets render as their readout. */
+static std::string authoredKindToType(const std::string& kind) {
+    if (kind == "alarmboard" || kind == "alarmbanner") return "alarms";
+    if (kind == "gauge" || kind == "bar" || kind == "digital" || kind == "lamp")
+        return kind;
+    return "digital";
+}
+
 HmiScreen parseScreenJson(const std::string& text) {
     HmiScreen screen;
     Json root = JsonParser(text).parse();
     const Json* ws = root.find("widgets");
     if (!ws || !ws->isArr()) return screen;
+    const bool authored = root.find("version") &&
+                          root.find("version")->str() == "hmi.screen.v1";
+    if (authored) {
+        if (const Json* sw = root.find("w")) screen.w = float(sw->num());
+        if (const Json* sh = root.find("h")) screen.h = float(sh->num());
+    }
     for (const Json& jw : ws->arr()) {
         WidgetSpec w;
-        if (const Json* t = jw.find("type")) w.type = t->str();
         auto num = [&](const char* k, float d) {
             const Json* j = jw.find(k); return j ? float(j->num()) : d;
         };
-        w.w = num("w", 160.f); w.h = num("h", 64.f);
-        if (const Json* opts = jw.find("options"); opts && opts->isObj())
-            for (auto& [k, v] : opts->obj())
-                w.options.emplace_back(k, v.str());
-        if (const Json* sigs = jw.find("signals"); sigs && sigs->isArr())
-            for (const Json& s : sigs->arr()) w.signals.push_back(s.str());
+        if (authored) {
+            if (const Json* k = jw.find("kind")) w.type = authoredKindToType(k->str());
+            w.x = num("x", -1.f); w.y = num("y", -1.f);
+            w.w = num("w", 160.f); w.h = num("h", 64.f);
+            auto opt = [&](const char* k, const char* v) {
+                if (const Json* j = jw.find(v)) {
+                    if (j->v.index() == 3) w.options.emplace_back(k, j->str());
+                    else if (j->v.index() == 2) {
+                        char b[32]; std::snprintf(b, sizeof b, "%g", j->num());
+                        w.options.emplace_back(k, b);
+                    }
+                }
+            };
+            opt("label", "label");
+            opt("unit", "unit");
+            opt("min", "min");
+            opt("max", "max");
+            opt("warn", "warn");
+            opt("crit", "crit");
+            opt("decimals", "decimals");
+            opt("maxRows", "maxRows");
+            if (const Json* text = jw.find("text"))
+                w.options.emplace_back("label", text->str());
+            if (const Json* vert = jw.find("vertical"))
+                w.options.emplace_back("orientation",
+                    vert->boolean() ? "vertical" : "horizontal");
+            if (const Json* sig = jw.find("signal"))
+                if (!sig->str().empty()) w.signals.push_back(sig->str());
+        } else {
+            if (const Json* t = jw.find("type")) w.type = t->str();
+            w.w = num("w", 160.f); w.h = num("h", 64.f);
+            if (const Json* opts = jw.find("options"); opts && opts->isObj())
+                for (auto& [k, v] : opts->obj())
+                    w.options.emplace_back(k, v.str());
+            if (const Json* sigs = jw.find("signals"); sigs && sigs->isArr())
+                for (const Json& s : sigs->arr()) w.signals.push_back(s.str());
+        }
         if (!w.type.empty()) screen.widgets.push_back(std::move(w));
     }
     return screen;
 }
 
 std::string screenToJson(const HmiScreen& screen) {
-    std::string o = "{\"widgets\":[";
+    std::string o = "{\"w\":";
+    { char b[16]; std::snprintf(b,16,"%.0f",double(screen.w)); o += b; }
+    o += ",\"h\":";
+    { char b[16]; std::snprintf(b,16,"%.0f",double(screen.h)); o += b; }
+    o += ",\"widgets\":[";
     for (size_t i = 0; i < screen.widgets.size(); ++i) {
         const WidgetSpec& w = screen.widgets[i];
         if (i) o += ',';
         o += "{\"type\":\""; o += w.type; o += "\"";
         o += ",\"w\":"; { char b[16]; std::snprintf(b,16,"%.0f",double(w.w)); o += b; }
         o += ",\"h\":"; { char b[16]; std::snprintf(b,16,"%.0f",double(w.h)); o += b; }
+        if (w.x >= 0) { o += ",\"x\":"; { char b[16]; std::snprintf(b,16,"%.0f",double(w.x)); o += b; } }
+        if (w.y >= 0) { o += ",\"y\":"; { char b[16]; std::snprintf(b,16,"%.0f",double(w.y)); o += b; } }
         if (!w.options.empty()) {
             o += ",\"options\":{";
             for (size_t j = 0; j < w.options.size(); ++j) {

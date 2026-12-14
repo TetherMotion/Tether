@@ -207,8 +207,7 @@ void RunoutHelper::handleReady()
 bool RunoutHelper::isPrinting() const
 {
     // Upstream: idle_timeout.get_status(now)["state"] == "Printing".
-    // The host2 tree has no idle_timeout module yet; a missing object
-    // means "not printing" (documented deviation — upstream would raise).
+    // A missing object means "not printing" (upstream would raise).
     auto obj = printer_->lookupObject("idle_timeout", nullptr);
     if (!obj)
         return false;
@@ -274,7 +273,9 @@ Task<void> RunoutHelper::runoutEventTask(double eventtime)
 {
     if (runoutPause_)
         co_await sleepUntil(*reactor_, eventtime + pauseDelay_);
-    co_await execGcode("PAUSE\n", runoutGcode_);
+    // Upstream pause_prefix is "PAUSE\n" only when runout_pause ran the
+    // pause_resume send_pause_command path.
+    co_await execGcode(runoutPause_ ? "PAUSE\n" : "", runoutGcode_);
 }
 
 void RunoutHelper::insertEventHandler(double /*eventtime*/)
@@ -283,8 +284,8 @@ void RunoutHelper::insertEventHandler(double /*eventtime*/)
     task.detach();
 }
 
-Task<void> RunoutHelper::execGcode(const std::string& prefix,
-                                   const std::string& templateName)
+Task<void> RunoutHelper::execGcode(std::string prefix,
+                                   std::string templateName)
 {
     try
     {

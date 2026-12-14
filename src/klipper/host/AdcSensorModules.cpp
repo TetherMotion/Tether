@@ -523,7 +523,7 @@ Task<std::vector<uint8_t>> ADS1220::readRegAsync(int reg, int byteCount)
 }
 
 Task<void> ADS1220::writeRegAsync(int reg,
-                                  const std::vector<uint8_t>& registerBytes)
+                                  std::vector<uint8_t> registerBytes)
 {
     std::vector<uint8_t> cmd;
     cmd.push_back(static_cast<uint8_t>(0x40 | (reg << 2) |
@@ -1194,6 +1194,10 @@ ADS1X1XChip::ADS1X1XChip(ConfigWrapper& config)
     compQueue_ = 0x0003;
     i2c_ = mcuI2cFromConfig(config, address_);
     mcu_ = &i2c_->getMcu();
+    // ReactorMutex must share the reactor's mutex state (upstream
+    // self.reactor.mutex); a default-constructed one has no state.
+    if (printer_)
+        mutex_ = printer_->reactor().mutex();
     if (PrinterPins* ppins = lookupPins(printer_))
         ppins->registerChip(name_, this);
     if (printer_)

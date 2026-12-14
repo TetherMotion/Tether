@@ -16,9 +16,10 @@
  *
  * Each field maps to one fixed-size scalar registry entry via
  * setSchema({entryIds}, {fieldSizes}). A configured stream binds the
- * ring only if every configured entry is covered — otherwise the
- * session silently falls back to interval polling. Variable-length
- * entries (String/Binary/Struct/Array) can never ring-bind.
+ * ring only if every configured entry is covered by a compatible field —
+ * otherwise the session silently falls back to interval polling.
+ * Variable-length entries can ring-bind through variable ring fields or
+ * invariant-size fixed ring fields (see docs/IOProtocolStreaming.md).
  *
  *   ./tether_io_ring_stream [--port 42784]
  */

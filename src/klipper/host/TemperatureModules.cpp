@@ -27,6 +27,7 @@
 #include "tether/klipper/host/McuSerial.hpp"
 #include "tether/klipper/host/Pins.hpp"
 #include "tether/klipper/host/SpiTemperature.hpp"
+#include "tether/klipper/host/TemperatureProbe.hpp"
 
 namespace tether::klipper::host {
 
@@ -630,6 +631,7 @@ PrinterADCtoTemperature::PrinterADCtoTemperature(
     if (!ppins)
         throw ConfigError("pins object not available");
     auto pinObj = ppins->setupPin("adc", config.get("sensor_pin"));
+    adcPinObj_ = pinObj;
     mcuAdc_ = dynamic_cast<AdcPin*>(pinObj.get());
     if (!mcuAdc_)
         throw ConfigError("sensor_pin did not produce an adc object");
@@ -1059,7 +1061,7 @@ PrinterSensorGeneric::PrinterSensorGeneric(ConfigWrapper& config)
             .value_or(kKelvinToCelsius);
     const double maxTemp =
         config.getFloatOr("max_temp", 99999999.9, std::nullopt,
-                          minTemp)
+                          std::nullopt, minTemp)
             .value_or(99999999.9);
     sensor_->setupMinMax(minTemp, maxTemp);
     sensor_->setupCallback(
@@ -1121,6 +1123,7 @@ PrinterTemperatureMCU::PrinterTemperatureMCU(ConfigWrapper& config)
         throw ConfigError("pins object not available");
     auto pinObj = ppins->setupPin(
         "adc", mcuName_ + ":ADC_TEMPERATURE");
+    adcPinObj_ = pinObj;
     mcuAdc_ = dynamic_cast<AdcPin*>(pinObj.get());
     if (!mcuAdc_)
         throw ConfigError("ADC_TEMPERATURE pin did not produce an adc "
@@ -1987,6 +1990,10 @@ void registerTemperatureModules(ModuleRegistry& registry)
     // spi_temperature.load_config — MAX31856/31855/6675/31865
     // thermocouple/RTD sensor factories (KLIPPY-040).
     registerSpiTemperatureModule(registry);
+
+    // temperature_probe.load_config_prefix — probe temperature sensor
+    // and eddy-probe drift compensation (KLIPPY-040).
+    registerTemperatureProbeModule(registry);
 }
 
 } // namespace tether::klipper::host

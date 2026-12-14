@@ -29,8 +29,10 @@
 #pragma once
 
 #include "GCodeTypes.hpp"
+#include "ParsedCommandLine.hpp"
 #include "motion/InterpolationStrategy.hpp"
 
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -47,10 +49,36 @@ struct BlockMetadata {
     std::string gcodeText;
 };
 
+/**@brief A non-motion source line preserved for verbatim re-emission.
+ *
+ * Commands are source lines that produced no motion segment and are not
+ * modal motion-state words consumed by the parser (G90/G91, M82/M83,
+ * WCS/offset selects, unit/feed/arc-plane modes, ...). They are collected
+ * so a downstream exporter can re-emit them verbatim — fan/temperature
+ * commands, Klipper `SET_*`/module commands, comments such as
+ * `;LAYER_CHANGE`, and action commands like `G28` whose *modelled*
+ * segments were suppressed. `afterSegmentIndex` is the number of
+ * PlanningSegments that precede the command's source line; it is filled
+ * in by the builder once the final segment list (including any
+ * discontinuity bridges) is known.
+ */
+struct PlanningCommand {
+    int32_t lineNumber = -1;          ///< 1-based source line number
+    std::string text;                 ///< verbatim line text, trimmed
+    std::size_t afterSegmentIndex = 0;///< segments emitted before this line
+    /**
+     * Optional structured parse of `text`, populated by a dialect
+     * parser (e.g. the Klipper bridge in tether_klipper). `text`
+     * remains the authoritative verbatim line for re-emission.
+     */
+    std::optional<ParsedCommandLine> parsed;
+};
+
 /**@brief Result of building PlanningSegments from G-code text. */
 struct PlanningSegmentResult {
     std::vector<PlanningSegment> segments; /**< Parsed motion segments */
     std::vector<BlockMetadata> blocks; /**< Per-block metadata */
+    std::vector<PlanningCommand> commands; /**< Preserved non-motion lines */
     Error error; /**< OK on success */
 };
 

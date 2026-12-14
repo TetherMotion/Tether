@@ -248,26 +248,17 @@ TEST(Enc406CovTest, ScalingConfig_ReverseZeroNumerator) {
 }
 
 // ============================================================================
-// PDOMappingEntry::toMappingValue
+// Canonical PDO::MappingEntry wire encoding
 // ============================================================================
 
-TEST(Enc406CovTest, PDOMappingEntry_ToMappingValue) {
-    PDOMappingEntry entry{};
-    entry.index = 0x6004;
-    entry.subindex = 0x00;
-    entry.bits = 32;
-    uint32_t val = entry.toMappingValue();
-    // Expected: (0x6004 << 16) | (0x00 << 8) | 32
-    EXPECT_EQ(val, (0x6004u << 16) | 32u);
+TEST(Enc406CovTest, CanonicalMappingEntryWireValue) {
+    const auto entry = EtherCAT::PDO::MappingEntry::raw(0x6004, 0x00, 32);
+    EXPECT_EQ(entry.wireValue(), (0x6004u << 16) | 32u);
 }
 
-TEST(Enc406CovTest, PDOMappingEntry_WithSubindex) {
-    PDOMappingEntry entry{};
-    entry.index = 0x6010;
-    entry.subindex = 0x01;
-    entry.bits = 16;
-    uint32_t val = entry.toMappingValue();
-    EXPECT_EQ(val, (0x6010u << 16) | (0x01u << 8) | 16u);
+TEST(Enc406CovTest, CanonicalMappingEntryWithSubindex) {
+    const auto entry = EtherCAT::PDO::MappingEntry::raw(0x6010, 0x01, 16);
+    EXPECT_EQ(entry.wireValue(), (0x6010u << 16) | (0x01u << 8) | 16u);
 }
 
 // ============================================================================
@@ -360,10 +351,11 @@ TEST_F(Enc406MockCovTest, ApplyPDOMapping_AllPresets) {
 
 TEST_F(Enc406MockCovTest, ApplyCustomPDOMapping) {
     Encoder enc(*coe_);
-    PDOMappingEntry entries[2];
-    entries[0] = {0x6004, 0, 32};
-    entries[1] = {0x6010, 0, 16};
-    bool ok = enc.applyCustomPDOMapping(entries, 2);
+    const auto mapping = EtherCAT::PDO::CustomMapping::tx(0x1A00, {
+        EtherCAT::PDO::MappingEntry::raw(0x6004, 0, 32, "Position value"),
+        EtherCAT::PDO::MappingEntry::raw(0x6010, 0, 16, "Operating status"),
+    });
+    bool ok = enc.applyCustomPDOMapping(mapping);
     (void)ok;
 }
 

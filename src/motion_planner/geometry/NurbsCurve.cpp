@@ -7,6 +7,8 @@
 
 #include "tether/motion_planner/geometry/NurbsCurve.hpp"
 
+#include <Eigen/Dense>
+
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -224,7 +226,19 @@ NurbsCurve::HomPoint NurbsCurve::evaluateHomogeneous(double u) const {
     const int p = degree_;
     const int span = findSpan(u);
 
-    std::vector<HomPoint> d(p + 1, HomPoint{});
+    // Stack storage for production degrees (≤ 10) — this function is on
+    // the hot query path (velocity limits, inversion, quadrature) and the
+    // per-call vector allocation dominated the planner's runtime cost.
+    constexpr int kStackDegree = 10;
+    HomPoint dStack[kStackDegree + 1];
+    std::vector<HomPoint> dHeap;
+    HomPoint* d = dStack;
+    if (p > kStackDegree) {
+        dHeap.assign(p + 1, HomPoint{});
+        d = dHeap.data();
+    } else {
+        for (int j = 0; j <= p; ++j) dStack[j] = HomPoint{};
+    }
     for (int j = 0; j <= p; ++j) {
         const int idx = span - p + j;
         const double w = weights_[idx];
@@ -267,79 +281,118 @@ RVec NurbsCurve::evaluate(double u) const {
 
 void NurbsCurve::homogeneousDerivatives(double u, int k,
                                         std::vector<HomPoint>& out) const {
+    out.assign(k + 1, HomPoint{});
+    homogeneousDerivatives(u, k, out.data());
+}
+
+void NurbsCurve::homogeneousDerivatives(double u, int k,
+                                        HomPoint* out) const {
     // Basis function derivatives, Piegl & Tiller Algorithm A2.3, applied to
     // the homogeneous control points. Orders above the degree are zero.
+    //
+    // All temporaries use fixed stack storage for degrees up to 10 — the
+    // vector-of-vectors formulation allocated ~10 heap blocks per call and
+    // dominated the velocity planner's runtime (quadrature/inversion call
+    // this at high frequency). Higher degrees fall back to heap storage.
     const int p = degree_;
     const int span = findSpan(u);
     const int nd = std::min(k, p);
 
-    // --- A2.3: ders[kk][j] = d^kk N_{span-p+j,p} / du^kk at u -------------
-    std::vector<std::vector<double>> ndu(p + 1, std::vector<double>(p + 1, 0.0));
-    std::vector<double> left(p + 1), right(p + 1);
+    constexpr int kStackDegree = 10;
+    const bool useStack = (p <= kStackDegree);
 
-    ndu[0][0] = 1.0;
+    // --- A2.3: ders[kk][j] = d^kk N_{span-p+j,p} / du^kk at u -------------
+    // ndu/partial indexing: [i*(p+1) + j], sizes (p+1)^2 etc.
+    double nduStack[(kStackDegree + 1) * (kStackDegree + 1)];
+    double lrStack[2 * (kStackDegree + 1)];
+    double dersStack[4 * (kStackDegree + 1)];
+    double aStack[2 * (kStackDegree + 1)];
+    std::vector<double> heap;
+    double* ndu = nduStack;
+    double* left = lrStack;
+    double* right = lrStack + (kStackDegree + 1);
+    double* ders = dersStack;
+    double* a = aStack;
+    const int stride = useStack ? (kStackDegree + 1) : (p + 1);
+    if (!useStack) {
+        const std::size_t row = static_cast<std::size_t>(p + 1);
+        heap.assign((p + 1) * row + 2 * row + 4 * row + 2 * row, 0.0);
+        ndu = heap.data();
+        left = ndu + (p + 1) * row;
+        right = left + row;
+        ders = right + row;
+        a = ders + 4 * row;
+    } else {
+        const std::size_t row = static_cast<std::size_t>(stride);
+        std::fill(ndu, ndu + (p + 1) * row, 0.0);
+        std::fill(ders, ders + 4 * row, 0.0);
+        std::fill(a, a + 2 * row, 0.0);
+    }
+    auto NDU = [&](int i, int j) -> double& { return ndu[i * stride + j]; };
+    auto DERS = [&](int i, int j) -> double& { return ders[i * stride + j]; };
+    auto AA = [&](int i, int j) -> double& { return a[i * stride + j]; };
+
+    NDU(0, 0) = 1.0;
     for (int j = 1; j <= p; ++j) {
         left[j] = u - knots_[span + 1 - j];
         right[j] = knots_[span + j] - u;
         double saved = 0.0;
         for (int r = 0; r < j; ++r) {
-            ndu[j][r] = right[r + 1] + left[j - r];
+            NDU(j, r) = right[r + 1] + left[j - r];
             const double temp =
-                (ndu[j][r] != 0.0) ? ndu[r][j - 1] / ndu[j][r] : 0.0;
-            ndu[r][j] = saved + right[r + 1] * temp;
+                (NDU(j, r) != 0.0) ? NDU(r, j - 1) / NDU(j, r) : 0.0;
+            NDU(r, j) = saved + right[r + 1] * temp;
             saved = left[j - r] * temp;
         }
-        ndu[j][j] = saved;
+        NDU(j, j) = saved;
     }
 
-    std::vector<std::vector<double>> ders(nd + 1, std::vector<double>(p + 1, 0.0));
-    for (int j = 0; j <= p; ++j) ders[0][j] = ndu[j][p];
+    for (int j = 0; j <= p; ++j) DERS(0, j) = NDU(j, p);
 
-    std::vector<std::vector<double>> a(2, std::vector<double>(p + 1, 0.0));
     for (int r = 0; r <= p; ++r) {
         int s1 = 0, s2 = 1;
-        a[0][0] = 1.0;
+        AA(0, 0) = 1.0;
         for (int kk = 1; kk <= nd; ++kk) {
             double d = 0.0;
             const int rk = r - kk;
             const int pk = p - kk;
             if (r >= kk) {
-                const double denom = ndu[pk + 1][rk];
-                a[s2][0] = (denom != 0.0) ? a[s1][0] / denom : 0.0;
-                d = a[s2][0] * ndu[rk][pk];
+                const double denom = NDU(pk + 1, rk);
+                AA(s2, 0) = (denom != 0.0) ? AA(s1, 0) / denom : 0.0;
+                d = AA(s2, 0) * NDU(rk, pk);
             }
             const int j1 = (rk >= -1) ? 1 : -rk;
             const int j2 = (r - 1 <= pk) ? kk - 1 : p - r;
             for (int j = j1; j <= j2; ++j) {
-                const double denom = ndu[pk + 1][rk + j];
-                a[s2][j] = (denom != 0.0)
-                               ? (a[s1][j] - a[s1][j - 1]) / denom
+                const double denom = NDU(pk + 1, rk + j);
+                AA(s2, j) = (denom != 0.0)
+                               ? (AA(s1, j) - AA(s1, j - 1)) / denom
                                : 0.0;
-                d += a[s2][j] * ndu[rk + j][pk];
+                d += AA(s2, j) * NDU(rk + j, pk);
             }
             if (r <= pk) {
-                const double denom = ndu[pk + 1][r];
-                a[s2][kk] = (denom != 0.0) ? -a[s1][kk - 1] / denom : 0.0;
-                d += a[s2][kk] * ndu[r][pk];
+                const double denom = NDU(pk + 1, r);
+                AA(s2, kk) = (denom != 0.0) ? -AA(s1, kk - 1) / denom : 0.0;
+                d += AA(s2, kk) * NDU(r, pk);
             }
-            ders[kk][r] = d;
+            DERS(kk, r) = d;
             std::swap(s1, s2);
         }
     }
 
     double factor = static_cast<double>(p);
     for (int kk = 1; kk <= nd; ++kk) {
-        for (int j = 0; j <= p; ++j) ders[kk][j] *= factor;
+        for (int j = 0; j <= p; ++j) DERS(kk, j) *= factor;
         factor *= static_cast<double>(p - kk);
     }
 
     // --- Combine with homogeneous control points ---------------------------
-    out.assign(k + 1, HomPoint{});
+    for (int kk = 0; kk <= k; ++kk) out[kk] = HomPoint{};
     for (int kk = 0; kk <= nd; ++kk) {
         for (int j = 0; j <= p; ++j) {
             const int idx = span - p + j;
             const double w = weights_[idx];
-            const double coeff = ders[kk][j];
+            const double coeff = DERS(kk, j);
             for (std::size_t c = 0; c < dim_; ++c) {
                 out[kk].c[c] += coeff * w * controlPoints_[idx].unchecked(c);
             }
@@ -363,7 +416,7 @@ RVec NurbsCurve::derivative(double u, int order) const {
     // (w ≡ 1) the quotient rule naturally yields zero, so removing the
     // check is safe for both cases.
 
-    std::vector<HomPoint> hd;
+    HomPoint hd[4];
     homogeneousDerivatives(u, order, hd);
 
     // Quotient rule on C = A/w with A = w·C, eq. (G.14)–(G.16).
@@ -478,19 +531,133 @@ double NurbsCurve::quadrature(double a, double b, double tol) const {
     return quadratureRecursive(a, b, tol, 0);
 }
 
+// ============================================================================
+// Circular-arc fast path
+// ============================================================================
+
+void NurbsCurve::ensureCircularArc() const {
+    if (circArcState_ != 0) return;
+    circArcState_ = -1;
+
+    // Structural gate: single-span degree-2 with symmetric end weights —
+    // exactly the NurbsCurve::fromArc() representation. Anything else
+    // keeps the general quadrature/Newton arc-length machinery.
+    if (degree_ != 2 || dim_ < 2 || controlPoints_.size() != 3 ||
+        weights_.size() != 3 || knots_.size() != 6 ||
+        weights_[0] != weights_[2]) {
+        return;
+    }
+    const double u0 = knotMin();
+    const double u1 = knotMax();
+    if (!(u1 > u0) || knots_[0] != u0 || knots_[1] != u0 ||
+        knots_[2] != u0 || knots_[3] != u1 || knots_[4] != u1 ||
+        knots_[5] != u1) {
+        return;
+    }
+
+    const int d = static_cast<int>(dim_);
+    using Vec = Eigen::Matrix<double, Eigen::Dynamic, 1>;
+    const RVec& P0 = controlPoints_[0];
+    const RVec& P2 = controlPoints_[2];
+    const RVec M = evaluate(0.5 * (u0 + u1));
+
+    Vec p0(d), p2(d), pm(d);
+    for (int i = 0; i < d; ++i) {
+        p0[i] = P0.unchecked(i);
+        p2[i] = P2.unchecked(i);
+        pm[i] = M.unchecked(i);
+    }
+
+    // Circumcenter of (P0, M, P2): O = P0 + x·a + y·b with a = M−P0,
+    // b = P2−P0 solving the 2×2 Gram system
+    //   [a·a a·b; a·b b·b]·[x;y] = ½·[a·a; b·b].
+    const Vec a = pm - p0;
+    const Vec b = p2 - p0;
+    const double aa = a.squaredNorm();
+    const double bb = b.squaredNorm();
+    const double ab = a.dot(b);
+    const double det = aa * bb - ab * ab;
+    if (!(det > 1e-24 * aa * bb)) return; // (numerically) collinear
+    const double x = bb * (aa - ab) / (2.0 * det);
+    const double y = aa * (bb - ab) / (2.0 * det);
+    const Vec O = p0 + x * a + y * b;
+
+    // In-plane orthonormal frame: axis1 radial at the start point,
+    // axis2 toward the mid-arc side (absorbs the sweep sign, so the
+    // stored sweep is always positive).
+    Vec e1 = p0 - O;
+    const double e1n = e1.norm();
+    if (!(e1n > 0.0) || !std::isfinite(e1n)) return;
+    e1 /= e1n;
+    const Vec m = pm - O;
+    Vec mPerp = m - m.dot(e1) * e1;
+    const double mPerpN = mPerp.norm();
+    if (!(mPerpN > 0.0) || !std::isfinite(mPerpN)) return;
+    const Vec e2 = mPerp / mPerpN;
+    const double radius = e1n;
+
+    auto angleOf = [&](const Vec& X) {
+        const Vec d = X - O;
+        return std::atan2(d.dot(e2), d.dot(e1));
+    };
+    const double aMid = angleOf(pm); // > 0 by construction of e2
+    const double sweep = angleOf(p2); // principal value, expect 2·aMid
+    if (!(aMid > 0.0) || !(sweep > 0.0) || sweep >= 3.0 ||
+        std::abs(sweep - 2.0 * aMid) > 1e-9) {
+        return;
+    }
+
+    // Verify circularity and the closed-form angle map
+    //   tan((θ(t) − aMid)/2) = (2t − 1)·tan(sweep/4),  t = (u−u0)/(u1−u0)
+    // at interior parameters — rejects near-circular non-arcs and any
+    // parameterization the half-angle map does not describe.
+    const double k = std::tan(0.25 * sweep);
+    const double tolR = 1e-9 * std::max(radius, 1.0);
+    const double tolT = 1e-8;
+    for (double t : {0.19, 0.37, 0.61, 0.83}) {
+        const RVec X = evaluate(u0 + t * (u1 - u0));
+        Vec Xe(d);
+        for (int i = 0; i < d; ++i) Xe[i] = X.unchecked(i);
+        if (std::abs((Xe - O).norm() - radius) > tolR) return;
+        const double th = angleOf(Xe);
+        if (std::abs(std::tan(0.5 * (th - aMid)) - (2.0 * t - 1.0) * k) >
+            tolT) {
+            return;
+        }
+    }
+
+    CircArcParams c;
+    c.radius = radius;
+    c.halfSweep = 0.5 * sweep;
+    c.tanQuarter = k;
+    c.uMin = u0;
+    c.uMax = u1;
+    circArc_ = c;
+    circArcState_ = 1;
+}
+
+// ============================================================================
+// Arc length
+// ============================================================================
+
 double NurbsCurve::length() const {
     if (cachedLength_ >= 0.0) return cachedLength_;
     double result;
     if (isPolyline()) {
         result = polylineArcLengthTo(knotMax()); // exact, no quadrature
     } else {
-        // Tolerance relative to the control-polygon scale.
-        double scale = 0.0;
-        for (std::size_t i = 1; i < controlPoints_.size(); ++i) {
-            scale += controlPoints_[i].distanceTo(controlPoints_[i - 1]);
+        ensureCircularArc();
+        if (circArcState_ == 1) {
+            result = circArc_.radius * 2.0 * circArc_.halfSweep;
+        } else {
+            // Tolerance relative to the control-polygon scale.
+            double scale = 0.0;
+            for (std::size_t i = 1; i < controlPoints_.size(); ++i) {
+                scale += controlPoints_[i].distanceTo(controlPoints_[i - 1]);
+            }
+            const double tol = 1e-11 * std::max(scale, 1.0);
+            result = quadrature(knotMin(), knotMax(), tol);
         }
-        const double tol = 1e-11 * std::max(scale, 1.0);
-        result = quadrature(knotMin(), knotMax(), tol);
     }
     cachedLength_ = result;
     return result;
@@ -535,6 +702,18 @@ double NurbsCurve::arcLengthTo(double u) const {
     if (u >= knotMax()) return length();
     if (isPolyline()) return polylineArcLengthTo(u);
 
+    // Closed form for detected circular arcs: the tangent half-angle is
+    // linear in the Bézier parameter, so θ(t) = aMid + 2·atan((2t−1)·k)
+    // and s = r·θ.
+    ensureCircularArc();
+    if (circArcState_ == 1) {
+        const CircArcParams& c = circArc_;
+        const double t = (u - c.uMin) / (c.uMax - c.uMin);
+        const double theta =
+            c.halfSweep + 2.0 * std::atan((2.0 * t - 1.0) * c.tanQuarter);
+        return c.radius * theta;
+    }
+
     // LUT acceleration: integrate only the residual sub-interval
     // instead of the full [knotMin, u] range.
     ensureArcLengthLut();
@@ -553,6 +732,19 @@ double NurbsCurve::invertLength(double s) const {
     if (s <= 0.0) return knotMin();
     if (s >= L) return knotMax();
     if (isPolyline()) return polylineInvertLength(s);
+
+    // Closed-form inverse for detected circular arcs:
+    // θ* = s/r, then t = ½·(1 + tan((θ*−aMid)/2)/tan(sweep/4)).
+    ensureCircularArc();
+    if (circArcState_ == 1) {
+        const CircArcParams& c = circArc_;
+        const double theta = s / c.radius;
+        const double t = std::clamp(
+            0.5 * (1.0 +
+                   std::tan(0.5 * (theta - c.halfSweep)) / c.tanQuarter),
+            0.0, 1.0);
+        return c.uMin + t * (c.uMax - c.uMin);
+    }
 
     // Newton–Raphson on f(u) = arcLengthTo(u) − s, f'(u) = |C'(u)| > 0,
     // bracketed by bisection (monotone, eq. (G.26)).

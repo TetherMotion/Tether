@@ -49,6 +49,11 @@ if(Drogon_FOUND AND TARGET tether_io_protocol AND TARGET Drogon::Drogon)
         web_dashboard_example.cpp
         TetherIOWebSocketController.cpp)
     list(APPEND TETHER_EXAMPLE_TARGETS web_dashboard_example)
+    if(TARGET tether_servo)
+        target_link_libraries(web_dashboard_example PRIVATE tether_servo)
+        target_compile_definitions(web_dashboard_example PRIVATE
+            TETHER_EXAMPLE_HAS_SERVO=1)
+    endif()
     target_link_libraries(web_dashboard_example PRIVATE
         tether_io_protocol Drogon::Drogon)
     target_include_directories(web_dashboard_example PRIVATE
@@ -129,6 +134,27 @@ add_tether_example(g64_demo_export
 add_tether_example(gcode_path_compare
     LIBRARIES tether_gcode tether_motion_planner tether_motion_geometry tether_export tether_common)
 
+# --- G-code motion export example ---
+# Parses G-code, plans it, and exports a certified count-optimized G-code
+# program (lines or lines+arcs) within a geometric tolerance.
+add_tether_example(gcode_motion_export
+    LIBRARIES tether_motion_planner tether_export tether_motion_geometry tether_gcode tether_common)
+
+# --- G-code geometry/velocity comparison example ---
+# Compares two G-code files independently of their segmentation: ordered
+# traversal matching for the toolpath distance plus a feed-rate comparison at
+# corresponding positions. All logic lives in gcode_compare_core so the tests
+# can link it directly (see tests/examples/).
+add_executable(gcode_compare
+    gcode_compare.cpp
+    gcode_compare_core.cpp)
+set(TETHER_EXAMPLE_TARGETS ${TETHER_EXAMPLE_TARGETS} gcode_compare PARENT_SCOPE)
+target_link_libraries(gcode_compare PRIVATE
+    tether_motion_planner tether_motion_geometry tether_gcode tether_common)
+target_include_directories(gcode_compare PRIVATE
+    ${PROJECT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_features(gcode_compare PRIVATE cxx_std_20)
+
 # --- WSS Velocity/Acceleration Plot Example ---
 # Parses a G-code file, runs the Pareto time-energy optimal velocity planner,
 # and exports velocity and acceleration curves as SVG plots from the WSS arcs.
@@ -154,6 +180,12 @@ add_tether_example(synapticon_cst
 # Two drives through synchronised group AL transitions (SlaveGroup),
 # identical CSP sine on both, motor 2 phase-shifted.
 add_tether_example(synapticon_csp_2motors
+    LIBRARIES tether_ethercat_master tether_cia_profiles tether_device_drivers tether_ethercat_common tether_hal tether_common tether_examples_common)
+
+# Two-motor CSP variant that authors compact 0x1600/0x1A00 contents with
+# descriptor-driven PDO::CustomMapping entries instead of using the factory
+# 19/13-byte layouts.
+add_tether_example(synapticon_csp_custom_pdo
     LIBRARIES tether_ethercat_master tether_cia_profiles tether_device_drivers tether_ethercat_common tether_hal tether_common tether_examples_common)
 
 # Single-motor CSP sine with periodic CSV decel + brake toggled through a
@@ -521,6 +553,13 @@ endif()
 add_tether_example(ph_benchmark
     SOURCE PHBenchmark.cpp
     LIBRARIES tether_motion_planner tether_motion_geometry tether_common tether_gcode)
+
+# --- Servo Magician trajectory test-vector exporter ---
+# Emits JSON (config, tau, pos, vel) samples for every catalog TestKind;
+# consumed by TetherWebUI's trajectory.ts parity vitest.
+add_tether_example(servo_trajectory_vectors
+    SOURCE servo_trajectory_vectors.cpp
+    LIBRARIES tether_motion_planner tether_common)
 
 message(STATUS "Examples configured")
 

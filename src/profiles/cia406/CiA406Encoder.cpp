@@ -283,99 +283,99 @@ bool Encoder::readCapabilities() {
 
 bool Encoder::applyPDOMapping(PDOMappingPreset preset) {
     TETHER_LOGI(TAG, "Applying PDO mapping preset for slave {}", m_coe.slaveIndex());
-    
-    current_mapping_ = preset;
-    
-    // Define mapping entries based on preset
-    PDOMappingEntry entries[8];
-    size_t entry_count = 0;
-    
+
+    namespace Pdo = EtherCAT::PDO;
+    auto mapping = Pdo::CustomMapping::tx(0x1A00);
+
     switch (preset) {
         case PDOMappingPreset::Basic:
-            entries[0] = {PositionValue, 0, 32};
-            entries[1] = {OperatingStatusObject, 0, 16};
-            entry_count = 2;
+            mapping.addRaw(PositionValue, 0, 32, "Position value")
+                   .addRaw(OperatingStatusObject, 0, 16, "Operating status");
             pdo_size_ = sizeof(TxPDOBasic);
             break;
-            
+
         case PDOMappingPreset::WithVelocity:
-            entries[0] = {PositionValue, 0, 32};
-            entries[1] = {VelocityActualValue, 0, 32};
-            entries[2] = {OperatingStatusObject, 0, 16};
-            entry_count = 3;
+            mapping.addRaw(PositionValue, 0, 32, "Position value")
+                   .addRaw(VelocityActualValue, 0, 32, "Velocity actual value")
+                   .addRaw(OperatingStatusObject, 0, 16, "Operating status");
             pdo_size_ = sizeof(TxPDOWithVelocity);
             break;
-            
+
         case PDOMappingPreset::Full:
-            entries[0] = {PositionValue, 0, 32};
-            entries[1] = {VelocityActualValue, 0, 32};
-            entries[2] = {OperatingStatusObject, 0, 16};
-            entries[3] = {AlarmObject, 0, 16};
-            entries[4] = {Temperature, 0, 16};
-            entries[5] = {SignalQuality, 0, 8};
-            entry_count = 6;
+        case PDOMappingPreset::Diagnostic:
+            mapping.addRaw(PositionValue, 0, 32, "Position value")
+                   .addRaw(VelocityActualValue, 0, 32, "Velocity actual value")
+                   .addRaw(OperatingStatusObject, 0, 16, "Operating status")
+                   .addRaw(AlarmObject, 0, 16, "Alarm status")
+                   .addRaw(Temperature, 0, 16, "Temperature")
+                   .addRaw(SignalQuality, 0, 8, "Signal quality");
             pdo_size_ = sizeof(TxPDOFull);
             break;
-            
+
         case PDOMappingPreset::MultiTurn:
-            entries[0] = {PositionValue, 0, 32};
-            entries[1] = {MultiTurnValue, 0, 16};
-            entries[2] = {SingleTurnValue, 0, 16};
-            entries[3] = {OperatingStatusObject, 0, 16};
-            entry_count = 4;
+            mapping.addRaw(PositionValue, 0, 32, "Position value")
+                   .addRaw(MultiTurnValue, 0, 16, "Multi-turn value")
+                   .addRaw(SingleTurnValue, 0, 16, "Single-turn value")
+                   .addRaw(OperatingStatusObject, 0, 16, "Operating status");
             pdo_size_ = sizeof(TxPDOMultiTurn);
             break;
-            
+
         case PDOMappingPreset::HighSpeed:
-            entries[0] = {PositionValue, 0, 32};
-            entry_count = 1;
+            mapping.addRaw(PositionValue, 0, 32, "Position value");
             pdo_size_ = sizeof(int32_t);
             break;
-            
-        case PDOMappingPreset::Diagnostic:
-            // Same as Full
-            entries[0] = {PositionValue, 0, 32};
-            entries[1] = {VelocityActualValue, 0, 32};
-            entries[2] = {OperatingStatusObject, 0, 16};
-            entries[3] = {AlarmObject, 0, 16};
-            entries[4] = {Temperature, 0, 16};
-            entries[5] = {SignalQuality, 0, 8};
-            entry_count = 6;
-            pdo_size_ = sizeof(TxPDOFull);
-            break;
-            
+
         default:
             TETHER_LOGE(TAG, "Unknown PDO mapping preset");
             return false;
     }
-    
-    return applyCustomPDOMapping(entries, entry_count);
+
+    if (!writePDOMapping(mapping)) return false;
+    current_mapping_ = preset;
+    return true;
 }
 
-bool Encoder::applyCustomPDOMapping(const PDOMappingEntry* entries, size_t count) {
-    // First, disable PDO mapping by writing 0 to subindex 0
-    uint8_t zero = 0;
-    if (!writeObject(0x1A00, 0, &zero, sizeof(zero))) {
-        TETHER_LOGW(TAG, "Failed to disable PDO mapping");
+bool Encoder::applyCustomPDOMapping(const EtherCAT::PDO::CustomMapping& mapping) {
+    if (!writePDOMapping(mapping)) return false;
+    current_mapping_ = PDOMappingPreset::Custom;
+    return true;
+}
+
+bool Encoder::writePDOMapping(const EtherCAT::PDO::CustomMapping& mapping) {
+    const auto validation = mapping.validateForWrite();
+    if (!validation) {
+        TETHER_LOGE(TAG, "Invalid PDO mapping 0x{:04X}: {}",
+                    mapping.pdoIndex(), validation.error.message().c_str());
+        return false;
     }
-    
-    // Write each mapping entry
-    for (size_t i = 0; i < count; i++) {
-        uint32_t mapping_value = entries[i].toMappingValue();
-        if (!writeObject(0x1A00, i + 1, &mapping_value, sizeof(mapping_value))) {
-            TETHER_LOGE(TAG, "Failed to write PDO mapping entry {}", i);
+    if (mapping.direction() != EtherCAT::PDO::PDODirection::TxPDO) {
+        TETHER_LOGE(TAG, "CiA406 encoder mapping 0x{:04X} must be a TxPDO",
+                    mapping.pdoIndex());
+        return false;
+    }
+
+    const uint16_t pdo_index = mapping.pdoIndex();
+    uint8_t zero = 0;
+    if (!writeObject(pdo_index, 0, &zero, sizeof(zero))) {
+        TETHER_LOGW(TAG, "Failed to disable PDO mapping 0x{:04X}", pdo_index);
+    }
+
+    const auto& entries = mapping.entries();
+    for (size_t i = 0; i < entries.size(); i++) {
+        uint32_t mapping_value = entries[i].wireValue();
+        if (!writeObject(pdo_index, static_cast<uint8_t>(i + 1),
+                         &mapping_value, sizeof(mapping_value))) {
+            TETHER_LOGE(TAG, "Failed to write PDO mapping entry {}", i + 1);
             return false;
         }
     }
-    
-    // Enable mapping by writing entry count
-    uint8_t entry_count = static_cast<uint8_t>(count);
-    if (!writeObject(0x1A00, 0, &entry_count, sizeof(entry_count))) {
-        TETHER_LOGE(TAG, "Failed to enable PDO mapping");
+
+    uint8_t entry_count = static_cast<uint8_t>(entries.size());
+    if (!writeObject(pdo_index, 0, &entry_count, sizeof(entry_count))) {
+        TETHER_LOGE(TAG, "Failed to enable PDO mapping 0x{:04X}", pdo_index);
         return false;
     }
-    
-    current_mapping_ = PDOMappingPreset::Custom;
+
     return true;
 }
 

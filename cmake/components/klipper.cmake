@@ -45,7 +45,8 @@ file(GLOB_RECURSE TETHER_KLIPPER_SOURCES CONFIGURE_DEPENDS
 # all of Boost from source or rely on Boost package targets that are not present
 # in Debian/Ubuntu's Boost 1.90 packaging.  This keeps the dependency private,
 # header-light, and pinned while still using system Boost/RapidJSON.
-set(TETHER_JINJA2CPP_ROOT "${TETHER_ROOT}/dependencies/jinja2cpp")
+set(TETHER_JINJA2CPP_ROOT "${TETHER_ROOT}/dependencies/jinja2cpp" CACHE PATH
+    "Jinja2Cpp source tree (must match the TetherMotion fork revision pinned by the parent repo)")
 if(NOT EXISTS "${TETHER_JINJA2CPP_ROOT}/include/jinja2cpp/template.h")
     message(FATAL_ERROR
         "dependencies/jinja2cpp submodule is missing or incomplete. "
@@ -183,6 +184,18 @@ foreach(_tgt IN LISTS _variants)
     else()
         message(WARNING "zlib not found: tether_klipper dictionary will not"
                 " be compatible with real klippy hosts")
+    endif()
+
+    # libusb-1.0 for the rpi_usb MCU restart method (upstream hub-ctrl).
+    # Optional: without it setUsbHubPortPower() is a stub returning false.
+    find_package(PkgConfig QUIET)
+    if(PkgConfig_FOUND)
+        pkg_check_modules(LIBUSB1 QUIET libusb-1.0)
+    endif()
+    if(LIBUSB1_FOUND)
+        target_include_directories(${_tgt} PRIVATE ${LIBUSB1_INCLUDE_DIRS})
+        target_link_libraries(${_tgt} PRIVATE ${LIBUSB1_LIBRARIES})
+        target_compile_definitions(${_tgt} PRIVATE TETHER_HAVE_LIBUSB=1)
     endif()
 
     if(TETHER_ENABLE_KLIPPER_JSON)

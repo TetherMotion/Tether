@@ -38,7 +38,7 @@ public:
 
     MachineDiagnosticsV1 read() override {
         MachineDiagnosticsV1 d;
-        d.timestampUs = detail::nowUs();
+        d.timestampUs = io::detail::nowUs();
 
         const auto cyclic = master_.getCyclicLoopStats();
         d.cycleCount = cyclic.cycle_count;

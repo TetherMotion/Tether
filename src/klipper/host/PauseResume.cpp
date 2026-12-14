@@ -10,8 +10,25 @@
 #include "tether/klipper/host/Printer.hpp"
 #include "tether/klipper/host/PrinterObject.hpp"
 #include "tether/klipper/host/VirtualSdcard.hpp"
+#include "tether/klipper/host/Webhooks.hpp"
 
 namespace tether::klipper::host {
+
+namespace {
+
+/// Fire-and-forget gcode.run_script (upstream run_script call sites).
+Task<void> spawnRunScript(GcodeDispatch* gcode, std::string script)
+{
+    co_await gcode->runScript(script);
+}
+
+void spawnScript(GcodeDispatch* gcode, const std::string& script)
+{
+    auto task = spawnRunScript(gcode, script);
+    task.detach();
+}
+
+} // namespace
 
 PauseResume::PauseResume(ConfigWrapper& config)
     : PrinterObject(config.getPrinter())
@@ -34,23 +51,37 @@ PauseResume::PauseResume(ConfigWrapper& config)
             return statusNull();
         });
 
-    gcode_->registerCommand(
-        "PAUSE", [this](GcodeCommand& g) { cmdPause(g); }, false,
-        "Pauses the current print");
+    gcode_->registerAsyncCommand(
+        "PAUSE",
+        [this](GcodeCommand& g) -> Task<void> { return cmdPauseTask(g); },
+        false, "Pauses the current print");
     gcode_->registerCommand(
         "RESUME", [this](GcodeCommand& g) { cmdResume(g); }, false,
         "Resumes the print from a pause");
     gcode_->registerCommand(
         "CLEAR_PAUSE", [this](GcodeCommand& g) { cmdClearPause(g); }, false,
         "Clears the current paused state without resuming the print");
-    gcode_->registerCommand(
-        "CANCEL_PRINT", [this](GcodeCommand& g) { cmdCancelPrint(g); },
+    gcode_->registerAsyncCommand(
+        "CANCEL_PRINT",
+        [this](GcodeCommand& g) -> Task<void> { return cmdCancelPrintTask(g); },
         false, "Cancel the current print");
 
     // Upstream registers webhooks endpoints pause_resume/{pause,resume,
-    // cancel}; the host2 webhooks object is not yet ported, so the
-    // endpoints are omitted (the commands remain available to macros
-    // and the HTTP layer can invoke them via gcode).
+    // cancel}; each runs the corresponding gcode script.
+    auto whObj = printer_->lookupObject("webhooks", nullptr);
+    auto* wh = dynamic_cast<Webhooks*>(whObj.get());
+    if (!wh)
+        throw ConfigError(
+            "pause_resume requires a 'webhooks' printer object");
+    wh->registerEndpoint("pause_resume/pause", [this](WebRequest&) {
+        spawnScript(gcode_, "PAUSE");
+    });
+    wh->registerEndpoint("pause_resume/resume", [this](WebRequest&) {
+        spawnScript(gcode_, "RESUME");
+    });
+    wh->registerEndpoint("pause_resume/cancel", [this](WebRequest&) {
+        spawnScript(gcode_, "CANCEL_PRINT");
+    });
 }
 
 void PauseResume::handleConnect()
@@ -89,15 +120,33 @@ void PauseResume::sendPauseCommand()
     }
 }
 
-void PauseResume::cmdPause(GcodeCommand& gcmd)
+Task<void> PauseResume::sendPauseCommandTask()
+{
+    // Async twin of sendPauseCommand(): upstream's do_pause() busy-wait
+    // becomes a cooperative suspend on the work handler's exit.
+    if (!pauseCommandSent_) {
+        if (isSdActive()) {
+            sdPaused_ = true;
+            co_await vSd_->pauseTask();
+        } else {
+            sdPaused_ = false;
+            gcode_->respondInfo("action:paused");
+        }
+        pauseCommandSent_ = true;
+    }
+    co_return;
+}
+
+Task<void> PauseResume::cmdPauseTask(GcodeCommand& gcmd)
 {
     if (isPaused_) {
         gcmd.responder()->respondInfo("Print already paused");
-        return;
+        co_return;
     }
-    sendPauseCommand();
+    co_await sendPauseCommandTask();
     gcode_->runScriptFromCommand("SAVE_GCODE_STATE NAME=PAUSE_STATE");
     isPaused_ = true;
+    co_return;
 }
 
 void PauseResume::sendResumeCommand()
@@ -140,14 +189,15 @@ void PauseResume::cmdClearPause(GcodeCommand& gcmd)
     clearPause(gcmd);
 }
 
-void PauseResume::cmdCancelPrint(GcodeCommand& gcmd)
+Task<void> PauseResume::cmdCancelPrintTask(GcodeCommand& gcmd)
 {
     if (isSdActive() || sdPaused_) {
-        vSd_->doCancel();
+        co_await vSd_->cancelTask();
     } else {
         gcmd.responder()->respondInfo("action:cancel");
     }
     clearPause(gcmd);
+    co_return;
 }
 
 void registerPauseResumeModule(ModuleRegistry& registry)

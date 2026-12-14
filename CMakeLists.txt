@@ -44,6 +44,26 @@ include(${CMAKE_CURRENT_LIST_DIR}/cmake/TetherVersion.cmake)
 project(Tether VERSION ${TETHER_VERSION} LANGUAGES C CXX)
 
 # =============================================================================
+# Compiler launcher (ccache)
+# =============================================================================
+# The test tree is header-heavy: a single header edit invalidates hundreds of
+# translation units. Routing compilations through ccache makes those rebuilds
+# near-instant when the preprocessed output is unchanged (the common case for
+# doc/comment edits, rebases and mtime churn). An explicitly provided launcher
+# (e.g. -DCMAKE_CXX_COMPILER_LAUNCHER=sccache) always wins.
+option(TETHER_USE_CCACHE "Use ccache as the compiler launcher when available" ON)
+if(TETHER_USE_CCACHE
+   AND NOT CMAKE_C_COMPILER_LAUNCHER
+   AND NOT CMAKE_CXX_COMPILER_LAUNCHER)
+    find_program(TETHER_CCACHE_PROGRAM ccache)
+    if(TETHER_CCACHE_PROGRAM)
+        set(CMAKE_C_COMPILER_LAUNCHER "${TETHER_CCACHE_PROGRAM}")
+        set(CMAKE_CXX_COMPILER_LAUNCHER "${TETHER_CCACHE_PROGRAM}")
+        message(STATUS "Using ccache: ${TETHER_CCACHE_PROGRAM}")
+    endif()
+endif()
+
+# =============================================================================
 # Git Submodule Check
 # =============================================================================
 set(MAGIC_ENUM_PATH "${CMAKE_CURRENT_SOURCE_DIR}/dependencies/magic_enum")
@@ -340,6 +360,7 @@ option(TETHER_BUILD_MOTION_PLANNER "Build motion planner" ON)
 option(TETHER_BUILD_KINEMATICS "Build kinematics models (robotics + printer kinematics)" ON)
 option(TETHER_BUILD_MESH "Build adaptive scattered-data meshing and interpolation" ON)
 option(TETHER_BUILD_MOTION_CONTROL "Build motion control" ON)
+option(TETHER_BUILD_SERVO "Build servo testbench (Servo Magician)" ON)
 option(TETHER_BUILD_IDENTIFICATION "Build system identification" ON)
 option(TETHER_BUILD_ETHERCAT_COMMON "Build EtherCAT common" ON)
 option(TETHER_BUILD_ETHERCAT_MASTER "Build EtherCAT master core" ON)
@@ -365,6 +386,7 @@ option(TETHER_DRIVER_BECKHOFF         "Build Beckhoff terminal drivers (EL200x, 
 option(TETHER_DRIVE_PBLR81FGF        "Build PBLR81FGF drive helper"             ON)
 option(TETHER_DRIVE_SYNAPTICON       "Build Synapticon SOMANET drive helper"    ON)
 option(TETHER_BUILD_MODBUS "Build Modbus master/slave protocol stack" ON)
+option(TETHER_BUILD_AUTOMATION "Build reusable automation protocol/infrastructure stack" ON)
 # À-la-carte robust-strategy + protocol feature flags for tether_modbus
 # (independent; see include/tether/modbus/robust/Strategy.hpp). Each flag
 # compiles its strategy in/out; disabled strategies fail loudly.
@@ -536,7 +558,8 @@ if(DEFINED TETHER_COMPONENTS)
     set(_tether_component_deps_export          "common")
     set(_tether_component_deps_motion_planner  "common")
     set(_tether_component_deps_simulation      "common")
-    set(_tether_component_deps_io_protocol     "common")
+    set(_tether_component_deps_io_protocol     "automation;common")
+    set(_tether_component_deps_automation      "common")
     set(_tether_component_deps_destabilizer    "simulation;common")
     set(_tether_component_deps_klipper         "kinematics;motion_planner;gcode;export;common")
 
@@ -545,7 +568,7 @@ if(DEFINED TETHER_COMPONENTS)
         common hal pcap controls autotuning gcode export motion_planner
         kinematics mesh motion_control identification ethercat_common
         ethercat_master cia_profiles device_drivers fsoe ethercat_slave
-        simulation destabilizer io_protocol terminal_ui klipper)
+        simulation destabilizer automation io_protocol terminal_ui klipper)
 
     # Resolve transitive closure of requested components
     set(_tether_enabled ${TETHER_COMPONENTS})
@@ -571,7 +594,7 @@ if(DEFINED TETHER_COMPONENTS)
         COMMON HAL PCAP CONTROLS AUTOTUNING GCODE EXPORT MOTION_PLANNER
         KINEMATICS MESH MOTION_CONTROL IDENTIFICATION ETHERCAT_COMMON
         ETHERCAT_MASTER CIA_PROFILES DEVICE_DRIVERS FSOE ETHERCAT_SLAVE
-        SIMULATION DESTABILIZER IO_PROTOCOL TERMINAL_UI KLIPPER)
+        SIMULATION DESTABILIZER AUTOMATION IO_PROTOCOL TERMINAL_UI KLIPPER)
     foreach(_var ${_tether_build_vars})
         set(TETHER_BUILD_${_var} OFF CACHE BOOL "" FORCE)
     endforeach()
@@ -868,9 +891,21 @@ if(TETHER_BUILD_DESTABILIZER AND TETHER_BUILD_SIMULATION)
     include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/components/destabilizer.cmake)
 endif()
 
+# Reusable automation protocol/infrastructure stack
+if(TETHER_BUILD_AUTOMATION)
+    include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/components/automation.cmake)
+endif()
+
 # IO Protocol (SLIP-based parameter/signal streaming)
 if(TETHER_BUILD_IO_PROTOCOL)
     include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/components/io_protocol.cmake)
+endif()
+
+# Servo testbench (Servo Magician): executor, rigs, run persistence, and the
+# machine.servo.* IO surface. Requires motion_planner (LiveTune trajectories)
+# + motion_control; the IO surface additionally links io_protocol when built.
+if(TETHER_BUILD_SERVO AND TETHER_BUILD_MOTION_PLANNER AND TETHER_BUILD_MOTION_CONTROL)
+    include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/components/servo.cmake)
 endif()
 
 # G-code / motion path analysis components (always built)
@@ -931,6 +966,7 @@ tether_collect_targets(TETHER_ETHERCAT_SLAVE)
 tether_collect_targets(TETHER_SIMULATION)
 tether_collect_targets(TETHER_DESTABILIZER)
 tether_collect_targets(TETHER_IO_PROTOCOL)
+tether_collect_targets(TETHER_AUTOMATION)
 tether_collect_targets(TETHER_ANALYSIS)
 tether_collect_targets(TETHER_KLIPPER)
 tether_collect_targets(TETHER_KLIPPER_HTTP)
@@ -1003,6 +1039,9 @@ if(TARGET tether_io_protocol)
 endif()
 if(TARGET tether_analysis)
     list(APPEND TETHER_ALL_COMPONENTS tether_analysis)
+endif()
+if(TARGET tether_automation)
+    list(APPEND TETHER_ALL_COMPONENTS tether_automation)
 endif()
 if(TARGET tether_klipper)
     list(APPEND TETHER_ALL_COMPONENTS tether_klipper)

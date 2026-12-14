@@ -171,18 +171,10 @@ private:
     /**Request SAFE-OP and poll; fills AL status + code on failure. */
     Outcome probeSafeOp(uint16_t& al_status, uint16_t& al_code);
 
-    /**
-     * Translate an ObjectDictionaryEntry for configureCustomTxPDO,
-     * keeping the synthesized object alive for the whole probe session.
-     */
-    const EtherCAT::ObjectDictionary::ObjectDictionaryEntry* synthEntry(
-        uint16_t index, uint8_t sub);
-
     ProbeConfig cfg_;
     EtherCAT::HostEtherNetSession session_;
     std::unique_ptr<EtherCAT::Master> master_;
     EtherCAT::Slave* slave_ = nullptr;
-    std::deque<EtherCAT::ObjectDictionary::ObjectDictionaryEntry> od_store_;
     std::optional<CaseSpec> last_good_;
 };
 
@@ -230,25 +222,6 @@ void Probe::shutdown() {
     EtherCAT::shutdownHostEthernet(session_);
 }
 
-const EtherCAT::ObjectDictionary::ObjectDictionaryEntry* Probe::synthEntry(
-    uint16_t index, uint8_t sub) {
-    od_store_.push_back({
-        .index = index,
-        .subindex = sub,
-        .name = "probe",
-        .data_type = EtherCAT::ObjectDictionary::ObjectDictionaryDataType::OctetString,
-        .default_value = 0,
-        .unit = EtherCAT::ObjectDictionary::Unit_None,
-        .options_enum = nullptr,
-        .min_value = 0,
-        .max_value = 0,
-        .modification_mode = EtherCAT::ObjectDictionary::ModificationMode::ReadOnly,
-        .effective_time = EtherCAT::ObjectDictionary::EffectiveTime::Immediately,
-        .comment = nullptr,
-    });
-    return &od_store_.back();
-}
-
 bool Probe::prepSlave() {
     // Two-step AL reset to INIT; clears any previous error state.
     EtherCAT::ALResetController reset_ctrl(*master_);
@@ -277,19 +250,17 @@ bool Probe::prepSlave() {
 
 Outcome Probe::writePdos(const CaseSpec& c, std::string& note) {
     for (const auto& pdo : c.pdos) {
-        std::vector<EtherCAT::CustomPDOMappingEntry> entries;
-        entries.reserve(pdo.entries.size());
+        EtherCAT::PDO::CustomMapping mapping(pdo.pdo_index, pdo.dir);
         for (const auto& e : pdo.entries) {
-            if (e.bits == 0 || e.bits % 8 != 0) {
+            if (e.bits == 0 || e.bits > 255) {
                 note = "entry 0x" + std::format("{:04X}", e.index) + ":" +
                        std::to_string(e.sub) + ":" + std::to_string(e.bits) +
-                       " not byte-aligned/nonzero — rejected host-side";
+                       " is outside the wire width range 1..255 bits — rejected host-side";
                 return Outcome::HostRejected;
             }
-            entries.emplace_back(synthEntry(e.index, e.sub),
-                                 static_cast<uint8_t>(e.bits / 8));
+            mapping.addRaw(e.index, e.sub, static_cast<uint8_t>(e.bits), "probe");
         }
-        auto err = slave_->configureCustomTxPDO(pdo.pdo_index, entries, pdo.dir);
+        auto err = slave_->configureCustomPDO(mapping);
         if (err != EtherCAT::SlaveError::Ok) {
             note = "write 0x" + std::format("{:04X}", pdo.pdo_index) + " failed: " +
                    EtherCAT::slaveErrorToString(err);

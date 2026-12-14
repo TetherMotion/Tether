@@ -4,12 +4,19 @@
  */
 
 #include "tether/motion_planner/geometry/PlanningSegmentConverter.hpp"
-#include "tether/motion_planner/geometry/PathRecompressor.hpp"
+#include "tether/motion_planner/geometry/recompress/CircularArcFitter.hpp"
+#include "tether/motion_planner/geometry/recompress/CollinearCollapseFitter.hpp"
+#include "tether/motion_planner/geometry/recompress/LeastSquaresBSplineFitter.hpp"
+#include "tether/motion_planner/geometry/recompress/RecompressionPipeline.hpp"
 #include "tether/motion_planner/blend/OutsideCircleBlender.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <limits>
+#include <memory>
+#include <string>
+#include <string_view>
 
 namespace tether::motion {
 
@@ -20,6 +27,14 @@ namespace {
 
 constexpr double kPi = M_PI;
 constexpr double kTwoPi = 2.0 * M_PI;
+
+/**Uppercase a command word for policy lookup. */
+std::string toUpperAscii(std::string_view s) {
+    std::string out(s);
+    for (auto& c : out)
+        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    return out;
+}
 
 /**
  * @brief Lift a planar arc NURBS into a helical arc.
@@ -94,18 +109,89 @@ NurbsCurve splineNurbsFromSegment(const PlanningSegment& seg)
                       std::move(knots), degree);
 }
 
+/**
+ * @brief Build and run the recompression pipeline for the converter.
+ *
+ * Two configurations:
+ * - `useArcFitting` (default): the standard 3-pass slicer pipeline —
+ *   collinear → exact circular arcs → B-splines.
+ * - otherwise: the legacy single B-spline pass.
+ *
+ * Both use the same geometric boundary composite (degree, discontinuity,
+ * corner angle) plus the caller's semantic hard breaks.
+ */
+recompress::PipelineResult runRecompressionPipeline(
+    const PiecewiseNurbsPath& path, const SegmentRecompressOptions& opts,
+    const std::vector<std::size_t>& hardBreaks)
+{
+    using namespace recompress;
+
+    if (!opts.useArcFitting) {
+        PipelineConfig cfg;
+        cfg.maxThreads = opts.maxThreads;
+        cfg.boundaries = {
+            std::make_shared<DegreeBoundary>(),
+            std::make_shared<DiscontinuityBoundary>(opts.tolerance * 0.1),
+            std::make_shared<CornerAngleBoundary>(opts.cornerAngleDeg),
+        };
+        cfg.hardBreakPieces = hardBreaks;
+
+        PassConfig legacy;
+        legacy.name = "bspline-legacy";
+        legacy.tolerance = opts.tolerance;
+        legacy.fitterChain = {
+            std::make_shared<CollinearCollapseFitter>(),
+            std::make_shared<LeastSquaresBSplineFitter>(
+                BSplineFitConfig{opts.degree, opts.maxControlPoints, 0}),
+        };
+        legacy.refine = {10, 3};
+        cfg.passes = {legacy};
+        RecompressionPipeline pipeline;
+        return pipeline.run(path, cfg);
+    }
+
+    // Arc path: the standard slicer pipeline — self-segmenting circular
+    // arcs first, collinear collapse second, no corner-angle breaking and
+    // no B-splines (no downstream consumer can execute them).
+    (void)opts.cornerAngleDeg;
+    return recompressSlicerPath(path, opts.tolerance, hardBreaks,
+                                static_cast<std::size_t>(opts.maxThreads));
+}
+
 } // namespace
 
 PlanningSegmentNurbsResult piecewiseNurbsFromSegments(
     const std::vector<PlanningSegment>& segments,
-    const SegmentRecompressOptions& opts)
+    const SegmentRecompressOptions& opts,
+    const std::vector<GCode::PlanningCommand>* passthroughCommands)
 {
     std::vector<NurbsCurve> curves;
     std::vector<float> deviations;
     std::vector<float> extruderSpeeds;
     std::vector<double> feedRates;
     std::vector<DwellPoint> dwellPoints;
+    std::vector<std::size_t> sourceSegmentIndices;
+    std::vector<std::size_t> dwellSourceSegmentIndices;
+    std::vector<ZeroLengthAuxMotion> zeroLengthAuxMotions;
+    std::vector<PassthroughCommand> passthroughOut;
+    // Parallel to passthroughOut: source-piece index each command is
+    // anchored at — a recompression hard break, like dwellBreakPieces.
+    std::vector<std::size_t> passthroughBreakPieces;
     curves.reserve(segments.size());
+
+    // Order passthrough commands by (segment index, source line) — the
+    // builder emits them in line order already, but afterSegmentIndex is
+    // the authoritative anchor.
+    std::vector<GCode::PlanningCommand> cmds;
+    if (passthroughCommands) cmds = *passthroughCommands;
+    std::stable_sort(cmds.begin(), cmds.end(),
+        [](const GCode::PlanningCommand& a,
+           const GCode::PlanningCommand& b) {
+            if (a.afterSegmentIndex != b.afterSegmentIndex)
+                return a.afterSegmentIndex < b.afterSegmentIndex;
+            return a.lineNumber < b.lineNumber;
+        });
+    std::size_t cmdPos = 0;
 
     // Track cumulative arc length to record dwell positions.
     double cumulativeArcLength = 0.0;
@@ -113,7 +199,26 @@ PlanningSegmentNurbsResult piecewiseNurbsFromSegments(
     // recompression must not merge across them.
     std::vector<std::size_t> dwellBreakPieces;
 
-    for (const auto& seg : segments) {
+    // Emit every command anchored at or before input segment `segIndex`
+    // at the CURRENT cumulative arc length — i.e. exactly where the
+    // source line sat between the surrounding motion segments.
+    auto flushCommands = [&](std::size_t segIndex) {
+        while (cmdPos < cmds.size() &&
+               cmds[cmdPos].afterSegmentIndex <= segIndex) {
+            PassthroughCommand pc;
+            pc.arcLength = cumulativeArcLength;
+            pc.sourceOrder = cmds[cmdPos].lineNumber;
+            pc.text = cmds[cmdPos].text;
+            pc.parsed = cmds[cmdPos].parsed;
+            passthroughOut.push_back(std::move(pc));
+            passthroughBreakPieces.push_back(curves.size());
+            ++cmdPos;
+        }
+    };
+
+    for (std::size_t segIndex = 0; segIndex < segments.size(); ++segIndex) {
+        flushCommands(segIndex);
+        const auto& seg = segments[segIndex];
         // Extract 3D start/end positions (XYZ only)
         RVec start{seg.start[0], seg.start[1], seg.start[2]};
         RVec end{seg.end[0], seg.end[1], seg.end[2]};
@@ -126,6 +231,7 @@ PlanningSegmentNurbsResult piecewiseNurbsFromSegments(
             dp.arcLength = cumulativeArcLength;
             dp.duration = seg.segmentTime;  // G4 dwell time in seconds
             dwellPoints.push_back(dp);
+            dwellSourceSegmentIndices.push_back(segIndex);
             dwellBreakPieces.push_back(curves.size());
             continue;
         }
@@ -139,7 +245,17 @@ PlanningSegmentNurbsResult piecewiseNurbsFromSegments(
         double len = std::sqrt(dx*dx + dy*dy + dz*dz);
         const bool validArc = seg.isArc() &&
             seg.arcRadius > 1e-9 && std::abs(seg.arcSweep) > 1e-9;
-        if (len < 1e-6 && !validArc) continue;
+        if (len < 1e-6 && !validArc) {
+            if (seg.extrusionDelta != 0.0) {
+                ZeroLengthAuxMotion aux;
+                aux.arcLength = cumulativeArcLength;
+                aux.sourceSegmentIndex = segIndex;
+                aux.extrusionDelta = seg.extrusionDelta;
+                aux.feedRateMmPerMin = seg.feedRate;
+                zeroLengthAuxMotions.push_back(aux);
+            }
+            continue;
+        }
 
         // Per-piece attributes (stored in repurposed velocity fields)
         float segDeviation = static_cast<float>(seg.entryVelocity);
@@ -258,6 +374,7 @@ PlanningSegmentNurbsResult piecewiseNurbsFromSegments(
                                            start[w], helixDelta);
                 }
                 curves.push_back(std::move(curve));
+                sourceSegmentIndices.push_back(segIndex);
                 deviations.push_back(segDeviation);
                 extruderSpeeds.push_back(segExtruderSpeed);
                 feedRates.push_back(segFeedRate);
@@ -266,6 +383,7 @@ PlanningSegmentNurbsResult piecewiseNurbsFromSegments(
                 // Fall back to line if arc construction fails
                 try {
                     curves.push_back(NurbsCurve::fromLine(start, end));
+                    sourceSegmentIndices.push_back(segIndex);
                     deviations.push_back(segDeviation);
                     extruderSpeeds.push_back(segExtruderSpeed);
                     feedRates.push_back(segFeedRate);
@@ -278,6 +396,7 @@ PlanningSegmentNurbsResult piecewiseNurbsFromSegments(
             // G5/G5.1/G5.2 splines — exact Bézier/NURBS pieces.
             try {
                 curves.push_back(splineNurbsFromSegment(seg));
+                sourceSegmentIndices.push_back(segIndex);
                 deviations.push_back(segDeviation);
                 extruderSpeeds.push_back(segExtruderSpeed);
                 feedRates.push_back(segFeedRate);
@@ -286,6 +405,7 @@ PlanningSegmentNurbsResult piecewiseNurbsFromSegments(
                 // Fall back to the chord on malformed spline data
                 try {
                     curves.push_back(NurbsCurve::fromLine(start, end));
+                    sourceSegmentIndices.push_back(segIndex);
                     deviations.push_back(segDeviation);
                     extruderSpeeds.push_back(segExtruderSpeed);
                     feedRates.push_back(segFeedRate);
@@ -298,6 +418,7 @@ PlanningSegmentNurbsResult piecewiseNurbsFromSegments(
             // Linear or rapid — build line NURBS
             try {
                 curves.push_back(NurbsCurve::fromLine(start, end));
+                sourceSegmentIndices.push_back(segIndex);
                 deviations.push_back(segDeviation);
                 extruderSpeeds.push_back(segExtruderSpeed);
                 feedRates.push_back(segFeedRate);
@@ -307,6 +428,10 @@ PlanningSegmentNurbsResult piecewiseNurbsFromSegments(
             }
         }
     }
+
+    // Commands anchored past the last segment (e.g. trailing comments or
+    // end-G-code lines) land at the path end.
+    flushCommands(segments.size());
 
     // ── Outside circle blend (negative G64 P) ──
     // When any segment has a negative blendTolerance (G64 P < 0), apply
@@ -350,103 +475,199 @@ PlanningSegmentNurbsResult piecewiseNurbsFromSegments(
                     feedRates[j] = origFeedRates[src];
                 }
             }
-            return {std::move(blended),
-                    std::move(deviations),
-                    std::move(extruderSpeeds),
-                    std::move(feedRates),
-                    std::move(dwellPoints)};
+            PlanningSegmentNurbsResult blendedResult(
+                std::move(blended), std::move(deviations),
+                std::move(extruderSpeeds), std::move(feedRates),
+                std::move(dwellPoints));
+            // Blending restructures pieces: one-to-one provenance is lost.
+            blendedResult.zeroLengthAuxMotions =
+                std::move(zeroLengthAuxMotions);
+            blendedResult.dwellSourceSegmentIndices =
+                std::move(dwellSourceSegmentIndices);
+            blendedResult.commands = std::move(passthroughOut);
+            return blendedResult;
         }
         // Blend didn't apply — return the original path
-        return {std::move(originalPath),
-                std::move(deviations),
-                std::move(extruderSpeeds),
-                std::move(feedRates),
-                std::move(dwellPoints)};
+        PlanningSegmentNurbsResult unchangedResult(
+            std::move(originalPath), std::move(deviations),
+            std::move(extruderSpeeds), std::move(feedRates),
+            std::move(dwellPoints));
+        unchangedResult.sourceSegmentIndices =
+            std::move(sourceSegmentIndices);
+        unchangedResult.zeroLengthAuxMotions =
+            std::move(zeroLengthAuxMotions);
+        unchangedResult.dwellSourceSegmentIndices =
+            std::move(dwellSourceSegmentIndices);
+        unchangedResult.commands = std::move(passthroughOut);
+        return unchangedResult;
     }
 
     PiecewiseNurbsPath path(std::move(curves));
 
     // ── Optional error-bounded geometric recompression ──
-    // Merges runs of tiny degree-1 pieces into fitted B-spline pieces
-    // certified within opts.tolerance of the source polyline.
+    // Merges runs of tiny degree-1 pieces into fitted / exact pieces
+    // certified within opts.tolerance of the source polyline. Semantic
+    // boundaries (feed changes, rapid transitions, extrusion-rate changes,
+    // dwells, hard-anchored commands) always survive as piece boundaries.
     if (opts.enabled && path.numPieces() > 1) {
-        RecompressConfig rcfg;
-        rcfg.tolerance = opts.tolerance;
-        rcfg.degree = opts.degree;
-        rcfg.cornerAngleDeg = opts.cornerAngleDeg;
-        rcfg.maxControlPoints = opts.maxControlPoints;
-        auto rc = recompressPiecewiseNurbs(path, rcfg, dwellBreakPieces);
+        const std::size_t nSrcPieces = path.numPieces();
 
-        // Remap per-piece attributes over each output piece's source
-        // range: feedRate → min positive (tightest cap wins), deviation
-        // and extruder speed → max (conservative for colour-map data).
+        // segment index → piece index (skipped segments stay kNoPiece).
+        std::vector<std::size_t> pieceForSegment(segments.size(), kNoPiece);
+        for (std::size_t j = 0; j < sourceSegmentIndices.size(); ++j) {
+            const std::size_t seg = sourceSegmentIndices[j];
+            if (seg < pieceForSegment.size()) pieceForSegment[seg] = j;
+        }
+
+        // Semantic breaks (feed/rapid/extrusion/dwell/command/custom).
+        std::vector<std::size_t> semanticBreaks =
+            computeSemanticBreaks(segments, cmds, pieceForSegment,
+                                  opts.semantic);
+
+        // Split command anchors into hard breaks and floating ones per the
+        // command policy; floating commands are re-anchored afterwards.
+        std::vector<std::size_t> softCommandPieces;
+        std::vector<std::size_t> hardBreaks = dwellBreakPieces;
+        for (std::size_t c = 0; c < passthroughOut.size(); ++c) {
+            const std::string code =
+                (passthroughOut[c].parsed &&
+                 !passthroughOut[c].parsed->code.empty())
+                    ? toUpperAscii(passthroughOut[c].parsed->code)
+                    : firstWordOf(passthroughOut[c].text);
+            if (anchorPolicyForCode(code, opts.semantic.commands) ==
+                CommandAnchorPolicy::HardBreak) {
+                hardBreaks.push_back(passthroughBreakPieces[c]);
+            } else {
+                softCommandPieces.push_back(passthroughBreakPieces[c]);
+            }
+        }
+        hardBreaks.insert(hardBreaks.end(), semanticBreaks.begin(),
+                          semanticBreaks.end());
+        std::sort(hardBreaks.begin(), hardBreaks.end());
+        hardBreaks.erase(std::unique(hardBreaks.begin(), hardBreaks.end()),
+                         hardBreaks.end());
+
+        // ── Run the recompression pipeline ──
+        recompress::PipelineResult rc = runRecompressionPipeline(
+            path, opts, hardBreaks);
         const std::size_t nOut = rc.path.numPieces();
+
+        // Remap per-piece attributes over each output piece's source range.
         std::vector<float> newDev(nOut, 0.0f);
         std::vector<float> newExt(nOut, 0.0f);
         std::vector<double> newFeed(nOut, 0.0);
+        std::size_t feedFallbacks = 0;
         for (std::size_t j = 0; j < nOut && j < rc.sourceMap.size(); ++j) {
             const auto [b, e] = rc.sourceMap[j];
-            double minFeed = 0.0;
-            for (std::size_t i = b; i < e && i < deviations.size(); ++i) {
-                newDev[j] = std::max(newDev[j], deviations[i]);
-                newExt[j] = std::max(newExt[j], extruderSpeeds[i]);
-                if (feedRates[i] > 0.0)
-                    minFeed = (minFeed > 0.0)
-                        ? std::min(minFeed, feedRates[i])
-                        : feedRates[i];
-            }
-            newFeed[j] = minFeed;
+            newDev[j] = mergeMax(deviations, b, e);
+            newExt[j] = mergeMax(extruderSpeeds, b, e);
+            newFeed[j] = mergeFeedRates(feedRates, b, e, opts.attributes,
+                                        &feedFallbacks);
         }
         deviations = std::move(newDev);
         extruderSpeeds = std::move(newExt);
         feedRates = std::move(newFeed);
 
-        // Remap dwell arc lengths: a dwell at source-piece boundary k
-        // sits at the start of the output piece whose source range
-        // begins at k (guaranteed — dwells are hard breaks). A dwell at
-        // the path end maps to the total length. Skipped entirely when
-        // there are no dwells — piece(j).length() is adaptive
-        // quadrature on non-line pieces and costs ~µs·100 each.
-        if (!dwellPoints.empty()) {
+        // Remap dwell/command arc lengths: an event at source-piece
+        // boundary k sits at the start of the output piece whose source
+        // range begins at k (guaranteed for hard breaks). A floating
+        // command is re-anchored to the nearer boundary of the output
+        // piece that covers it. An event at the path end maps to the
+        // total length. Skipped entirely when there are no events —
+        // piece(j).length() is adaptive quadrature on non-line pieces.
+        if (!dwellPoints.empty() || !passthroughOut.empty()) {
             std::vector<double> outPrefix(nOut + 1, 0.0);
             for (std::size_t j = 0; j < nOut; ++j)
                 outPrefix[j + 1] = outPrefix[j] + rc.path.piece(j).length();
-            const std::size_t nSrc = path.numPieces();
-            for (std::size_t d = 0; d < dwellPoints.size(); ++d) {
-                const std::size_t k = dwellBreakPieces[d];
-                if (k >= nSrc) {
-                    dwellPoints[d].arcLength = outPrefix[nOut];
-                    continue;
-                }
+            std::vector<double> srcPrefix(nSrcPieces + 1, 0.0);
+            for (std::size_t j = 0; j < nSrcPieces; ++j)
+                srcPrefix[j + 1] = srcPrefix[j] + path.piece(j).length();
+
+            auto remapBoundary = [&](std::size_t k, double fallback) {
+                if (k >= nSrcPieces) return outPrefix[nOut];
+                for (std::size_t j = 0; j < nOut; ++j)
+                    if (rc.sourceMap[j].first == k) return outPrefix[j];
+                return fallback; // unreachable with hard breaks
+            };
+            auto remapFloating = [&](std::size_t k, double fallback) {
+                if (k >= nSrcPieces) return outPrefix[nOut];
                 for (std::size_t j = 0; j < nOut; ++j) {
-                    if (rc.sourceMap[j].srcBegin == k) {
-                        dwellPoints[d].arcLength = outPrefix[j];
-                        break;
-                    }
+                    const auto [b, e] = rc.sourceMap[j];
+                    if (k < b || k >= e) continue;
+                    const double s = srcPrefix[k];
+                    return (std::abs(s - outPrefix[j]) <=
+                            std::abs(s - outPrefix[j + 1]))
+                               ? outPrefix[j]
+                               : outPrefix[j + 1];
                 }
+                return fallback;
+            };
+
+            for (std::size_t d = 0; d < dwellPoints.size(); ++d)
+                dwellPoints[d].arcLength = remapBoundary(
+                    dwellBreakPieces[d], dwellPoints[d].arcLength);
+            for (std::size_t c = 0; c < passthroughOut.size(); ++c)
+                passthroughOut[c].arcLength = remapBoundary(
+                    passthroughBreakPieces[c], passthroughOut[c].arcLength);
+            for (const std::size_t k : softCommandPieces) {
+                for (std::size_t c = 0; c < passthroughOut.size(); ++c)
+                    if (passthroughBreakPieces[c] == k)
+                        passthroughOut[c].arcLength = remapFloating(
+                            k, passthroughOut[c].arcLength);
             }
+            // Stable re-ordering keeps commands at the same boundary in
+            // source order.
+            std::stable_sort(passthroughOut.begin(), passthroughOut.end(),
+                             [](const PassthroughCommand& a,
+                                const PassthroughCommand& b) {
+                                 if (a.arcLength != b.arcLength)
+                                     return a.arcLength < b.arcLength;
+                                 return a.sourceOrder < b.sourceOrder;
+                             });
         }
 
         RecompressionStats stats;
-        stats.sourcePieces = path.numPieces();
-        stats.runsFitted = rc.runsFitted;
-        stats.runsSplit = rc.runsSplit;
-        stats.piecesKeptVerbatim = rc.piecesKeptVerbatim;
+        stats.sourcePieces = nSrcPieces;
+        for (const auto& ps : rc.passStats) {
+            stats.runsFitted += ps.fits;
+            stats.runsSplit += ps.splits;
+            stats.piecesKeptVerbatim += ps.piecesVerbatim;
+        }
         stats.maxCertifiedDeviation = rc.maxCertifiedDeviation;
 
-        return {std::move(rc.path),
-                std::move(deviations),
-                std::move(extruderSpeeds),
-                std::move(feedRates),
-                std::move(dwellPoints),
-                std::move(stats)};
+        // Provenance: per-output-piece source ranges (composed across all
+        // passes) plus the first source segment of each range.
+        std::vector<std::size_t> newSourceSegments;
+        newSourceSegments.reserve(nOut);
+        for (std::size_t j = 0; j < nOut && j < rc.sourceMap.size(); ++j) {
+            const std::size_t b = rc.sourceMap[j].first;
+            newSourceSegments.push_back(
+                b < sourceSegmentIndices.size() ? sourceSegmentIndices[b]
+                                                : std::size_t{0});
+        }
+
+        PlanningSegmentNurbsResult recompressed(
+            std::move(rc.path), std::move(deviations),
+            std::move(extruderSpeeds), std::move(feedRates),
+            std::move(dwellPoints), std::move(stats));
+        recompressed.sourcePieceRanges = std::move(rc.sourceMap);
+        recompressed.sourceSegmentIndices = std::move(newSourceSegments);
+        recompressed.originalPieceSourceSegments = std::move(sourceSegmentIndices);
+        recompressed.zeroLengthAuxMotions = std::move(zeroLengthAuxMotions);
+        recompressed.dwellSourceSegmentIndices =
+            std::move(dwellSourceSegmentIndices);
+        recompressed.commands = std::move(passthroughOut);
+        return recompressed;
     }
 
-    return {std::move(path),
-            std::move(deviations),
-            std::move(extruderSpeeds),
-            std::move(feedRates),
-            std::move(dwellPoints)};
+    PlanningSegmentNurbsResult result(
+        std::move(path), std::move(deviations), std::move(extruderSpeeds),
+        std::move(feedRates), std::move(dwellPoints));
+    result.sourceSegmentIndices = std::move(sourceSegmentIndices);
+    result.zeroLengthAuxMotions = std::move(zeroLengthAuxMotions);
+    result.dwellSourceSegmentIndices = std::move(dwellSourceSegmentIndices);
+    result.commands = std::move(passthroughOut);
+    return result;
 }
 
 PlanningSegmentNurbsResult piecewiseNurbsFromSegments(

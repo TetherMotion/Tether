@@ -37,7 +37,7 @@ The entire feature is gated behind `TETHER_ENABLE_PRESSURE_ADVANCE` (default
 | `pressure_advance_model`          | string | `"linear"`| `linear` / `power_law` / `cross_wlf`     |
 | `pa_flow_index`                   | float  | `1.0`     | Power-law flow index $n$ (1 = Newtonian) |
 | `pa_consistency`                  | float  | `0.0`     | $K_{\text{base}}$ [filament-mm / (mm³/s)^n] |
-| `pa_max_compensation`             | float  | `0.5`     | Safety clamp on $|\delta e|$ [mm]        |
+| `pa_max_compensation`             | float  | `0.5`     | Safety clamp on $\lvert\delta e\rvert$ [mm] |
 | `cross_wlf_tau_star`              | float  | `1e5`     | Cross $\tau^*$ [Pa]                      |
 | `cross_wlf_flow_index`            | float  | `0.4`     | Cross $n$                                |
 | `cross_wlf_c1`                    | float  | `17.44`   | WLF C1                                   |
@@ -159,3 +159,12 @@ at runtime (see [Flow-Adaptive Temperature Control](FlowAdaptiveTemperatureContr
 | `tests/control/test_power_law_rheology.cpp` | Power-law unit tests |
 | `tests/control/test_extrusion_pressure_models.cpp` | PA model unit tests |
 | `tests/klipper/test_klipper_extrusion_compensation.cpp` | Klipper integration tests |
+
+## Planner coupling
+
+The kinematic demand these models impose on the extruder stepper is
+constrained during velocity planning through the feedforward-coupled
+constraint system — see [PressureAdvance.md](PressureAdvance.md)
+"Non-linear compensation laws" for the `FeedforwardLaw` interface, the
+worst-case derivative coverage design, and the power-law regularization
+/ Cross-WLF spline specifics.

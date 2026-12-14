@@ -5,6 +5,7 @@
 
 #include "tether/klipper/host/McuSerial.hpp"
 #include "tether/klipper/host/Errors.hpp"
+#include "tether/klipper/host/SerialLineControl.hpp"
 
 #include <chrono>
 #include <cctype>
@@ -71,6 +72,12 @@ void McuSerial::connect()
         return;
     }
     openDeadline_ = reactor_.monotonic() + kOpenTimeout;
+    // Upstream connect_uart runs stk500v2_leave on the freshly opened UART
+    // before starting the session. The transport owns the session handle,
+    // so the leave-programmer sequence runs on a transient handle here;
+    // non-UART transports (pipes, loopback, CAN) return nullptr and skip.
+    if (auto* devPath = transport_->serialDevicePath())
+        SerialLineControl::stk500v2Leave(*devPath, transport_->serialBaud());
     // Attempt open now; pump() retries on failure until the deadline.
     if (!transport_->open())
         return;
@@ -126,6 +133,7 @@ void McuSerial::disconnect()
     for (auto& w : waiters_)
         w->completion.complete(std::nullopt);
     waiters_.clear();
+    retryOwners_.clear();
     if (onDisconnect_)
         onDisconnect_();
 }
@@ -174,11 +182,21 @@ void McuSerial::pump()
     // the full command set, exponential backoff from 10ms, max retries).
     for (auto it = waiters_.begin(); it != waiters_.end();) {
         auto& w = **it;
+        // wait_ack: upstream raw_send_wait_ack blocks until the tail
+        // command is transmitted before the response is polled and any
+        // retry may resend. While the tail is still queued (e.g. held
+        // by min/req clock gating) the waiter simply waits — retryTime
+        // stays stale so the check fires immediately once transmitted.
+        if (!w.tailSent) {
+            ++it;
+            continue;
+        }
         if (now < w.retryTime) {
             ++it;
             continue;
         }
         if (w.retriesLeft <= 0) {
+            retryOwners_.erase(w.ownerId);
             if (w.cb) {
                 // Upstream raises "Unable to obtain '<name>' response";
                 // surface an empty params map to the callback instead.
@@ -189,13 +207,16 @@ void McuSerial::pump()
             it = waiters_.erase(it);
             continue;
         }
-        for (const auto& c : w.lastContents)
-            upcomingQueues_[c.cmdQueue].push_back(c);
+        enqueueWaiterAttempt(w);
         flushOutgoing();
-        w.sendTime = now;
+        // sendTime/retryTime were anchored at transmission inside
+        // flushOutgoing (upstream wait_ack return). When this was the
+        // last allowed attempt upstream raises immediately after the
+        // wait_ack — complete on the next pump, no extra grace pause.
         --w.retriesLeft;
         w.retryDelay *= 2.0;
-        w.retryTime = now + w.retryDelay;
+        if (w.retriesLeft <= 0)
+            w.retryTime = reactor_.monotonic();
         ++it;
     }
 }
@@ -259,7 +280,37 @@ void McuSerial::dispatchDecoded(const protocol::DecodedMessage& msg,
         const auto& specs = entry->format.params;
         const size_t n = std::min(specs.size(), msg.params.size());
         for (size_t i = 0; i < n; ++i) {
-            params.items[specs[i].name] = paramToStatus(msg.params[i]);
+            // msgproto.lookup_params wraps any param whose name equals
+            // an enumeration name (or ends with '_<enum>') in an
+            // Enumeration: the wire carries the integer and parse()
+            // reverse-maps it to the key string.  Mirror that here so
+            // response consumers (e.g. i2c_bus_status == "SUCCESS")
+            // see upstream semantics.
+            const protocol::Enumeration* matchedEnum = nullptr;
+            for (const auto& en : dict_.enumerations()) {
+                if (specs[i].name == en.name ||
+                    (specs[i].name.size() >= en.name.size() + 1 &&
+                     specs[i].name.compare(
+                         specs[i].name.size() - en.name.size() - 1,
+                         en.name.size() + 1,
+                         "_" + en.name) == 0)) {
+                    matchedEnum = &en;
+                    break;
+                }
+            }
+            if (matchedEnum && msg.params[i].isInteger) {
+                const uint32_t v = static_cast<uint32_t>(
+                    msg.params[i].integer & 0xffffffffu);
+                if (auto key = dict_.reverseEnum(matchedEnum->name, v))
+                    params.items[specs[i].name] = statusString(*key);
+                else
+                    // Upstream Enumeration.parse emits "?<value>".
+                    params.items[specs[i].name] = statusString(
+                        "?" + std::to_string(v));
+            } else {
+                params.items[specs[i].name] =
+                    paramToStatus(msg.params[i]);
+            }
             if (specs[i].name == "oid" && msg.params[i].isInteger)
                 oid = static_cast<uint8_t>(msg.params[i].integer & 0xff);
         }
@@ -292,10 +343,13 @@ void McuSerial::dispatchDecoded(const protocol::DecodedMessage& msg,
     std::vector<std::unique_ptr<ResponseWaiter>> matched;
     for (auto it = waiters_.begin(); it != waiters_.end();) {
         auto& w = **it;
+        // Upstream handlers key on (name, params.get('oid')) — exact
+        // match only: an oid-carrying response never satisfies an
+        // oid-less waiter and vice versa.
         const bool nameMatch = w.name == name;
-        const bool oidMatch = !oid.has_value() || !w.oid.has_value() ||
-                              *oid == *w.oid;
+        const bool oidMatch = w.oid == oid;
         if (nameMatch && oidMatch) {
+            retryOwners_.erase(w.ownerId);
             matched.push_back(std::move(*it));
             it = waiters_.erase(it);
         } else {
@@ -311,17 +365,13 @@ void McuSerial::dispatchDecoded(const protocol::DecodedMessage& msg,
             w->completion.complete(std::move(p));
     }
 
-    // Deliver to the registered handler (upstream single-slot semantics:
-    // exact (name,oid) wins, then (name,nullopt)).
+    // Deliver to the registered handler. Upstream looks up exactly
+    // handlers[(name, params.get('oid'))] — no fallback from an
+    // oid-carrying response to the oid-less handler.
     ResponseCallback cb;
     auto exact = handlers_.find({name, oid});
     if (exact != handlers_.end())
         cb = exact->second;
-    else {
-        auto any = handlers_.find({name, std::nullopt});
-        if (any != handlers_.end())
-            cb = any->second;
-    }
     if (cb) {
         ResponseParams p = cloneStatusMap(params);
         p.items["#sent_time"] = statusDouble(haveTag ? taggedTime : 0.0);
@@ -566,7 +616,27 @@ void McuSerial::flushOutgoing()
             break;
         }
         auto& q = readyQueues_[bestCq];
-        serialQueue_.send(q.front().content);
+        // wait_ack: mark the owning waiter's attempt tail as transmitted
+        // (upstream raw_send_wait_ack notify fires at this point).
+        auto& m = q.front();
+        if (m.retryOwner) {
+            auto oit = retryOwners_.find(m.retryOwner);
+            if (oit != retryOwners_.end() &&
+                m.retrySeq == oit->second->tailSeq) {
+                auto& w = *oit->second;
+                w.tailSent = true;
+                // Upstream anchors everything at raw_send_wait_ack
+                // return (transmission): '#sent_time' is the serialqueue
+                // send timestamp, and the retry delay pause starts only
+                // after the wait_ack completes — a clock-gated message
+                // must not become retry-eligible the instant it clears
+                // the gate.
+                const double txTime = reactor_.monotonic();
+                w.sendTime = txTime;
+                w.retryTime = txTime + w.retryDelay;
+            }
+        }
+        serialQueue_.send(m.content);
         q.pop_front();
         if (q.empty())
             readyQueues_.erase(bestCq);
@@ -585,6 +655,20 @@ Completion<std::optional<ResponseParams>> McuSerial::sendWithResponse(
                                  retries);
 }
 
+void McuSerial::enqueueWaiterAttempt(ResponseWaiter& w)
+{
+    // Tag each queued copy so flushOutgoing can recognize the attempt's
+    // tail (lastContents.back(), upstream cmds[-1] / raw_send_wait_ack).
+    w.tailSent = false;
+    for (const auto& m : w.lastContents) {
+        OutboundMessage q = m;
+        q.retryOwner = w.ownerId;
+        q.retrySeq = ++w.nextSeq;
+        w.tailSeq = q.retrySeq;
+        upcomingQueues_[q.cmdQueue].push_back(std::move(q));
+    }
+}
+
 Completion<std::optional<ResponseParams>> McuSerial::sendWithResponseBatch(
     std::vector<OutboundMessage> messages, const std::string& responseName,
     std::optional<uint8_t> oid, int retries)
@@ -596,11 +680,12 @@ Completion<std::optional<ResponseParams>> McuSerial::sendWithResponseBatch(
     waiter->lastContents = messages;
     waiter->sendTime = reactor_.monotonic();
     waiter->retryTime = waiter->sendTime + kRetryBaseDelay;
+    waiter->ownerId = nextOwnerId_++;
+    retryOwners_[waiter->ownerId] = waiter.get();
     auto completion = waiter->completion;
 
     auto it = waiters_.insert(waiters_.end(), std::move(waiter));
-    for (auto& m : (*it)->lastContents)
-        upcomingQueues_[m.cmdQueue].push_back(m);  // copy: retries
+    enqueueWaiterAttempt(**it);
     flushOutgoing();
     return completion;
 }
@@ -619,9 +704,10 @@ void McuSerial::sendWithResponseCb(
     waiter->retryTime = waiter->sendTime + kRetryBaseDelay;
     waiter->lastContents.push_back({std::move(content)});
     waiter->cb = std::move(cb);
-    for (auto& m : waiter->lastContents)
-        upcomingQueues_[m.cmdQueue].push_back(m);
+    waiter->ownerId = nextOwnerId_++;
+    retryOwners_[waiter->ownerId] = waiter.get();
     waiters_.push_back(std::move(waiter));
+    enqueueWaiterAttempt(*waiters_.back());
     flushOutgoing();
 }
 

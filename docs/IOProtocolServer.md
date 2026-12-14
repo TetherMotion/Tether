@@ -122,7 +122,7 @@ peer-function catalog.
 | `timestampFn` | Required µs clock feeding every timestamp the wire carries |
 | `logFn` | Receives server-internal `LogRecord`s |
 | `framing` | `Slip` (byte transports) or `None` (message transports) |
-| `ringSources` | `IRingStreamSource*` list for producer-driven streams — must outlive the Server |
+| `ringSources` | `IRingStreamSource*` list for producer-driven streams — scanned in registration order; overlapping covering sources form an interchangeable pool; must outlive the Server |
 | `schemaCatalog` | The installed catalog sessions negotiate against |
 | `inputStreamCreateFn` | Decide whether a client's `CreateInputStreamReq` is accepted (schema slot + sizes in) |
 | `inputStreamDataFn` | Receive each validated input-stream batch |
@@ -221,11 +221,19 @@ ring.produce([](Row& r){ r.tsUs = now; r.seq = ++s; r.value = v; });
 
 Binding rules (checked by `Session::bindRingSource`):
 
-- Every configured stream entry must be covered by the source schema;
-- each covered entry must be **fixed-size** and its `valueTypeSize`
-  must equal the declared field size;
-- a stream containing any variable-length entry never binds — it
-  silently falls back to interval polling.
+- every configured stream entry must be covered by the source schema;
+- a fixed-size entry requires a fixed ring field of exactly its value size;
+- a variable-length entry binds to a variable ring field, or to a fixed
+  ring field whose size matches the entry's invariant fixed wire size
+  (fixed-layout schema or nonzero `maxValueSize`);
+- sources are scanned in registration order and busy compatible sources
+  are skipped. Overlapping covering sources therefore act as an
+  interchangeable pool — register them only when either source is an
+  acceptable producer for the shared entries;
+- `ConfigureStream` fails with `ResourceBusy` when every compatible
+  covering source is owned by another session;
+- if no compatible source covers the configuration, the stream silently
+  falls back to interval polling.
 
 Wire rows are `[u64 producer_ts][field0][field1]…` — the timestamp
 comes from the ring row, not the sampler. Plan for the quiet-fallback

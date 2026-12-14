@@ -70,10 +70,20 @@ polling read functions:
 | Entry types | any | fixed + variable (see below) |
 | Field order | ConfigureAck order | source `setSchema` order → ack slots |
 
-Binding silently falls back to polling when no source covers the
-configured set — verify binding behavior by row rate/gap analysis, not
-by assuming the source was picked up. Both ring source types are SPSC:
-exactly one producer thread.
+A source is compatible when it covers every configured entry with a
+compatible field encoding. The session scans `ringSources` in registration
+order and binds the first compatible source that is not already owned by
+another session. Overlapping covering sources therefore form a pool for
+concurrent sessions and must be interchangeable for the shared entries —
+register them only when either source is an acceptable producer for those
+entries.
+
+When every compatible covering source is owned by another session,
+`ConfigureStream` fails with `ResourceBusy`; ring exhaustion is not silently
+degraded to polling. Binding does silently fall back to polling when no
+compatible source covers the configured set — verify binding behavior by row
+rate/gap analysis, not by assuming the source was picked up. Both ring
+source types are SPSC: exactly one producer thread.
 
 #### Row layout and variable-length fields
 

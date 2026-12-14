@@ -64,6 +64,14 @@ propagated to outer targets.
 > (or any other build tool).  Do NOT use `-j$(nproc)` — the build machine
 > has limited RAM and higher parallelism causes OOM kills.
 
+> **ccache** is enabled automatically when installed (`-DTETHER_USE_CCACHE=OFF`
+> disables it). Header edits that don't change preprocessed output (doc/comment
+> edits, rebase mtime churn) then recompile in ~0.2 s instead of minutes.
+
+> **`/tmp` is a small tmpfs on the dev box** and other sessions fill it. If a
+> build dies with `error writing to /tmp/ccXXXX.s: Disk quota exceeded`, re-run
+> with `TMPDIR=/home/uli/.cache/tmp-build` (any dir on `/`).
+
 ```bash
 # Configure (with Klipper support)
 cmake -B build -DTETHER_ENABLE_KLIPPER=1
@@ -75,7 +83,8 @@ cmake -B build -DTETHER_ENABLE_KLIPPER=1 -DTETHER_ENABLE_PRESSURE_ADVANCE=ON
 # Build all
 cmake --build build -j8
 
-# Build only klipper tests
+# Build all klipper test binaries (four per-domain binaries; the target
+# name is a backwards-compatible aggregate)
 cmake --build build --target tether_klipper_tests -j8
 
 # Build klipper HTTP server (requires Drogon)
@@ -85,14 +94,35 @@ cmake --build build --target tether_klipper_http_shared -j8
 cmake --build build --target tether_klipper_http_tests -j8
 
 # Run klipper tests (excluding slow thermal simulation)
-./build/bin/tests/tether_klipper_tests --gtest_filter='-ThermalIntegrationTest.*'
+for t in core host2 motion features; do
+    ./build/bin/tests/tether_klipper_${t}_tests \
+        --gtest_filter='-ThermalIntegrationTest.*' || exit 1
+done
 
 # Run klipper HTTP tests
 ./build/bin/tests/tether_klipper_http_tests
 
 # Run all klipper tests (including thermal, takes ~6 min)
-./build/bin/tests/tether_klipper_tests
+for t in core host2 motion features; do
+    ./build/bin/tests/tether_klipper_${t}_tests || exit 1
+done
 ```
+
+The klipper suite is split into four binaries so a header edit only rebuilds
+and relinks the affected quarter (the compile step is additionally cached by
+ccache, enabled by default via `-DTETHER_USE_CCACHE=ON`):
+
+| Binary | Contents |
+|--------|----------|
+| `tether_klipper_core_tests` | protocol/dict/config/transport/parsers, plus any test file not matched by another group |
+| `tether_klipper_host2_tests` | all `test_klipper_host2_*` MCU-emulation end-to-end tests |
+| `tether_klipper_motion_tests` | steppersync/stepcompress/trapq/toolhead/extruder/thermal/tmc/calibration |
+| `tether_klipper_features_tests` | e2e/tier/feature, reliability, uds/service, display/led, misc integration |
+
+Grouping lives in `tests/CMakeLists.txt` (`_klipper_test_groups`); a new test
+file that matches no group lands in the `core` binary automatically. Tests are
+still discovered individually by `ctest`, so `ctest -R <Suite>` works across
+all four binaries.
 
 ## Cross compilation (Raspberry Pi)
 
@@ -148,17 +178,18 @@ ESC211Controller build (`cmake --preset rpi5` from the repo root).
 > list the targets explicitly) before attributing a failure to code.
 
 ```bash
-# Build + run a specific test binary
+# Build + run a specific test binary (pick the group the suite lives in —
+# see the table above; `tether_klipper_tests` builds all four)
 cmake --build build --target tether_klipper_tests -j8
 
 # Run specific test suite
-./build/bin/tests/tether_klipper_tests --gtest_filter='KlippyUdsTest.*'
+./build/bin/tests/tether_klipper_features_tests --gtest_filter='KlippyUdsTest.*'
 
 # Run fuzz tests
-./build/bin/tests/tether_klipper_tests --gtest_filter='*Fuzz*:*Property*'
+./build/bin/tests/tether_klipper_core_tests --gtest_filter='*Fuzz*:*Property*'
 
 # Run with verbose output
-./build/bin/tests/tether_klipper_tests --gtest_print_time=0
+./build/bin/tests/tether_klipper_host2_tests --gtest_print_time=0
 
 # Motion-planner binaries (Pareto velocity planner is header-heavy —
 # every consumer must be rebuilt after editing its headers)
@@ -210,12 +241,17 @@ corner velocities + dwell points) →
   remap onto output boundaries via the returned `sourceMap` (skipped
   entirely when no dwells — piece.length() is quadrature per piece).
   `result.recompression` carries sourcePieces/fitted/split/verbatim and
-  the certified deviation. Measured on a real 69k-segment print: ~1.37×
-  fewer pieces at tol=0.02mm in ~2.3s (was 14.6s before the cert
-  optimizations — windowed distances + adaptive refinement fixed the
-  quadratic polylineDist scans); tessellated curves alone go 10–50×
-  (49-piece rounded-square loop → 9 pieces; 200-chord arc → 1 piece at
-  13 µm deviation). Pitfalls learned the hard way: `lsqKnots` needs
+  the certified deviation. The span fitters are self-segmenting: instead
+  of accepting/rejecting whole spans, `CircularArcFitter` and
+  `CollinearCollapseFitter` greedily emit maximal certified pieces and
+  exact lines around whatever does not fit (non-planar interruptions,
+  Z-moves, sharp corners), so the pipeline output is near the geometric
+  floor of the toolpath — measured on the 69k-segment kissen print at
+  tol=0.1 mm: 39,828 pieces (~1.7× fewer), of which 12,929 are intrinsic
+  perimeter-puncture Z hops and ~21k are scanline legs/connectors with
+  sharp corners (see RECOMPRESSOR-PLAN.md for the floor analysis);
+  tessellated curves alone go 10–50× (200-chord arc → 1 exact rational
+  arc piece). Pitfalls learned the hard way: `lsqKnots` needs
   strictly-increasing interior knots (duplicates → 0/0 basis → NaN CPs);
   and a boundary split hint must clamp to an interior vertex or the
   split never happens. Not applied to outside-circle-blended paths.
@@ -386,6 +422,40 @@ corner velocities + dwell points) →
   `etaBoundsFromCache`), `vLimGeoGrid_` (geometric velocity limit;
   `velocityLimitAt` = `min(cached, segLimit)` at grid-aligned queries),
   NURBS arc-length LUT, Newton inversion for `timeAtArcLength`.
+- **WSS arc-length queries are binary searches** (`timeAtArcLength`,
+  `...Left`, `...Right` — partition point over the non-decreasing arc
+  `s1` sequence, then a short local scan replicating the exact eps-windowed
+  semantics incl. dwell clusters). They were linear scans over the arc
+  list per query — the export FeedMapper does 2–3 queries per output
+  primitive, so dense stamped paths paid O(primitives × arcs): kissen
+  assignFeeds 131.8 s → 0.01 s, byte-identical output.
+- **NurbsCurve evaluation is allocation-free for degree ≤ 10**:
+  `homogeneousDerivatives`/`evaluateHomogeneous` use fixed stack storage
+  (the vector-of-vectors A2.3 temporaries allocated ~10 heap blocks per
+  call — malloc/free was ~37% of the planner's instructions on dense
+  paths). ~2× planner speedup. Remaining structural cost: quadrature
+  inversion on non-circular curved pieces.
+- **Circular-arc closed form in NurbsCurve**: single-span degree-2
+  rational quadratics with symmetric weights `{1,w,1}` and clamped
+  knots (everything `NurbsCurve::fromArc` emits — all 2,029 arc pieces
+  on the kissen path) are detected once (`ensureCircularArc`, Eigen
+  2×2 circumcenter solve, verified at 4 interior parameters) and get
+  exact `length`/`arcLengthTo`/`invertLength` via
+  `θ(t) = halfSweep + 2·atan((2t−1)·tan(sweep/4))`. Scalars only in
+  `CircArcParams` — storing frame vectors blew the laziness memory
+  budget. Anything else falls back to quadrature.
+- **Planner parallelism** (`TETHER_PLANNER_THREADS`, default =
+  hardware_concurrency): `solveSplit` phase 3 runs the ~40k independent
+  per-piece `Solver::solve` calls on a worker pool (contiguous 256-piece
+  blocks; each Solver owns its trimmed sub-path so mutable NurbsCurve
+  caches never race), and `ExactEnvelope::analyze` fans its per-piece
+  candidate generation out the same way. Assembly/foldStamps/sort stay
+  sequential. `foldStamps` indexes candidates by s once (sort +
+  binary-search window) instead of a linear scan per corner stamp —
+  that scan alone was ~5 s per analyze call on dense paths. Phase 1
+  (PieceCtx trim + intervalBound) stays sequential: `trim` mutates the
+  shared original pieces' lazy caches, so parallelizing it needs a
+  cache warm-up pass first. Byte-identical output verified.
 - **Regression pins** (silent quality collapses the WSS-validity
   checks missed): `RoundedSquareGCodeTest` asserts dense feed-stepped
   paths produce many arcs and maxV stays off the ~4 mm/s global-min
@@ -746,6 +816,13 @@ a cyclic task pushes rows, the session drains them in bulk. Key facts:
 - The drain API is callback-based zero-copy
   (`drainRows(RowSink, maxRows)`) — row memory is ring-owned and valid
   only during the callback.
+- **Source selection/exhaustion**: sources are scanned in registration
+  order and the first compatible unowned source is bound. Overlapping
+  covering sources form an interchangeable concurrency pool — register
+  them only when either source is an acceptable producer for the shared
+  entries. `ConfigureStream` fails with `ResourceBusy` when every
+  compatible covering source is owned; it falls back to polling only
+  when no compatible source covers the configuration.
 
 Tests: `tests/io/test_io_ring_stream.cpp` (session end-to-end incl.
 variable rows + schema-fixed binding), `tests/utils/test_spsc_byte_ring.cpp`.
@@ -784,6 +861,100 @@ New test files are automatically picked up by CMake on re-configure.
 - `test_klipper_tier_features.cpp` is the largest test file (1092 lines) and
   could be split for better parallelization
 
+## Pressure advance and feedforward-coupled velocity planning
+
+Pressure advance (PA) offsets the extruder position by `PA·v_e`, so the
+physical extruder demand is the nominal kinematics amplified by the PA
+derivative chain: velocity demand `v + c·a`, accel demand `a + c·j`, jerk
+demand `j + c·s`. PA is applied post-planning in all application paths
+(host trapq port, `MotionTranslator` analytical/sampled), so without
+planner coupling the physical demand can exceed configured extruder
+limits invisibly (measured +13% velocity / +32% accel at PA=0.1).
+
+Tether implements planner-side **coupled constraints** in the Pareto
+analytical planner (`AxisLimits::velocityFeedforward[i]` per axis +
+`feedforwardRequiresOtherAxes[i]` gate reproducing the classic PA-on-print-
+moves-only semantics). Any axis can couple — multiple extruders, A/B/C
+axes — stationary axes self-exempt on pieces they don't move. The
+constraint evaluation applies physical-demand algebra in
+`accelBoundsFromCoeffs`/`etaBoundsFromCoeffs`/`coupledVelocityFeasible`:
+the accel constraint's effective tangent coefficient becomes
+`T + 3c·κ·v`, the uncontrolled jerk term is worst-cased by the
+**pulse-realizable jerk** `min(j, √(a·snap))` (NOT the raw jerk limit —
+that makes realistic configs infeasible), jerk constraints are tightened
+by `|c·T|·snapBudget` (geometric snap neglected — needs 4th-order path
+derivatives, same limitation as per-axis snap generally). Sound but
+conservative (worst-case sign alignment) — measured ~1.5× duration cost
+where 5% would physically suffice; use the certifier for exact feedback.
+
+`PhysicalDemandCertifier.hpp` (`certifyPhysicalDemand(plan, limits)`)
+evaluates the FINISHED profile exactly — instantaneous v/a/j per axis —
+and reports physical peaks, utilization, violations. Complements the
+conservative planning with exact measurement; regression-tests its
+soundness.
+
+CRITICAL structural fix that came with this: degree-1 (straight) pieces
+previously had NO interior authority evaluation points (envelope
+candidates are endpoints only, excluded from the interior pass), so
+per-axis accel/jerk limits were never enforced on straight moves at all.
+`ExactEnvelope` now emits a midpoint authority probe for degree-1 pieces
+(coefficients are position-invariant there — one probe exactly represents
+the piece).
+
+**Non-linear laws** (power-law, Cross-WLF) couple exactly through the
+`FeedforwardLaw` interface (`motion_planner/FeedforwardLaw.hpp`) — the
+mathematical interface between compensation and planning. All PA models
+are velocity-dependent position offsets `f(v)`; the demand chain
+generalizes to `v+f′a` / `a+f′j+f″a²` / `j+f′s+3f″aj+f‴a³`. The accel
+constraint stays analytically solvable as a quadratic inequality in the
+control variable a (`quadraticSlackInterval`; verified against
+brute-force numerics). `AxisLimits::feedforwardLaws[i]` holds the law
+object; `buildFeedforwardLaw` (MotionTranslator.hpp) converts PA configs
+— power-law algebraic, Cross-WLF as a spline of the exact pressure
+inversion with the grid truncated at the exact clamp-entry point
+(fitting the flat clamp region rings — phantom h dominates h·a²).
+CRITICAL coverage design: piece-uniform bounds transit a VELOCITY RANGE,
+so instantaneous-evaluation-at-probe provably escapes (the clamp zeroes
+derivatives at cruise — the whole amplification once vanished). Laws
+must implement worst-case queries: `evalAtMaxGain`, `maxAbsSecondDeriv`,
+`maxAbsThirdDeriv` over (0, vMax]; the accel constraint evaluates both
+±hmax sign extremes — rigorous since coefficients are linear in h.
+Power-law low-end regularization (secant continuation below vReg=1mm/s)
+is the physical zero-shear Newtonian continuation — raw power gain
+diverges for n<1 and is unconstrainable by definition. Pitfall:
+`evalAtMaxGain` for shear-thinning must evaluate INSIDE the linearized
+region — the power-side derivative at vReg is n× smaller than the frozen
+secant gain (regression pinned). The application side applies the RAW
+power law — the planner law is a regularized model of it; residual
+mismatch bounded at very low flow, documented in the full docs.
+
+Limitations: coupling only in the Pareto planner (SCurve is path-level
+only). Full docs: `docs/extrusion/PressureAdvance.md`. Tests:
+`CoupledFeedforwardConstraintTests.cpp` (16 tests in the integration
+binary, incl. curved-geometry soundness and nonlinear laws).
+
+Klipper-layer integration (`KlippyInstance` + `MotionDispatcher`):
+`max_extrude_only_velocity`/`max_extrude_only_accel` wire as real E-axis
+per-axis limits (upstream applies them to extrusion-only moves only and
+leaves printing moves unconstrained; Tether treats them as the hardware
+limits they physically are). `MotionDispatcher::setPressureAdvanceConfig`
+centralizes the coupling sync — while PA is active it sets
+`velocityFeedforward[3]` + the gate AND switches the profiler to
+ParetoTimeEnergy (SCurve is path-level only and would silently ignore
+coupling); disabling PA restores the caller-configured profiler. Applies
+at construction AND runtime SET_PRESSURE_ADVANCE — each move builds its
+MotionPlanBuilder from the live config, so sync takes effect next move.
+Inspect via `activeProfilerType()`/`activeLimits()`. Cross-WLF LUT
+provisioning: `MotionTranslator::setPressureAdvanceConfig` lazily builds
+the {Q,T}→P table from the configured rheology when the caller supplied
+none (flow axis 0.5–60 mm³/s geometric, temp 170–260°C) so application
+and law share one instance; the klipper config keys cross_wlf_* +
+nozzle_diameter feed it. PA-gated tests:
+`KlipperDispatcherCoupling.*` in test_klipper_extrusion_compensation.cpp
+(compile only when TETHER_ENABLE_PRESSURE_ADVANCE=ON — note this build
+has it OFF, so they need a PA-enabled build or standalone compile to
+actually run).
+
 ## Non-Newtonian Extrusion Compensation
 
 Tether extends Klipper's pressure advance with non-Newtonian rheology models
@@ -800,8 +971,8 @@ cmake --build build --target tether_control_extrusion_tests -j8
 ./build/bin/tests/tether_control_extrusion_tests
 
 # Build klipper-level extrusion compensation tests (requires TETHER_ENABLE_KLIPPER=1)
-cmake --build build --target tether_klipper_tests -j8
-./build/bin/tests/tether_klipper_tests --gtest_filter='*ExtrusionCompensation*:*ExtrusionFlowTracker*:*ExtrusionInstance*'
+cmake --build build --target tether_klipper_features_tests -j8
+./build/bin/tests/tether_klipper_features_tests --gtest_filter='*ExtrusionCompensation*:*ExtrusionFlowTracker*:*ExtrusionInstance*'
 ```
 
 ### Key source files
@@ -1012,6 +1183,54 @@ Notes:
 - UI state that must survive the polling re-render (SDO form fields, command
   target ticks) lives in the component state, not only in the DOM.
 
+## Servo Magician (servo testbench)
+
+Full spec/history: `ServoMagigianPlan.md`; user/ops doc:
+`docs/ServoMagician.md`; wire protocol: `docs/IOProtocolServoTest.md`.
+The feature spans this repo (`tether_servo` lib + `machine.servo.*` IO
+surface + `web_dashboard_example` testbench) and TetherWebUI
+(`src/servo/` activity with Setup/Geometry/Tests/Run/Analysis/Compare/
+Tune sections).
+
+Build/test entry points:
+
+```bash
+# servo-enabled example (TETHER_BUILD_SERVO defaults ON; servo.cmake
+# bumps the lib to C++23 for std::expected in CoEManager)
+cmake -B build-servo -DTETHER_BUILD_SERVO=ON   # once
+cmake --build build-servo --target web_dashboard_example \
+    tether_servo_tests -j8
+./build-servo/bin/web_dashboard_example --axes 3 \
+    --servo-data-dir ./servo-data               # testbench on by default
+
+# C++ suite: executor, runstore, soak, io-service e2e (23 tests)
+./build-servo/bin/tests/tether_servo_tests
+TETHER_SOAK_RUNS=200 ./build-servo/bin/tests/tether_servo_tests \
+    --gtest_filter='ServoSoak.*'                # randomized soak (~3 s @40)
+```
+
+Gotchas learned the hard way:
+
+- `RunStore` appends `servo-runs/` to the dir it's given — pass the
+  *parent* (`--servo-data-dir ./servo-data`), not the runs dir itself.
+- `SimRig::getSdo` must sign-extend narrow reads (0x6077 torque is int16
+  in 0.1 % units) — an unsigned read turns braking torque into ~655 %
+  and falsely saturates stall detection.
+- `TestExecutor` stays in Completed/Aborted/Faulted after seal;
+  `arm()` accepts those terminal states — do not "reset" to Idle.
+- `structReturn` caps function returns at `MAX_VARIABLE_VALUE_SIZE`
+  (1 MiB) — `run.export` chunks must stay under both that and the
+  message limit or `validateFunctionReturn` rejects the response.
+- Rate limits use an injectable clock (`setNowFn`) — tests must drive
+  fake time or back-to-back mutating calls trip the limiter.
+- The sim drive advances lazily on each SDO access to its injected
+  clock; executor tests advance a fake `nowUs` per tick.
+- `DS402Rig` (real EtherCAT) prefers PDO callbacks
+  (`readPdoFeedback`/`writePdoSetpoint`) — without them every feedback
+  read costs ~3 SDO mailbox transactions per axis; only viable at
+  tick ≳ 20–50 ms. See `docs/ServoMagician.md` for the hardware
+  bring-up checklist.
+
 ## Mesh component (tether_mesh — header-only)
 
 Dimension-generic adaptive meshing/interpolation in `include/tether/mesh/`,
@@ -1060,3 +1279,100 @@ binary sidecar serialization (`writeReducedSpaceFile`).
 Test runtime note: mesh tests are slow (~4-7 min full suite) because
 exact predicates and validate() cost real time — acceptable for
 offline-grade correctness, do not "optimize" them back to tolerances.
+
+## Certified G-code export (tether_export)
+
+`GCODE-EXPORT-PLAN.md` is implemented in `include/tether/export/` +
+`src/export/` (namespace `GCodeExport`) and the example
+`examples/gcode_motion_export.cpp`. It compresses a `MotionPlan`'s geometry
+into lines or lines+arcs with an analytical Bernstein certificate
+(`PrimitiveDeviationCertifier`) and a count-optimal DAG compressor.
+
+- `tether_export` must stay independent of `tether_motion_planner`. Only the
+  header-only `MotionPlanGCodeExport.hpp` includes planner headers.
+  `tether_motion_geometry` is linked PUBLIC (public headers expose
+  `PiecewiseNurbsPath`/`NurbsCurve`/`RVec`).
+- Build/run: `cmake -B build` (tests are globbed at configure time), then
+  `cmake --build build --target tether_export_tests -j8` and
+  `./build/bin/tests/tether_export_tests`. Example:
+  `cmake --build build --target gcode_motion_export -j8`.
+- Converter provenance lives on `PlanningSegmentNurbsResult`
+  (`sourceSegmentIndices`, `zeroLengthAuxMotions`,
+  `dwellSourceSegmentIndices`); `PlanningSegment::extrusionDelta` is the real
+  nominal E field (`exitVelocity` still carries the legacy repurposed copy).
+- Parser limitation: E-only moves without any XYZ word (`G1 E-0.8`) produce
+  no `MotionSegment`, so they cannot become auxiliary events. A zero-length
+  extrusion move that repeats an axis word (`G1 X10 Y0 E-0.8`) is captured.
+- Dialect limits: `RS274Tether` emits `G4 S<seconds>` dwells (LinuxCNC
+  knows only `G4 P<seconds>`) and rejects auxiliary E channels entirely —
+  it is geometry-only and round-trips only through Tether's interpreter.
+  The interpreter reads `G4 P` as milliseconds (Klipper convention), not
+  RS274-NGC seconds; see `GCodeInterpreter_gcodes.cpp` case 4.
+- The line certificate's transition-zone union bound is restricted to the
+  regions reachable across the sign roots in that zone (Before/Interior vs
+  Interior/After); the unrestricted three-way bound is catastrophically loose
+  near endpoints.
+- Pruning is conservative and sound: the compressor only skips candidates
+  proven impossible (arc chord > 2*maxArcRadius; line interval midpoint farther
+  than the emission-reserved tolerance from the candidate segment; per-plane
+  vertex-annulus probe for arcs). Full Gribov combinatorial FW/BW reach
+  arrays are deliberately NOT used because they cannot be made sound for the
+  general candidate model; the randomized equivalence test pins that pruning
+  never changes the optimum. `disableReachPruning` disables the probes for
+  A/B comparison.
+- Junction-bridgeability splitting: when even the minimal two-piece pair
+  around a junction cannot be covered by any primitive within tolerance, no
+  longer candidate can bridge it (a certified primitive over a superset
+  restricts to one over the pair), so groups split there exactly.
+  `disableBridgeabilitySplit` A/Bs it; the randomized equivalence test
+  pins invariance.
+- Pieces no primitive can cover (genuinely curved degree-3 splines) are
+  subdivided at interior nodes up front (`coverabilitySplitPieces`/
+  `coverabilityInsertedNodes` stats) — nodes otherwise exist only at piece
+  boundaries, so without the subdivision the DP has no representation and
+  the whole group goes infeasible (the original kissen failure).
+- Fast mode is a direct greedy farthest-reach solver (exponential probe +
+  bisection, lines preferred) — the former continuous-enrichment mode is
+  gone (`continuousInsertedNodes` is vestigial, always 0). It also skips
+  the §8.4.3 branch-and-bound arc second chance (dominant cost; useless on
+  recompressed input whose arcs are exact — the direct three-point fit
+  certifies them). `enableArcSecondChanceInFastMode` re-enables it; strict
+  mode always runs the complete gate. Measured: compress stage on the
+  39.8k-piece kissen path 295 s → 2.2 s at +61 blocks (~0.16%).
+- `certifyArc` has a degree-1 bypass: for straight source pieces the
+  angular test is the constant 2D cross product and perpendicular constancy
+  is a linear endpoint problem — the generic Bernstein/root-isolation
+  machinery only runs for curved pieces.
+- `maxPrimitiveSpanNodes` (default 32) caps candidate spans in nodes —
+  optimal primitives in dense regions are 1–2 nodes long anyway; 0
+  disables the cap (quadratic risk).
+- The §8.4.3 fixed-end arc existence gate IS implemented: a certified
+  1-D branch-and-bound over the chord-bisector parameter λ in
+  `fitArc` (per-edge radial containment, angular sign, sweep bound,
+  interval-arithmetic pruning, certificate-authoritative witnesses). It is
+  exact only for piecewise-linear input — its necessary conditions are
+  chord-based — and resolution-limited at `lambdaFloor` (~1e-12·scale), so
+  arcs certifiable only inside tiny λ-intervals or exactly at the
+  tolerance boundary can be missed.
+- Lines+arcs `exactOptimalWithinDeclaredModel` is `true` only when every
+  input piece is degree-1 (the gate then proves candidate-family
+  completeness); input containing curved pieces reports `false` with the
+  piecewise-linear-only explanation. Lines-only strict mode is exact.
+
+## Building with Klipper in this tree
+
+`TETHER_BUILD_KLIPPER=ON` needs two host dependencies that are not vendored:
+
+- `rapidjson` headers (`TETHER_RAPIDJSON_INCLUDE_DIR`), used by the pinned
+  Jinja2Cpp binding. `apt-get download rapidjson-dev` + `dpkg-deb -x` into a
+  local prefix works without root.
+- The Jinja2Cpp submodule must be at the revision the parent repo pins
+  (`git ls-tree HEAD dependencies/jinja2cpp`), because
+  `src/klipper/host/TemplateEngine.cpp` uses `jinja2::NoneValue`, which newer
+  fork revisions dropped. `TETHER_JINJA2CPP_ROOT` is a cache variable, so a
+  `git worktree` of the pinned commit can be used without disturbing a dirty
+  submodule checkout.
+
+`src/klipper/host/GcodeCommand.cpp` needs `<charconv>` on GCC 13+.
+`tests/klipper/test_gcode_export_move_parity.cpp` pins the export execution
+model against `Move::calcJunction`.

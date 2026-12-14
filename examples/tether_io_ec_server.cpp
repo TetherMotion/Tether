@@ -65,6 +65,7 @@ struct Options {
     std::string masterUdp;
     std::string sessionRole;
     std::string sessionActor = "tether-io-tcp";
+    std::string uds;
 };
 
 mach::Role parseRole(const std::string& name) {
@@ -80,6 +81,8 @@ Options parseArgs(int argc, char** argv) {
     argparse::ArgumentParser p("tether_io_ec_server");
     p.add_argument("--bind").default_value(std::string("127.0.0.1"));
     p.add_argument("--port").default_value(std::string("42791"));
+    p.add_argument("--uds").default_value(std::string(""))
+        .help("serve on a Unix-domain socket path instead of TCP");
     p.add_argument("--master-iface").default_value(std::string());
     p.add_argument("--master-udp").default_value(std::string());
     p.add_argument("--session-role")
@@ -97,7 +100,8 @@ Options parseArgs(int argc, char** argv) {
             p.get<std::string>("--master-iface"),
             p.get<std::string>("--master-udp"),
             p.get<std::string>("--session-role"),
-            p.get<std::string>("--session-actor")};
+            p.get<std::string>("--session-actor"),
+            p.get<std::string>("--uds")};
 }
 
 struct Running {
@@ -145,13 +149,17 @@ int runSimulated(const Options& opt) {
         std::fprintf(stderr, "machine stack install failed\n"); return 1;
     }
 
-    io::Server server(run.registry,
-                      std::make_unique<io::TcpTransportServer>(
-                          opt.port, opt.bind.c_str()),
+    std::unique_ptr<io::ITransportServer> listener;
+    if (!opt.uds.empty()) listener = std::make_unique<io::UnixTransportServer>(opt.uds);
+    else listener = std::make_unique<io::TcpTransportServer>(opt.port, opt.bind.c_str());
+    io::Server server(run.registry, std::move(listener),
                       makeConfig(run.catalog, opt));
     if (!server.start()) { std::fprintf(stderr, "server start failed\n"); return 1; }
-    std::printf("tether_io_ec_server (simulated) on %s:%u\n",
-                opt.bind.c_str(), opt.port);
+    if (opt.uds.empty())
+        std::printf("tether_io_ec_server (simulated) on %s:%u\n",
+                    opt.bind.c_str(), opt.port);
+    else
+        std::printf("tether_io_ec_server (simulated) on %s\n", opt.uds.c_str());
     std::fflush(stdout);
     for (;;) std::this_thread::sleep_for(std::chrono::seconds(3600));
     return 0;
@@ -224,13 +232,17 @@ int runMaster(const Options& opt) {
         std::fprintf(stderr, "machine service install failed\n"); return 1;
     }
 
-    io::Server server(run.registry,
-                      std::make_unique<io::TcpTransportServer>(
-                          opt.port, opt.bind.c_str()),
+    std::unique_ptr<io::ITransportServer> listener;
+    if (!opt.uds.empty()) listener = std::make_unique<io::UnixTransportServer>(opt.uds);
+    else listener = std::make_unique<io::TcpTransportServer>(opt.port, opt.bind.c_str());
+    io::Server server(run.registry, std::move(listener),
                       makeConfig(run.catalog, opt));
     if (!server.start()) { std::fprintf(stderr, "server start failed\n"); return 1; }
-    std::printf("tether_io_ec_server (master) on %s:%u\n",
-                opt.bind.c_str(), opt.port);
+    if (opt.uds.empty())
+        std::printf("tether_io_ec_server (master) on %s:%u\n",
+                    opt.bind.c_str(), opt.port);
+    else
+        std::printf("tether_io_ec_server (master) on %s\n", opt.uds.c_str());
     std::fflush(stdout);
     for (;;) std::this_thread::sleep_for(std::chrono::seconds(3600));
     return 0;

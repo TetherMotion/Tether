@@ -32,6 +32,10 @@ bool LogicalAddressManager::exchangeLRWImpl(const PDO::PDOMapping& mapping,
         return false;
     }
     stallCheck();
+    if (transport_.wireTxPaused()) {
+        stats_.send_errors++;
+        return false;   // link-down pause: fail closed without transmitting
+    }
 
     static constexpr size_t kMaxLRWPayload = PDO::kMaxPDOSize * PDO::kMaxPDOSlaves;
     const uint32_t total_data = next_free_log_;
@@ -178,6 +182,10 @@ bool LogicalAddressManager::exchangeLRWForSlaves(const PDO::PDOMapping& mapping,
     }
     stallCheck();
     if (slave_mask == 0) return true;
+    if (transport_.wireTxPaused()) {
+        stats_.send_errors++;
+        return false;   // link-down pause: fail closed without transmitting
+    }
 
     // Pass 1: compute compacted sizes for included slaves
     uint32_t compact_rxpdo = 0;

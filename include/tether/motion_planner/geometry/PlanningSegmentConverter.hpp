@@ -25,12 +25,17 @@
 
 #pragma once
 
+#include "tether/gcode/PlanningSegmentBuilder.hpp"
 #include "tether/gcode/motion/InterpolationStrategy.hpp"
+#include "tether/motion_planner/geometry/AttributeMergePolicy.hpp"
 #include "tether/motion_planner/geometry/NurbsCurve.hpp"
 #include "tether/motion_planner/geometry/PiecewiseNurbsPath.hpp"
+#include "tether/motion_planner/geometry/SemanticBoundaries.hpp"
 
 #include <cstddef>
+#include <cstdint>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -54,6 +59,35 @@ struct RecompressionStats {
     double maxCertifiedDeviation = 0.0;  /**< certified Hausdorff bound [mm] */
 };
 
+/**@brief A zero-spatial-length extrusion move skipped by spatial conversion. */
+struct ZeroLengthAuxMotion {
+    double arcLength = 0.0;             ///< current spatial path length at event
+    std::size_t sourceSegmentIndex = 0; ///< originating PlanningSegment index
+    double extrusionDelta = 0.0;        ///< mm filament; nonzero
+    double feedRateMmPerMin = 0.0;      ///< original commanded feed
+};
+
+/**
+ * @brief A non-motion command anchored at a path arc-length.
+ *
+ * Carried through conversion so a downstream exporter can re-emit the
+ * verbatim source line at the position where it appeared in the input
+ * (between the motion segments that precede/follow it). Commands never
+ * move with blended or recompressed geometry — `arcLength` stays on the
+ * source path's arc-length coordinate (same convention as dwell points).
+ */
+struct PassthroughCommand {
+    double arcLength = 0.0;       ///< arc length along the path at the command
+    std::int64_t sourceOrder = 0; ///< source line number (stable ordering)
+    std::string text;             ///< verbatim line text
+    /**
+     * Optional structured parse of `text` carried over from
+     * PlanningCommand::parsed (populated by a dialect parser such as
+     * the Klipper bridge). `text` remains authoritative for re-emission.
+     */
+    std::optional<GCode::ParsedCommandLine> parsed;
+};
+
 /**@brief Result of converting PlanningSegments to a NURBS path. */
 struct PlanningSegmentNurbsResult {
     PiecewiseNurbsPath path; /**< The assembled NURBS path */
@@ -62,6 +96,42 @@ struct PlanningSegmentNurbsResult {
     std::vector<double> feedRates; /**< Per-piece feed rate (mm/s, converted from mm/min) */
     std::vector<DwellPoint> dwellPoints; /**< Dwell points (G4 commands), in arc-length order */
     std::optional<RecompressionStats> recompression; /**< Set when recompression ran */
+
+    // One source PlanningSegment index per output spatial path piece. Empty means
+    // provenance unavailable (blending or recompression restructures pieces).
+    // After recompression this holds the FIRST source segment of each output
+    // piece's range — consumers that need exact provenance must use
+    // `sourcePieceRanges`.
+    std::vector<std::size_t> sourceSegmentIndices;
+
+    /**
+     * Per output piece: half-open range of the ORIGINAL (pre-recompression)
+     * piece indices it replaces. Populated only when recompression ran and
+     * merged pieces; empty otherwise (the 1:1 `sourceSegmentIndices` map then
+     * applies).
+     *
+     * Because extrusion-rate changes are semantic hard breaks, the extrusion
+     * rate within a range is uniform, so `Σ extrusionDelta / pieceLength` is
+     * the exact original rate.
+     */
+    std::vector<std::pair<std::size_t, std::size_t>> sourcePieceRanges;
+
+    /**
+     * Original (pre-recompression) piece → source segment map, 1:1 with the
+     * piece vector before merging. Populated only when recompression ran, so
+     * consumers can resolve a `sourcePieceRanges` entry back to segments
+     * (e.g. to sum `extrusionDelta` over a merged range).
+     */
+    std::vector<std::size_t> originalPieceSourceSegments;
+
+    // Ordered zero-spatial-length extrusion moves skipped by spatial conversion.
+    std::vector<ZeroLengthAuxMotion> zeroLengthAuxMotions;
+
+    // Parallel to dwellPoints: source PlanningSegment index for each dwell.
+    std::vector<std::size_t> dwellSourceSegmentIndices;
+
+    // Non-motion commands in path order (arcLength non-decreasing).
+    std::vector<PassthroughCommand> commands;
 };
 
 /**
@@ -92,6 +162,16 @@ struct SegmentRecompressOptions {
     int degree = 3;                    ///< fitted piece degree
     double cornerAngleDeg = 10.0;      ///< junction break angle
     std::size_t maxControlPoints = 48; ///< per-piece CP cap before split
+
+    /// Insert the exact circular-arc pass before the B-spline pass (standard
+    /// 3-pass slicer pipeline: collinear → arcs → B-splines).
+    bool useArcFitting = true;
+    /// 0 = hardware concurrency, 1 = sequential (legacy behaviour).
+    std::size_t maxThreads = 1;
+    /// G-code-semantic span boundaries (feed/rapid/extrusion/commands/custom).
+    SemanticBoundaryConfig semantic;
+    /// Per-attribute merge policy for merged pieces.
+    AttributeMergePolicy attributes;
 };
 
 /**
@@ -104,11 +184,18 @@ struct SegmentRecompressOptions {
  * take the minimum positive value (a fitted piece never gets a looser
  * cap than its tightest source segment), deviations and extruder speeds
  * take the maximum (conservative for colour-map/planner inspection),
- * and dwell points keep their piece-boundary positions remapped onto
- * the output path's arc-length coordinate.
+ * and dwell points / passthrough commands keep their piece-boundary
+ * positions remapped onto the output path's arc-length coordinate.
+ *
+ * @param commands optional non-motion commands from
+ *        PlanningSegmentBuilder::fromText; each is anchored at the
+ *        cumulative arc length where its source line appeared and also
+ *        forces a recompression break so commands can never be merged
+ *        across.
  */
 PlanningSegmentNurbsResult piecewiseNurbsFromSegments(
     const std::vector<GCode::PlanningSegment>& segments,
-    const SegmentRecompressOptions& opts);
+    const SegmentRecompressOptions& opts,
+    const std::vector<GCode::PlanningCommand>* commands = nullptr);
 
 } // namespace tether::motion

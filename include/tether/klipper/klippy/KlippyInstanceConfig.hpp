@@ -158,6 +158,14 @@ struct KlippySettings {
 
     // Extruder
     double nozzleDiameter = 0.4;
+    /**< max_extrude_only_accel (mm/s^2 of filament). 0 = unset: fall back
+         to the Cartesian maxAccel copy. Unlike upstream Klipper — which
+         applies extrude-only limits solely to extrusion-only moves and
+         leaves printing moves entirely unconstrained on the extruder
+         axis — Tether wires this as the extruder axis acceleration limit
+         in coupling-aware planning, since the stepper hardware limit
+         physically applies on every move. */
+    double extruderMaxAccel = 0.0;
 #if TETHER_ENABLE_PRESSURE_ADVANCE
     double extruderPressureAdvance = 0.0;
     double extruderSmoothTime = 0.040;
@@ -174,6 +182,7 @@ struct KlippySettings {
     double crossWlfRefTempC = 200.0; /**< T_ref [°C] */
     double crossWlfZeroShearViscosityRef = 1000.0; /**< η_ref [Pa·s] */
     double crossWlfCompressibilityOverArea = 0.0; /**< βV_m/A_f [mm/Pa] */
+    double crossWlfMeltTempC = 210.0; /**< melt-temperature estimate [°C] */
     std::string crossWlfLutPath; /**< optional serialized LUT path */
     // Flow-adaptive heater compensation (three-state thermal model)
     bool heaterFlowPreEmphasis = false; /**< enable flow-adaptive heater ctrl */

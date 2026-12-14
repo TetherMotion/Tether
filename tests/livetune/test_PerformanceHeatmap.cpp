@@ -156,8 +156,25 @@ TEST_F(Heatmap2DTest, GetInterpolatedMetrics) {
     (void)metrics;
 }
 
+TEST_F(Heatmap2DTest, ZeroExtentAxisIsSafe) {
+    // Regression: a degenerate bound range (min == max on one axis)
+    // produced colCount_/rowCount_ == 0 and positionToCell underflowed
+    // colCount_-1 on size_t → OOB write in addSample. The grid must
+    // stay empty and every entry point must no-op cleanly.
+    HeatmapConfig cfg;
+    cfg.minBounds = {0.0, 0.0, 0.0};
+    cfg.maxBounds = {0.0, 100.0, 0.0};  // u (X) extent is zero
+    Heatmap2D flat(Heatmap2D::Plane::XY, cfg);
+    flat.addSample(0.0, 50.0, 1000.0, 500.0, 0.01, 0.95);
+    EXPECT_EQ(flat.getMetrics(0.0, 50.0).sampleCount, 0u);
+    EXPECT_TRUE(flat.getAllCells().empty());
+    auto grid = flat.getVelocityGrid();
+    EXPECT_TRUE(grid.data.empty());
+}
+
 TEST_F(Heatmap2DTest, GetVelocityGrid) {
     hmap_.addSample(50.0, 80.0, 1000.0, 500.0, 0.01, 0.95);
+
     auto grid = hmap_.getVelocityGrid();
     EXPECT_GT(grid.data.size(), 0u);
 }

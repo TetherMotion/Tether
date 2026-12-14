@@ -69,19 +69,19 @@ public:
     /// Coroutine form of i2c_write: awaits the transfer response and
     /// performs the upstream i2c_bus_status check (invoke_shutdown on
     /// error).  Returns the transfer response params.
-    Task<ResponseParams> i2cWriteAsync(const std::vector<uint8_t>& data,
+    Task<ResponseParams> i2cWriteAsync(std::vector<uint8_t> data,
                                        int64_t minClock = 0,
                                        int64_t reqClock = 0,
                                        bool retry = true);
     /// Upstream i2c_read(write, read_len, retry) — coroutine.
-    Task<ResponseParams> i2cRead(const std::vector<uint8_t>& write,
+    Task<ResponseParams> i2cRead(std::vector<uint8_t> write,
                                  uint32_t readLen, bool retry = true);
     ///
     /// Upstream i2c_transfer(write, read_len, minclock, reqclock, retry).
     /// Non-SUCCESS bus status invokes printer shutdown (upstream
     /// invoke_shutdown).  In fileoutput mode returns an empty response.
     ///
-    Task<ResponseParams> i2cTransfer(const std::vector<uint8_t>& write,
+    Task<ResponseParams> i2cTransfer(std::vector<uint8_t> write,
                                      uint32_t readLen = 0,
                                      int64_t minClock = 0,
                                      int64_t reqClock = 0, bool retry = true);
@@ -111,6 +111,11 @@ private:
     /// Old-style i2c_transfer-as-command fallback for fileoutput.
     bool fileoutputWriteOnly_ = false;
     std::shared_ptr<AsyncResponseHandle> asyncStatusHandle_;
+    /// Tail of the in-flight transfer chain: upstream i2c transfers
+    /// block on the response so at most one i2c_response waiter exists
+    /// per (name, oid); host2 detaches writes, so transfers are chained
+    /// FIFO to preserve that invariant.
+    std::shared_ptr<Completion<void>> transferTail_;
 };
 
 ///

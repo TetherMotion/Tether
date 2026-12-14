@@ -438,10 +438,11 @@ private:
 
     // ---- Ring-buffered streaming ----
     /**
-     * Try to bind a ring stream source whose schema covers all configured
-     * entries.  Returns true if a source was bound (ringSource_ set) or no
-     * source matched (ringSource_ null) — false only when a matching source
-     * was found but is already bound to another session.
+     * Try to bind the first available ring stream source whose schema covers
+     * all configured entries.  Returns true if a source was bound
+     * (ringSource_ set) or no source matched (ringSource_ null) — false only
+     * when matching sources exist but every one is already bound to another
+     * session.
      */
     bool bindRingSource();
     /**

@@ -73,7 +73,7 @@ auto x = deconv.deconvolve(y_tgt, h);
 | `precomputeInverseFilter()` | Build the regularized inverse $h_{\text{inv}}[n]$ |
 | `deconvolve(y_tgt)`         | Deconvolve using precomputed inverse     |
 | `deconvolve(y_tgt, h)`      | One-shot: set h, precompute, deconvolve  |
-| `setLambda($\lambda$)`      | Update $\lambda$ and recompute the inverse       |
+| `setLambda(lambda)`         | Update $\lambda$ and recompute the inverse       |
 | `groupDelay()`              | Peak index of $h[n]$ (causal alignment)  |
 | `inverseFilter()`           | Read-only access to $h_{\text{inv}}[n]$           |
 | `reset()`                   | Clear all state                          |

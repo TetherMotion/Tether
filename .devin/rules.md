@@ -157,8 +157,8 @@ cmake -S . -B build -DTETHER_BUILD_KLIPPER=ON -DTETHER_BUILD_TESTS=ON \
   -DTETHER_BUILD_IDENTIFICATION=OFF -DTETHER_BUILD_PYTHON_BINDINGS=OFF
 cmake --build build --target tether_klipper_tests -j$(nproc)
 
-# Run tests
-./build/bin/tests/tether_klipper_tests
+# Run tests (four per-domain binaries)
+for t in core host2 motion features; do ./build/bin/tests/tether_klipper_${t}_tests || exit 1; done
 
 # Build examples
 cmake -S . -B build -DTETHER_BUILD_KLIPPER=ON -DTETHER_BUILD_EXAMPLES=ON

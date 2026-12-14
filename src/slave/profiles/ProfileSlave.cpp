@@ -239,7 +239,7 @@ void ProfileSlave::registerCiA301Objects() {
     objectDictionary_->registerObject(info);
 }
 
-void ProfileSlave::registerPDOMapping(uint16_t index, const std::vector<uint32_t>& entries) {
+void ProfileSlave::registerPDOMapping(uint16_t index, const std::vector<PDO::MappingEntry>& entries) {
     // Register PDO mapping object
     ODEntryInfo info;
     info.index = index;
@@ -256,7 +256,7 @@ void ProfileSlave::registerPDOMapping(uint16_t index, const std::vector<uint32_t
         info.subindex = static_cast<uint8_t>(i + 1);
         info.dataType = ObjectDictionaryDataType::Unsigned32;
         info.bitLength = 32;
-        info.defaultValue = entries[i];
+        info.defaultValue = entries[i].wireValue();
         objectDictionary_->registerObject(info);
     }
 }

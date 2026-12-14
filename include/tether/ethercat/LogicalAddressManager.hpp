@@ -35,6 +35,7 @@
 
 #include "tether/ethercat/DebugFlags.hpp"
 #include "tether/ethercat/Types.hpp"
+#include "tether/utils/RtHistogram.hpp"
 
 #include "tether/platform/EspCompat.hpp"
 #include "tether/ethercat/PDOManager.hpp"
@@ -492,6 +493,10 @@ public:
         uint32_t stall_events{0};
         /**Frames pulled off the wire by post-stall/timeout drains. */
         uint32_t drained_frames{0};
+        /**Most recent stall gap in ns (0 = none yet). */
+        uint64_t stall_gap_ns_last{0};
+        /**Largest observed stall gap in ns. */
+        uint64_t stall_gap_ns_max{0};
         /**Currently consecutive LRW timeouts (resets on success). */
         uint32_t consecutive_timeouts{0};
         /**
@@ -528,6 +533,15 @@ public:
     uint32_t stallDetectionGapUs() const { return stall_detect_us_; }
 
     /**
+     * @brief Host-stall warning log through the tx-failure monitor
+     *        (default on).  Stall self-heal and Stats::stall_* counters
+     *        run either way — this only gates the rate-limited log line.
+     *        Off for callers that surface the stats themselves.
+     */
+    void setStallWarning(bool on);
+    bool stallWarning() const;
+
+    /**
      * Consecutive-timeout count that triggers a ring probe + warning
      * (default 64; 0 disables).  Executed and logged by the monitor thread.
      */
@@ -558,6 +572,17 @@ public:
     /**@brief Wire the manager to the master' s debug flags. */
     void setDebugFlags(const EtherCATMasterDebugFlags* flags) {
         debug_flags_.store(flags, std::memory_order_relaxed);
+    }
+
+    /**
+     * Wire the shared realtime histogram pair (owned by Master).  When
+     * non-null and enabled, the cyclic collect records each in-generation
+     * slice response's same-packet TX→RX delay (kernel RX stamp minus
+     * userspace send stamp) into tx_to_rx_delay.  Recording is
+     * allocation-free and lock-free.
+     */
+    void setRtHistograms(Tether::Utils::RtHistogramPair* h) {
+        rt_histograms_ = h;
     }
 
 private:
@@ -737,6 +762,9 @@ private:
      */
     std::array<uint64_t, kMaxCyclicSlices> slice_health_{};
     bool strict_wkc_{true};
+
+    // Shared realtime histograms (owned by Master; not owned here).
+    Tether::Utils::RtHistogramPair* rt_histograms_ = nullptr;
 
     // ---- User PDO slices (cyclic thread only) ---------------------------
     struct PDOSliceRun {

@@ -25,6 +25,7 @@
  */
 
 #include <atomic>
+#include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <deque>
@@ -34,6 +35,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <type_traits>
 #include <array>
 #include <vector>
@@ -520,6 +522,30 @@ public:
     CyclicHealth cyclicHealth() const;
 
     /**
+     * @brief Shared realtime latency histogram pair (opt-in).
+     *
+     * Two log2-scaled nanosecond histograms instrumenting the cyclic fast
+     * path:
+     *   - tx_thread_jitter — cyclic-thread wake lateness per cycle
+     *     (woke − deadline), the dominant component of TX timing jitter;
+     *   - tx_to_rx_delay — same-packet send→kernel-RX-stamp round trip of
+     *     each in-generation cyclic LRW datagram.  EtherCAT slaves forward
+     *     frames in hardware, so this is an imperfect but useful proxy for
+     *     host kernel TX + NIC + RX-path latency (it includes neither the
+     *     RX thread's scheduling latency past the kernel stamp nor the
+     *     slave processing time, which is sub-µs per slave).
+     *
+     * Recording is enabled via rtHistograms().setEnabled(true) — when
+     * disabled the instrumented sites cost one atomic load each.  Export
+     * with rtHistograms().writeCsv(path) and visualize with
+     * tools/plot_rt_histograms.py.
+     */
+    Tether::Utils::RtHistogramPair& rtHistograms() { return rt_histograms_; }
+    const Tether::Utils::RtHistogramPair& rtHistograms() const {
+        return rt_histograms_;
+    }
+
+    /**
      * @brief Quiesce the wire exchange for mid-loop mapping mutation.
      *
      * Slave recovery re-registers PDO entries while a cyclic or async
@@ -604,6 +630,18 @@ public:
      */
     int lastTxErrno() const {
         return last_tx_errno_.load(std::memory_order_relaxed);
+    }
+
+    /**
+     * @return true while transmission is paused because the non-RT link
+     * monitor positively detects the wire carrier as down.
+     *
+     * RT-safe: one cached atomic load.  The monitor thread performs the
+     * ioctl/sysfs probing; unknown/indeterminate link state never pauses,
+     * and a paused master resumes only on a positive link-up reading.
+     */
+    bool wireTxPaused() const {
+        return wire_tx_paused_.load(std::memory_order_relaxed);
     }
 
     /**
@@ -1557,6 +1595,9 @@ private:
 
     void ensureRxQueues();
     void flushRxQueue();
+    /**Start/stop the non-RT wire-carrier monitor feeding wire_tx_paused_. */
+    void startWireLinkMonitor();
+    void stopWireLinkMonitor();
     void parseEtherCATFrame(const uint8_t* frame, size_t length);
     /**
      * Deposit a fastpath response (cyclic slot OR PDO-slice idx) into
@@ -1603,6 +1644,14 @@ private:
 #else
     /**Without UDP encapsulation, sendWithEncapsulation delegates to transport_. */
     bool sendWithEncapsulation(const uint8_t* frame, size_t len) {
+        if (wireTxPaused()) {
+#ifdef ENETDOWN
+            errno = ENETDOWN;
+#else
+            errno = EIO;
+#endif
+            return false;
+        }
         if (!transport_) return iface_.send ? iface_.send(frame, len) : false;
         return transport_->send(frame, len);
     }
@@ -1676,6 +1725,9 @@ private:
     /**Async send-on-change loop — mutually exclusive with cyclic_loop_. */
     std::unique_ptr<AsyncCyclicLoop> async_loop_;
 
+    /**Shared realtime latency histograms — see rtHistograms(). */
+    Tether::Utils::RtHistogramPair rt_histograms_;
+
     /**
      * CPU claims held while the cyclic loop runs (CpuIsolationConfig);
      * -1 = no claim.  Released by stopCyclicLoop() / ~Master().
@@ -1706,6 +1758,12 @@ private:
     std::atomic<bool>     running_{false};
     std::atomic<bool>     cancel_requested_{false};
     std::atomic<bool>     cancel_warn_logged_{false};  // log cancellation only once
+
+    // Cached wire-carrier pause state.  Written only by the non-RT
+    // monitor thread; read on the RT send path as one atomic load.
+    std::atomic<bool>     wire_tx_paused_{false};
+    std::atomic<bool>     wire_link_monitor_stop_{false};
+    std::thread           wire_link_monitor_thread_;
     // (discovered slave count lives on slaves_ — SlaveRegistry::discovered_count)
     MotionControlCallback motion_control_callback_;
     std::unique_ptr<IMotionControlLoop> motion_control_loop_;

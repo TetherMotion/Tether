@@ -339,6 +339,18 @@ void CyclicExecutive::cyclicMain() {
                 (avg_wake_overshoot_ns_.load(std::memory_order_relaxed) * 7 +
                  over) / 8,
                 std::memory_order_relaxed);
+            // Opt-in latency histogram: wake lateness is the dominant
+            // component of TX-thread jitter (frame emission follows the
+            // wake by a small near-constant offset).
+            if (rt_histograms_ &&
+                rt_histograms_->enabled.load(std::memory_order_relaxed)) {
+                rt_histograms_->tx_thread_jitter.record(over_ns);
+            }
+        } else if (rt_histograms_ &&
+                   rt_histograms_->enabled.load(std::memory_order_relaxed)) {
+            // On-time/early wakes are jitter samples too — record 0/1 ns
+            // so the histogram's count matches the cycle count.
+            rt_histograms_->tx_thread_jitter.record(1);
         }
         jitter_monitor_->recordCycle(tick.woke_ns);
 

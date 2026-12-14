@@ -162,19 +162,22 @@ public:
 
     /**
      * Arc length from knotMin() to u (u clamped). Exact for polylines;
-     * otherwise the uniform arc-length lookup table is built lazily and
-     * only the residual sub-interval is quadrature-integrated — much
-     * cheaper than integrating [knotMin, u] on every call.
+     * single-span circular arcs (the fromArc() form) use the closed-form
+     * tangent half-angle map; otherwise the uniform arc-length lookup
+     * table is built lazily and only the residual sub-interval is
+     * quadrature-integrated — much cheaper than integrating
+     * [knotMin, u] on every call.
      */
     double arcLengthTo(double u) const;
 
     /**
      * @brief Inverse arc length: parameter u with arcLengthTo(u) == s.
+     * Closed form for polylines and detected circular arcs; otherwise
      * Newton–Raphson on f(u) = arcLengthTo(u) − s with ds/du = |C'(u)|,
      * bracketed by bisection on [knotMin, knotMax] (monotone, eq. (G.26)).
      * The starting u is seeded from the arc-length lookup table, so
      * convergence typically takes one iteration.
-     * s is clamped to [0, length()]. Exact for polylines.
+     * s is clamped to [0, length()].
      * @throws std::domain_error on a zero-length curve.
      */
     double invertLength(double s) const;
@@ -237,11 +240,38 @@ private:
      */
     void homogeneousDerivatives(double u, int k, std::vector<HomPoint>& out) const;
 
+    /**
+     * Allocation-free overload writing k+1 entries into caller storage.
+     * Preferred on hot query paths; the vector overload delegates here.
+     */
+    void homogeneousDerivatives(double u, int k, HomPoint* out) const;
+
     double clampToDomain(double u) const;
 
     // Degree-1 exact arc-length helpers.
     double polylineArcLengthTo(double u) const;
     double polylineInvertLength(double s) const;
+
+    /**
+     * Lazily detect the single-span circular-arc form (fromArc() output:
+     * degree 2, 3 control points, symmetric weights {w0,w1,w0}, clamped
+     * knots). For such curves the tangent half-angle is linear in the
+     * Bézier parameter, so arc length and its inverse are closed form —
+     * detection verifies circularity and the angle map numerically and
+     * rejects anything else (which keeps the quadrature path).
+     * circArcState_: 0 = unchecked, 1 = circular, -1 = not circular.
+     * Only scalars are kept: with θ(t) = halfSweep + 2·atan((2t−1)·k)
+     * and s = r·θ, neither the center nor the in-plane frame is needed
+     * after detection (keeps per-object overhead small).
+     */
+    struct CircArcParams {
+        double radius = 0.0;
+        double halfSweep = 0.0;  // sweep/2 (mid-arc angle in the frame)
+        double tanQuarter = 0.0; // tan(sweep/4)
+        double uMin = 0.0;
+        double uMax = 1.0;
+    };
+    void ensureCircularArc() const;
 
     // Adaptive 8-point Gauss–Legendre with subdivision error estimate.
     double quadrature(double a, double b, double tol) const;
@@ -271,6 +301,8 @@ private:
     mutable std::vector<double> lutU_;
     mutable std::vector<double> lutS_;
     mutable double lutTol_ = 0.0;
+    mutable int circArcState_ = 0;
+    mutable CircArcParams circArc_{};
 };
 
 } // namespace tether::motion

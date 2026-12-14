@@ -275,6 +275,7 @@ bool CyclicDatapath::sendFastDatagram(Command cmd, uint8_t fast_idx,
     using namespace Raw;
     if (fast_idx >= kNumFastSlots) return false;
     if (master_.cancel_requested_.load(std::memory_order_acquire)) return false;
+    if (master_.wireTxPaused()) return false;
 
     // Toggle the send generation — collect rejects echoes of the previous
     // generation (stale deposits surviving a timed-out cycle).
@@ -362,6 +363,7 @@ bool CyclicDatapath::sendPoolFrame(const CyclicDgramSpec* dgs,
     if (!dgs || count == 0) return false;
     if (master_.cancel_requested_.load(std::memory_order_acquire))
         return false;
+    if (master_.wireTxPaused()) return false;
 
     // Compose [eth(+vlan) | ecat-hdr | dgram | wkc]×count into tx_buf_ —
     // dynamic assembly rather than the per-(idx,gen) templates: rotating
@@ -463,6 +465,7 @@ uint8_t* CyclicDatapath::acquireTxFrame()
 bool CyclicDatapath::sendFrame(uint32_t frame_len)
 {
     if (!channel_) return false;
+    if (master_.wireTxPaused()) return false;
     return channel_->txCommitFrame(frame_len);
 }
 

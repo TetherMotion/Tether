@@ -29,6 +29,8 @@
 #include <string>
 #include <thread>
 
+#include "tether/ethercat/Types.hpp"
+
 namespace EtherCAT {
 
 class TxFailureDiagnostics {
@@ -40,8 +42,18 @@ public:
      */
     static std::string probe(int fd);
 
+    /**
+     * Classify the carrier state of a bound AF_PACKET `fd` without logging.
+     * The classifier is deliberately conservative: only explicit carrier/operstate
+     * down indications return Down; unsupported drivers and undiagnosable sockets
+     * return Unknown so legacy best-effort transmission remains unchanged.
+     */
+    static WireLinkState linkState(int fd);
+
     using ProbeFn       = std::function<std::string()>; /**< wire probe → report */
     using ErrnoFn       = std::function<int()>; /**< last sendto errno */
+    /**Cached TX-pause state — atomic read only, runs on the monitor thread. */
+    using TxPausedFn    = std::function<bool()>;
     /**
      * Ring probe on consecutive timeouts — returns a short verdict like
      * "ALIVE (AL_STATUS=0x0002)", or "" to emit nothing.  Runs a transport
@@ -54,10 +66,15 @@ public:
      * @param errno_fn    errno of the last failed sendto (may be null)
      * @param escalation  ring probe for timeout streaks (may be null)
      * @param log_tag     logging tag used when emitting
+     * @param tx_paused   cached link-down TX pause state (may be null).
+     *                    While true the worker suppresses send-failure
+     *                    logging, the wire probe, and the ring probe —
+     *                    the latter would itself transmit.
      */
     TxFailureDiagnostics(ProbeFn probe, ErrnoFn errno_fn,
                          EscalationFn escalation,
-                         const char* log_tag = "ethercat");
+                         const char* log_tag = "ethercat",
+                         TxPausedFn tx_paused = {});
     ~TxFailureDiagnostics();
 
     TxFailureDiagnostics(const TxFailureDiagnostics&) = delete;
@@ -105,6 +122,19 @@ public:
         escalate_after_.store(n ? n : 0, std::memory_order_relaxed);
     }
 
+    /**
+     * Host-stall warning log (default on).  When off, noteStall() drops
+     * the event entirely — stall self-heal and the manager's Stats
+     * counters are unaffected; only the rate-limited log line is
+     * suppressed.  For callers that surface stall stats themselves.
+     */
+    void setStallWarning(bool on) {
+        stall_warn_.store(on, std::memory_order_relaxed);
+    }
+    bool stallWarning() const {
+        return stall_warn_.load(std::memory_order_relaxed);
+    }
+
     /**Worker thread spawns so far — one per start(). */
     uint32_t spawns() const { return spawns_.load(std::memory_order_relaxed); }
 
@@ -115,6 +145,7 @@ private:
     ErrnoFn       errno_fn_;
     EscalationFn  escalation_fn_;
     const char*   log_tag_;
+    TxPausedFn    tx_paused_fn_;
 
     // Pending counts — incremented by the RT thread, drained by the worker.
     std::atomic<uint32_t>    send_fails_{0};
@@ -132,6 +163,7 @@ private:
     std::atomic<uint32_t> consec_timeouts_{0};
 
     std::atomic<uint32_t> escalate_after_{64};
+    std::atomic<bool>     stall_warn_{true};
     std::atomic<bool>     running_{false};
     std::atomic<bool>     stop_{false};
     std::atomic<uint32_t> spawns_{0};

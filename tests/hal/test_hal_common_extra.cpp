@@ -404,10 +404,13 @@ TEST(LinuxOneShotTimerTest, FiresCallbackAfterDelay) {
     auto timer = getClockFactory().createOneShotTimer();
     ASSERT_NE(timer, nullptr);
     std::atomic<bool> fired{false};
-    EXPECT_TRUE(timer->start(2000, [&fired] { fired = true; }));
+    // 50 ms delay: under TSAN on a loaded runner the main thread can be
+    // descheduled for >2 ms between start() and isPending(), which would
+    // let the callback fire first and make isPending() legitimately false.
+    EXPECT_TRUE(timer->start(50000, [&fired] { fired = true; }));
     EXPECT_TRUE(timer->isPending());
     // Wait for expiry.
-    for (int i = 0; i < 100 && !fired.load(); ++i) usleep(1000);
+    for (int i = 0; i < 300 && !fired.load(); ++i) usleep(1000);
     EXPECT_TRUE(fired.load());
     EXPECT_FALSE(timer->isPending());
 }
