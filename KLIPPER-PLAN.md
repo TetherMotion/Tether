@@ -2681,6 +2681,28 @@ Required cross-cutting fixes already visible in source:
   registration throws); (3) the wire `rest_ticks` assertion pins
   `secondsToClock(1/(kHxUpdateInterval*sps))`. Remaining for `load_cell`: the
   ADS1220/ADS131M0X/CS1237 sensor paths and `load_cell_probe` tap/calibration flows.
+- Eddy-current probe (`probe_eddy_current`): **E2E** —
+  `tests/klipper/test_klipper_host2_eddy.cpp` loads `[probe_eddy_current eddy]
+  sensor_type=ldc1612` through `registerAdvancedProbeModules` → `eddyProbeFactory`
+  and exercises the real object graph (`PrinterEddyProbe` → `EddyCalibration` +
+  `Ldc1612` + `EddyTaSensor` + `McuTriggerAnalog` + `TaMcuSosFilter`) over the
+  loopback MCU: `FakeI2cDevice` answers the LDC1612 register file while firmware-side
+  handlers answer `config_ldc1612`/`config_trigger_analog`/`config_sos_filter`/
+  `ldc1612_attach_trigger_analog` and stream `sensor_bulk_data` frames of 12
+  samples (mantissa `0x01000000` = exactly 1.5 MHz at the default clock/sensorDiv).
+  Batches are observed through the `ldc1612/dump_ldc1612` webhooks mux endpoint
+  (`sensor=eddy`) with the `calibrate = 0:1000000,2:2000000` table applied —
+  `EddyCalibration::applyCalibration` bisect+interpolation maps 1.5 MHz to
+  z = 1.0 mm per row `[time, freq, z]`; `query_ldc1612` `rest_ticks` pins
+  `secondsToClock(1/(kLdcUpdateInterval*freq))`. Writing it surfaced and fixed a
+  real bug: `PrinterEddyProbe`'s ctor called `shared_from_this()` for
+  `addObject("probe", ...)`, which throws `bad_weak_ptr` before `make_shared`
+  completes — every `[probe_eddy_current]` config would have failed at load;
+  the registration is now deferred to `registerProbeAlias()` called by the
+  factory (same pattern `LoadCellProbe` already uses). Remaining for
+  `probe_eddy_current`: descend/tap/scan probe-session wire sequences
+  (`trigger_analog_set_raw_range`/`set_trigger`/`trigger_analog_home` +
+  `trsync` dispatch) and `PROBE_EDDY_CURRENT_CALIBRATE`/`NEXT` gcode flows.
 
 - Test-suite build ergonomics (not parity work, but it gates every R-item): the
   Klipper suite is split into `tether_klipper_{core,host2,motion,features}_tests`
