@@ -809,8 +809,16 @@ TEST(PlannerScenarios_Medium, DwellMidPath) {
     }
     EXPECT_EQ(dwellArcs, 1);
     EXPECT_NEAR(dwellTime, 0.4, 1e-3);
-    // Total time includes motion + dwell.
+    // Total time includes motion + dwell. Beyond the lower bound, this
+    // straight rest-to-rest case has a closed-form optimum: each 25 mm
+    // half is one symmetric cold-to-cold snap pulse with peak velocity
+    // 99.408841 mm/s and 0.502973 s motion time. This pins the exact
+    // pulse base case of the time-optimal emission — the greedy hot-state
+    // path previously switched to braking after the first snap-up leg and
+    // cost ~0.54 s here.
     EXPECT_GE(m.T, 0.4 + 2 * (25.0 / 100.0));
+    EXPECT_NEAR(m.T, 1.4059467437, 2e-3);
+    EXPECT_NEAR(m.maxV, 99.4088411, 0.1);
 }
 
 // 12. Consecutive dwells (back-to-back G4s).
@@ -2084,4 +2092,68 @@ TEST(PlannerScenarios_Toppra, BadGcodeRecompressionEndToEnd) {
     EXPECT_NEAR(wss->arcLength(T), rc.pathLength, 1e-3);
     EXPECT_NEAR(wss->pathVelocity(0.0), 0.0, 1e-6);
     EXPECT_NEAR(wss->pathVelocity(T), 0.0, 1e-6);
+}
+
+// Dense micro-piece stamp clusters (slicer-tessellated scanlines at
+// 0.02–0.1 mm spacing) put the time-optimal emission into the regime
+// that previously broke it: pieces so short that no accel/brake pulse
+// fits, equal boundary speeds riding the envelope ceiling, and interior
+// caps crossed mid-phase at velocities far above the cap value (legal —
+// only the crossing point is constrained). Regression pins:
+//  1. the exact split-sweep construction must succeed without falling
+//     back to the weighted level-set solve (timeOptimalExactSolve),
+//  2. crossing-state feasibility: a mid-phase cap crossing must evaluate
+//     the state AT the cap position, not the end-of-phase state (the
+//     false-positive "miss" that aborted the exact construction),
+//  3. sub-mm equal-boundary pieces must cruise rather than manufacture
+//     hot boundary states (the piece-235 failure on kissen).
+TEST(PlannerScenarios_Toppra, DenseStampClusterExactSolve) {
+    const auto L = printerLimits();
+    // 0.06 mm steps with tight sinusoidal direction changes: corner
+    // stamps at every junction, pieces far below the distance any
+    // snap-limited pulse needs. Interleaved longer legs create interior
+    // caps crossed mid-phase.
+    std::ostringstream os;
+    os << header() << "G0 X0 Y0 F18000\n";
+    for (int i = 1; i <= 300; ++i) {
+        const double x = i * 0.06;
+        const double y = 0.25 * std::sin(2 * M_PI * i / 25.0);
+        os << "G1 X" << x << " Y" << y << " E0.002 F9000\n";
+    }
+    // Long straight tail: interior caps at the polyline junctions.
+    os << "G1 X40 Y0 E1.0 F9000\n";
+    auto r = buildPathFromGcode(os.str(), L);
+    ASSERT_TRUE(r.failedAt.empty()) << r.failedAt;
+
+    mpa::ParetoTimeEnergyOptimalVelocityPlanner<3, double> planner(L, {});
+    auto profile = planner.computeProfile(r.path, 200.0, 0.0, 0.0, 8000);
+    ASSERT_NE(profile, nullptr)
+        << "planner failed entirely: " << planner.failureReason();
+    // The exact construction — not a fallback — must produce this. The
+    // fallback output is certified too, but if the exact path silently
+    // fails the optimality regression this test pins becomes invisible.
+    EXPECT_TRUE(planner.timeOptimalExactSolve())
+        << "exact TOPP-RA construction fell back: dense micro-piece "
+           "emission regressed";
+
+    const auto& wss = planner.weightedSource();
+    ASSERT_NE(wss, nullptr);
+    const double T = wss->totalTime();
+    ASSERT_GT(T, 0.0);
+    double prevS = -1e-9;
+    double maxV = 0.0;
+    for (int i = 0; i <= 4000; ++i) {
+        const double t = T * i / 4000.0;
+        const double sv = wss->arcLength(t);
+        const double vv = wss->pathVelocity(t);
+        ASSERT_TRUE(std::isfinite(sv) && std::isfinite(vv));
+        EXPECT_GE(sv, prevS - 1e-6) << "backward at step " << i;
+        maxV = std::max(maxV, vv);
+        prevS = sv;
+    }
+    EXPECT_NEAR(wss->arcLength(T), r.pathLength, 1e-3);
+    EXPECT_NEAR(wss->pathVelocity(0.0), 0.0, 1e-6);
+    EXPECT_NEAR(wss->pathVelocity(T), 0.0, 1e-6);
+    // Feed cap is 150 mm/s (F9000): must never be exceeded.
+    EXPECT_LE(maxV, 150.0 * 1.02 + 0.5);
 }

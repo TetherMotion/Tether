@@ -273,3 +273,92 @@ TEST(SnapBrakingOracle, JerkConstraintRespectedOnDeepExcursions) {
             << "accel bound violated at t=" << t;
     }
 }
+
+
+TEST(SnapBrakingOracle, BrakeStateAtDistanceMatchesFineReintegration) {
+    // Distance-indexed queries are the exact feasibility primitive for a
+    // downstream cap. Reintegrate the extremal at small dt and compare the
+    // velocity when the trajectory has covered half its stopping distance.
+    const double v0 = 42.0, a0 = 80.0, j0 = 900.0;
+    auto o = oracle();
+    auto ex = o.maxBrake(v0, a0, j0);
+    const double xq = 0.5 * ex.stopDistance;
+    auto exact = o.brakeStateAtDistance(v0, a0, j0, xq);
+
+    // Independent fixed-step integration until the covered distance xq.
+    double v = v0, a = a0, j = j0, s = 0.0;
+    const double dt = 2e-6;
+    for (const auto& ph : ex.phases) {
+        double remain = ph.duration;
+        const double sigma = ph.singular ? 0.0 : ph.sigma;
+        while (remain > 1e-15 && s < xq) {
+            const double h = std::min(dt, remain);
+            s += v * h;
+            v += a * h;
+            a += j * h;
+            j += sigma * h;
+            remain -= h;
+        }
+        if (s >= xq) break;
+    }
+    ASSERT_FALSE(exact.stopped);
+    EXPECT_NEAR(exact.distance, xq, 1e-8 * (1.0 + xq));
+    EXPECT_NEAR(exact.v, v, 2e-3 * (1.0 + v));
+    EXPECT_NEAR(exact.a, a, 2e-2 * (1.0 + std::abs(a)));
+}
+
+TEST(SnapBrakingOracle, ReverseColdBoundarySmallDistancesMatchOracle) {
+    // Time-reversal consistency in the spin-up regime: the hot state x mm
+    // upstream of the cold terminal boundary, followed forward under the
+    // maximum-braking extremal, passes through (vTerminal,0,0) after
+    // exactly x mm. This is the exact hot boundary the legacy cold sweep
+    // could not represent.
+    auto o = oracle();
+    constexpr double vT = 10.0;
+    for (double x : {0.05, 0.1, 0.2, 0.5, 1.0}) {
+        auto rb = o.reverseColdBoundaryState(vT, x);
+        ASSERT_TRUE(rb.viable) << "reverse boundary state nonviable at x=" << x;
+        auto q = o.brakeStateAtDistance(rb.v, rb.a, rb.j, x);
+        EXPECT_NEAR(q.v, vT, 1e-8 * (1.0 + vT)) << "x=" << x;
+        EXPECT_NEAR(q.a, 0.0, 1e-6) << "x=" << x;
+        EXPECT_NEAR(q.j, 0.0, 1e-5) << "x=" << x;
+    }
+}
+
+TEST(SnapBrakingOracle, ReverseColdBoundaryRemainsViableAndBounded) {
+    auto o = oracle();
+    for (double x : {0.01, 0.1, 0.5, 1.0, 2.0, 5.0, 20.0, 100.0}) {
+        auto rb = o.reverseColdBoundaryState(8.0, x);
+        EXPECT_TRUE(rb.viable) << "x=" << x;
+        EXPECT_LE(std::abs(rb.a), kAm * (1.0 + 1e-10) + 1e-8) << "x=" << x;
+        EXPECT_LE(std::abs(rb.j), kJm * (1.0 + 1e-10) + 1e-8) << "x=" << x;
+        EXPECT_GE(rb.v, 8.0) << "reverse extremal velocity must grow upstream";
+    }
+}
+
+TEST(SnapBrakingOracle, ReverseColdBoundaryDeepPlateauHasExactAccelSlope) {
+    // Deep upstream the reverse extremal is on the +amax plateau: velocity
+    // squared grows exactly with 2·amax·x (the higher-order transient only
+    // contributes a constant offset). This pins the long-distance asymptotic
+    // without sampling.
+    auto o = oracle();
+    auto r1 = o.reverseColdBoundaryState(8.0, 20.0);
+    auto r2 = o.reverseColdBoundaryState(8.0, 35.0);
+    ASSERT_NEAR(r1.a, -kAm, 1e-7);
+    ASSERT_NEAR(r1.j, 0.0, 1e-7);
+    ASSERT_NEAR(r2.a, -kAm, 1e-7);
+    ASSERT_NEAR(r2.j, 0.0, 1e-7);
+    const double lhs = r2.v * r2.v - r1.v * r1.v;
+    const double rhs = 2.0 * kAm * 15.0;
+    EXPECT_NEAR(lhs, rhs, 1e-6 * (1.0 + rhs));
+}
+
+TEST(SnapBrakingOracle, BrakeStateAtDistanceStopsBeforeHorizon) {
+    auto o = oracle();
+    auto ex = o.maxBrake(12.0, 20.0, 300.0);
+    auto q = o.brakeStateAtDistance(12.0, 20.0, 300.0,
+                                    ex.stopDistance + 10.0);
+    EXPECT_TRUE(q.stopped);
+    EXPECT_DOUBLE_EQ(q.v, 0.0);
+    EXPECT_NEAR(q.distance, ex.stopDistance, 1e-12 * (1.0 + ex.stopDistance));
+}

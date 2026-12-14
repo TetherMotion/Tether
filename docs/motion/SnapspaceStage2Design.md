@@ -153,3 +153,103 @@ End-to-end:
 3. Rewire emission feasibility gates to the exact oracle; full tests.
 4. Measure optimality gaps vs backbone on the benchmark set; kissen
    end-to-end gate.
+
+## 5. Implementation status (as built)
+
+The construction landed with one deliberate simplification relative to
+the hot-boundary concept above, plus several exact-machinery results
+that were not anticipated in the original plan.
+
+### What is implemented
+
+- **Cold piece-boundary contract**: every retained split boundary is
+  contracted to `(a,j)=0`. The backward sweep propagates reachable
+  boundary speeds with exact cold-to-cold transition distances (not
+  the hot reverse manifold), and the emission certifies coldness at
+  every boundary. Interior caps may still be crossed hot. This is
+  conservative relative to hot boundaries — the remaining optimality
+  gap on dense-stamp geometry is partly this structural cost, not
+  emission defect.
+- **SnapBrakingOracle**: exact closed-form braking extremals for hot
+  states (switching curve `j* = -sqrt(sigma*(a+a_max) + j^2/2)`), exact
+  truncations at `v=0`, and the viability kernel in the (j,a) plane —
+  entry states outside the switching parabolas are unviable regardless
+  of control. The legacy `sStopFromState` is physically inadmissible
+  (holds jerk while acceleration saturates) and underestimates braking
+  distance — the unsafe direction for a braking test.
+- **Exact pulse base case**: cold-to-cold pieces without binding
+  interior structure emit the closed-form 7-segment pulse
+  (`buildTransitionPlan`), peak capped at the piece's maximum endpoint
+  envelope (monotone per piece, so this caps at the true piece maximum
+  — no optimality loss vs feedrate). Every pulse is certified pointwise
+  against the velocity envelope before acceptance (`arcsWithinEnvelope`);
+  rejection falls back to greedy hot-state emission for that piece only.
+- **Decel-first reordering**: pure deceleration pieces whose tangential
+  cold landing loses the velocity race against a flat end-of-piece
+  envelope retry with the braking pulse moved to the high-envelope
+  region, cruising at vT afterwards. Same closed-form pulse family.
+- **Cold-landing headroom**: boundary speeds are initialized at
+  `(1-1e-4)` of the envelope. A cold boundary state has flat velocity,
+  so a landing exactly at the envelope value generically loses the
+  pointwise race in the settling tail — the boundary pair is then
+  geometrically infeasible even though the transition distance fits
+  (kissen piece 33928: 0.074 mm/s of deceleration needing 1.52 of
+  1.526 mm). Cost is at most 1e-4 relative time on ceiling-riding
+  pieces.
+- **Solver artifact epsilon**: `kSolverEpsS = 1e-5` mm is a distance
+  tolerance only — marginal fits, loop termination, and end-phase
+  clamping treat sub-epsilon distance errors as numerical artifacts.
+  It is not a velocity tolerance and does not relax interior caps.
+
+### Exact-numerics results that matter beyond this solver
+
+- **Instantaneous snap phases**: when the snap limit is relaxed toward
+  infinity the snap-phase durations underflow (`~1e-97` s), but the
+  jerk jump `sigma*dt` stays finite. Zero-duration phases must apply
+  their finite state update without emitting an arc — skipping the
+  update strands the terminal jerk at `±peakJerk` and corrupts the
+  cold-endpoint feasibility check. With the collapse correct, the
+  snap-relaxed emission converges to jerk-space bang-bang within 2-3%
+  of the 2nd-order TOPP-RA on the benchmark set
+  (`HugeSnapLimitRecoversJerkOptimal` pins this).
+- **Distance inversion of braking amplitude**: `brakeRun`'s
+  velocity-only amplitude selection is exact for the endpoint state
+  but not for the distance budget. `emitBrakeFit` bisects the decel
+  amplitude so the closed-form sequence covers the remaining distance
+  exactly. A brake that stops short of the boundary is only admissible
+  when the remainder can be cruised at the target speed — a stop-speed
+  target has no cruise continuation and strands the piece in a
+  zero-progress limit cycle.
+- **Crossing-state feasibility**: interior caps are crossed mid-phase;
+  the lookahead must evaluate the state at the exact crossing point,
+  not at phase end. A phase-end check compares the velocity 15 mm
+  behind the cap (where the envelope is higher) and reports phantom
+  misses.
+
+### Measured results
+
+- kissen small probe (tol 0.1, 2463 pieces): **2293.9 s exact vs
+  2964.2 s level-set fallback** (-23%), 26.7k arcs, constraints
+  certified, solve time ~0.9 s. 2nd-order backbone lower bound
+  1124.4 s — the remaining ~2x factor is cold-contract plus real
+  jerk/snap physics.
+- kissen full export (tol 0.02, 48395 splits): exact construction
+  solves end-to-end (`solved=1`, zero kinematic violations), profile
+  time **36,359.5 s vs 38,818.8 s** for the level-set fallback chain
+  (-6.3%). The smaller margin than the small probe reflects the denser
+  piece tessellation at tol 0.02 — the cold boundary contract bites on
+  every sub-mm stamp piece, which is the hot-boundary lever above.
+- `HugeSnapLimitRecoversJerkOptimal`: BenchLayer 69.3 vs 67.4 s,
+  SpiralVase 2.365 vs 2.323 s, CncDrill 19.3 vs 18.7 s.
+- Full integration suite 435/435.
+
+### Open architecture question
+
+Hot boundary crossings remain the identified optimality lever on
+dense-stamp geometry: the cold contract forces acceleration energy to
+zero at every split, which caps throughput on sub-mm tessellation
+independent of emission quality. The oracle's reverse cold-boundary
+machinery is retained for exactly this generalization. The pulse
+solver's own cold-to-cold requirement is the second lever — a hot
+boundary-value extension of the closed-form pulse family would remove
+the greedy emission path entirely.
