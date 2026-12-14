@@ -2716,9 +2716,20 @@ Required cross-cutting fixes already visible in source:
   temporary whose `klippy:mcu_identify` handler dangled (now a
   `zSteppers_` member). The emu also had to mirror upstream
   `ta->homing_clock` semantics (armed clock → trigger time, survives disarm)
-  or `clearHome` read back 0 and the host reported "No trigger". Remaining
-  for `probe_eddy_current`: tap/scan probe-session wire sequences and
-  `PROBE_EDDY_CURRENT_CALIBRATE`/`NEXT` gcode flows.
+  or `clearHome` read back 0 and the host reported "No trigger". Scan and
+  tap sessions are now partially covered: `EddyProbe.ScanMethodGathersSamplesAtCurrentPosition`
+  drives a real `PROBE METHOD=scan` session (dwell + bulk-stream gather +
+  result), and `EddyProbe.TapMethodAnalyzesPullbackAndReportsZ` exercises
+  the full tap path — descend, trigger, lift, gather — but is `GTEST_SKIP`ped:
+  `EddyEmu`'s pullback curve emits freq vs the MCU step schedule replayed
+  at sequence-derived sample times, while the host pairs each sample with
+  `getPastMcuPosition()` (its own sequence→clock regression). The two time
+  bases diverge ~70 ms nonlinearly with poll batching, so `EddyTapBestFit`
+  never sees the slope kink ("no contact found" for every offset tried).
+  The skip TODO documents the unblock condition (exact sample-time
+  anchoring to the host ptime domain). Remaining for `probe_eddy_current`:
+  `PROBE_EDDY_CURRENT_CALIBRATE`/`NEXT` gcode flows and the tap
+  freq/ptime alignment above.
 
 - Test-suite build ergonomics (not parity work, but it gates every R-item): the
   Klipper suite is split into `tether_klipper_{core,host2,motion,features}_tests`
