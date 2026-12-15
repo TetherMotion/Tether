@@ -2012,8 +2012,10 @@ public:
     {
         printer_ = config.getPrinter();
         gcode_ = advLookupGcode(*printer_);
-        // Upstream LookupZSteppers(config, dispatch.add_stepper).
-        LookupZSteppers(
+        // Upstream LookupZSteppers(config, dispatch.add_stepper).  Keep
+        // the helper alive: it registers the klippy:mcu_identify handler
+        // that binds z steppers to the trigger_analog dispatch.
+        zSteppers_ = std::make_unique<LookupZSteppers>(
             config, [disp = trigAnalog_->getDispatch()](
                         TriggerStepper* s) { disp->addStepper(s); });
         eddyDescendSession_ =
@@ -2031,7 +2033,8 @@ public:
                     return eddyTap_->startProbeSession(g);
                 });
         // Register with main probe interface + manual "tap" method.
-        printer_->addObject("probe", shared_from_this());
+        // (probe alias deferred to registerProbeAlias: shared_from_this
+        // cannot run inside the ctor.)
         auto mprobeObj = printer_->lookupObject("manual_probe", nullptr);
         auto* mprobe =
             mprobeObj ? dynamic_cast<ManualProbe*>(mprobeObj.get())
@@ -2041,6 +2044,13 @@ public:
                 "tap", [this](GcodeCommand& g) {
                     return handleManualProbeViaTap(g);
                 });
+    }
+
+    /// Upstream add_object('probe', self) — called by the module
+    /// factory once the shared_ptr exists.
+    void registerProbeAlias()
+    {
+        printer_->addObject("probe", shared_from_this());
     }
 
     // -- IProbeInterface -------------------------------------------------------
@@ -2125,13 +2135,15 @@ private:
     std::unique_ptr<GenericSampleAveraging> eddyTapSession_;
     std::unique_ptr<EddyScanningProbe> eddyScan_;
     std::unique_ptr<GenericProbeCommandHelper> cmdHelper_;
+    std::unique_ptr<LookupZSteppers> zSteppers_;
 };
 
 std::shared_ptr<PrinterObject> eddyProbeFactory(ConfigWrapper& config)
 {
-    // Upstream add_object('probe', self) inside __init__ — the ctor
-    // already performs the registration.
-    return std::make_shared<PrinterEddyProbe>(config);
+    // Upstream add_object('probe', self) inside __init__.
+    auto probe = std::make_shared<PrinterEddyProbe>(config);
+    probe->registerProbeAlias();
+    return probe;
 }
 
 } // namespace

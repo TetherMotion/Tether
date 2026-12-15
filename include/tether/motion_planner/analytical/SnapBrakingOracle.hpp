@@ -71,6 +71,25 @@ struct BrakeExtremal {
     bool viableEntry = true;
 };
 
+/** State of the maximum-braking extremal after covering a distance. */
+struct BrakeDistanceState {
+    double v = 0.0, a = 0.0, j = 0.0;
+    double distance = 0.0;   /**< distance actually covered (stop distance when stopped) */
+    bool stopped = false;    /**< true when v reached zero before the requested distance */
+    bool viableEntry = true;
+};
+
+/**
+ * Hot forward state on the exact reverse boundary extremal: the state
+ * at `distance` upstream of a cold terminal boundary `(vTerminal,0,0)`.
+ * The reverse-time construction maximizes backward acceleration; converted
+ * back to forward signs it yields negative acceleration with positive jerk.
+ */
+struct ReverseBoundaryState {
+    double v = 0.0, a = 0.0, j = 0.0;
+    bool viable = true;
+};
+
 /**
  * Exact maximum-braking oracle. Stateless apart from the limits —
  * construction is trivial, queries are closed form.
@@ -336,6 +355,183 @@ public:
 
         out.stopDistance = sTot;
         out.stopTime = tTot;
+        return out;
+    }
+
+    /**
+     * Exact state of the maximum-braking extremal after covering
+     * `distance` millimetres. Distance inversion inside a phase uses
+     * monotone bisection on the exact quartic/cubic distance integral;
+     * the phase structure itself is never sampled or approximated.
+     */
+    BrakeDistanceState brakeStateAtDistance(double v0, double a0, double j0,
+                                            double distance) const {
+        BrakeDistanceState out;
+        out.v = v0; out.a = a0; out.j = j0;
+        out.viableEntry = viableState(a0, j0, am_, jm_, sm_);
+        if (distance <= 0.0 || v0 <= 0.0) return out;
+
+        const BrakeExtremal ex = maxBrake(v0, a0, j0);
+        if (!std::isfinite(ex.stopDistance) || ex.phases.empty()) {
+            out.stopped = v0 <= 0.0;
+            return out;
+        }
+        if (distance >= ex.stopDistance) {
+            out.distance = ex.stopDistance;
+            out.stopped = true;
+            out.v = 0.0;
+            if (!ex.phases.empty()) {
+                out.a = ex.phases.back().a;
+                out.j = ex.phases.back().j;
+            }
+            return out;
+        }
+
+        double v = v0, a = a0, j = j0;
+        double covered = 0.0;
+        for (const auto& ph : ex.phases) {
+            const double rem = distance - covered;
+            if (ph.ds >= rem) {
+                auto dsAt = [&](double tau) {
+                    return ph.singular
+                        ? dsSing(v, a, j, tau)
+                        : dsSnap(v, a, j, ph.sigma, tau);
+                };
+                double lo = 0.0, hi = ph.duration;
+                for (int k = 0; k < 100; ++k) {
+                    const double mid = 0.5 * (lo + hi);
+                    if (dsAt(mid) < rem) lo = mid; else hi = mid;
+                    if (hi - lo < 1e-14 * (1.0 + hi)) break;
+                }
+                const double tau = 0.5 * (lo + hi);
+                if (ph.singular) {
+                    covered += dsSing(v, a, j, tau);
+                    propSing(v, a, j, tau);
+                } else {
+                    covered += dsSnap(v, a, j, ph.sigma, tau);
+                    propSnap(v, a, j, ph.sigma, tau);
+                }
+                out.v = v; out.a = a; out.j = j;
+                out.distance = covered;
+                return out;
+            }
+            covered += ph.ds;
+            v = ph.v; a = ph.a; j = ph.j;
+        }
+        // fp fallback: the requested distance was within roundoff of the
+        // computed stop distance.
+        out.v = 0.0; out.a = a; out.j = j;
+        out.distance = covered;
+        out.stopped = true;
+        return out;
+    }
+
+    /**
+     * Exact hot boundary state `distance` upstream of a cold terminal
+     * boundary `(vTerminal,0,0)`, obtained by time reversal.
+     *
+     * With x measuring distance upstream and backward time τ, the reversed
+     * chain is u' = A, A' = J, J' = Σ with u=v, A=-a, J=+j. Maximizing the
+     * upstream velocity means maximizing reverse acceleration: Σ = +σmax
+     * until the exact switching curve, an optional +jmax hold, Σ = −σmax
+     * back to J=0 at A=+amax, then the A=+amax plateau. The returned state
+     * is converted to forward signs `(u, -A, +J)`.
+     */
+    ReverseBoundaryState reverseColdBoundaryState(double vTerminal,
+                                                  double distance) const {
+        ReverseBoundaryState out;
+        out.v = vTerminal;
+        if (distance <= 0.0) return out;
+
+        double u = vTerminal, A = 0.0, J = 0.0, x = 0.0;
+        auto advanceSnap = [&](double sigma, double tauMax) -> bool {
+            const double u0 = u, A0 = A, J0 = J;
+            auto dist = [&](double tau) {
+                return dsSnap(u0, A0, J0, sigma, tau);
+            };
+            if (dist(tauMax) < distance - x) {
+                x += dist(tauMax);
+                propSnap(u, A, J, sigma, tauMax);
+                return false;
+            }
+            double lo = 0.0, hi = tauMax;
+            for (int k = 0; k < 100; ++k) {
+                const double mid = 0.5 * (lo + hi);
+                if (dist(mid) < distance - x) lo = mid; else hi = mid;
+                if (hi - lo < 1e-14 * (1.0 + hi)) break;
+            }
+            const double tau = 0.5 * (lo + hi);
+            x += dist(tau);
+            propSnap(u, A, J, sigma, tau);
+            return true;
+        };
+        auto advanceSing = [&](double tauMax) -> bool {
+            const double u0 = u, A0 = A, J0 = J;
+            auto dist = [&](double tau) {
+                return dsSing(u0, A0, J0, tau);
+            };
+            if (dist(tauMax) < distance - x) {
+                x += dist(tauMax);
+                propSing(u, A, J, tauMax);
+                return false;
+            }
+            double lo = 0.0, hi = tauMax;
+            for (int k = 0; k < 100; ++k) {
+                const double mid = 0.5 * (lo + hi);
+                if (dist(mid) < distance - x) lo = mid; else hi = mid;
+                if (hi - lo < 1e-14 * (1.0 + hi)) break;
+            }
+            const double tau = 0.5 * (lo + hi);
+            x += dist(tau);
+            propSing(u, A, J, tau);
+            return true;
+        };
+
+        // Reverse acceleration spin-up. From cold start the uncapped
+        // switch jerk is sqrt(σmax·amax); cap at +jmax when necessary.
+        const double jSwitch = std::sqrt(sm_ * am_);
+        const bool capped = jSwitch > jm_;
+        const double tauUp = (capped ? jm_ : jSwitch) / sm_;
+        if (advanceSnap(+sm_, tauUp)) {
+            out.v = u; out.a = -A; out.j = J;
+            out.viable = viableState(out.a, out.j, am_, jm_, sm_);
+            return out;
+        }
+        if (capped && J > 0.0) {
+            const double aCurve = am_ - jm_ * jm_ / (2.0 * sm_);
+            const double tauHold = std::max(0.0, (aCurve - A) / J);
+            if (tauHold > 0.0 && advanceSing(tauHold)) {
+                out.v = u; out.a = -A; out.j = J;
+                out.viable = viableState(out.a, out.j, am_, jm_, sm_);
+                return out;
+            }
+        }
+        if (J > 0.0) {
+            const double tauDown = J / sm_;
+            if (advanceSnap(-sm_, tauDown)) {
+                out.v = u; out.a = -A; out.j = J;
+                out.viable = viableState(out.a, out.j, am_, jm_, sm_);
+                return out;
+            }
+        }
+        // Reverse acceleration plateau A=+amax, J=0, unbounded duration.
+        {
+            const double u0 = u, A0 = A, J0 = J;
+            auto dist = [&](double tau) { return dsSing(u0, A0, J0, tau); };
+            double lo = 0.0;
+            double hi = std::max(1.0, (distance - x) /
+                                     std::max(vTerminal, 1e-9));
+            while (dist(hi) < distance - x) hi *= 2.0;
+            for (int k = 0; k < 100; ++k) {
+                const double mid = 0.5 * (lo + hi);
+                if (dist(mid) < distance - x) lo = mid; else hi = mid;
+                if (hi - lo < 1e-14 * (1.0 + hi)) break;
+            }
+            const double tau = 0.5 * (lo + hi);
+            propSing(u, A, J, tau);
+        }
+        out.v = u; out.a = -A; out.j = J;
+        out.viable = viableState(out.a, out.j, am_, jm_, sm_);
         return out;
     }
 

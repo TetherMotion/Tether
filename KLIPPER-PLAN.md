@@ -2681,6 +2681,55 @@ Required cross-cutting fixes already visible in source:
   registration throws); (3) the wire `rest_ticks` assertion pins
   `secondsToClock(1/(kHxUpdateInterval*sps))`. Remaining for `load_cell`: the
   ADS1220/ADS131M0X/CS1237 sensor paths and `load_cell_probe` tap/calibration flows.
+- Eddy-current probe (`probe_eddy_current`): **E2E** —
+  `tests/klipper/test_klipper_host2_eddy.cpp` loads `[probe_eddy_current eddy]
+  sensor_type=ldc1612` through `registerAdvancedProbeModules` → `eddyProbeFactory`
+  and exercises the real object graph (`PrinterEddyProbe` → `EddyCalibration` +
+  `Ldc1612` + `EddyTaSensor` + `McuTriggerAnalog` + `TaMcuSosFilter`) over the
+  loopback MCU: `FakeI2cDevice` answers the LDC1612 register file while firmware-side
+  handlers answer `config_ldc1612`/`config_trigger_analog`/`config_sos_filter`/
+  `ldc1612_attach_trigger_analog` and stream `sensor_bulk_data` frames of 12
+  samples (mantissa `0x01000000` = exactly 1.5 MHz at the default clock/sensorDiv).
+  Batches are observed through the `ldc1612/dump_ldc1612` webhooks mux endpoint
+  (`sensor=eddy`) with the `calibrate = 0:1000000,2:2000000` table applied —
+  `EddyCalibration::applyCalibration` bisect+interpolation maps 1.5 MHz to
+  z = 1.0 mm per row `[time, freq, z]`; `query_ldc1612` `rest_ticks` pins
+  `secondsToClock(1/(kLdcUpdateInterval*freq))`. Writing it surfaced and fixed a
+  real bug: `PrinterEddyProbe`'s ctor called `shared_from_this()` for
+  `addObject("probe", ...)`, which throws `bad_weak_ptr` before `make_shared`
+  completes — every `[probe_eddy_current]` config would have failed at load;
+  the registration is now deferred to `registerProbeAlias()` called by the
+  factory (same pattern `LoadCellProbe` already uses). The descend probe
+  session is now E2E as well (`EddyProbe.DescendProbeFiresTriggerAnalogAndReportsZ`):
+  full cartesian config + `G28 Z` homing, then `PROBE` drives
+  `EddyDescend::runProbe` → `probingMove` → `trigger_analog_home` arm /
+  `trsync` dispatch / `stepper_stop_on_trigger` binding / mid-move trigger /
+  `clearHome` disarm + `trigger_analog_query_state` → `trigger_analog_state`,
+  with the LDC1612 bulk stream feeding the `[lastTrigger+0.05,+0.15]` gather
+  window and `eddyProbeResultsFromAvg` producing the reported z. `TrsyncEmu`
+  gained the `trigger_analog_home`/`trigger_analog_query_state` handlers
+  (reusing the stepper-travel trigger model; `monitor_ticks==0` disarms per
+  upstream `command_trigger_analog_home`). Writing it surfaced and fixed two
+  real bugs: `McuTriggerAnalog::clearHome` sent 8 params to the 7-param
+  `trigger_analog_home` format (every probe session died with "Failed to
+  encode"), and `PrinterEddyProbe`'s ctor built `LookupZSteppers` as a
+  temporary whose `klippy:mcu_identify` handler dangled (now a
+  `zSteppers_` member). The emu also had to mirror upstream
+  `ta->homing_clock` semantics (armed clock → trigger time, survives disarm)
+  or `clearHome` read back 0 and the host reported "No trigger". Scan and
+  tap sessions are now partially covered: `EddyProbe.ScanMethodGathersSamplesAtCurrentPosition`
+  drives a real `PROBE METHOD=scan` session (dwell + bulk-stream gather +
+  result), and `EddyProbe.TapMethodAnalyzesPullbackAndReportsZ` exercises
+  the full tap path — descend, trigger, lift, gather — but is `GTEST_SKIP`ped:
+  `EddyEmu`'s pullback curve emits freq vs the MCU step schedule replayed
+  at sequence-derived sample times, while the host pairs each sample with
+  `getPastMcuPosition()` (its own sequence→clock regression). The two time
+  bases diverge ~70 ms nonlinearly with poll batching, so `EddyTapBestFit`
+  never sees the slope kink ("no contact found" for every offset tried).
+  The skip TODO documents the unblock condition (exact sample-time
+  anchoring to the host ptime domain). Remaining for `probe_eddy_current`:
+  `PROBE_EDDY_CURRENT_CALIBRATE`/`NEXT` gcode flows and the tap
+  freq/ptime alignment above.
 
 - Test-suite build ergonomics (not parity work, but it gates every R-item): the
   Klipper suite is split into `tether_klipper_{core,host2,motion,features}_tests`
