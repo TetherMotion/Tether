@@ -8,7 +8,19 @@
 
 namespace tether { namespace io {
 
+namespace {
+/**Flat (non-schema) entries announce maxValueSize as U16 on the wire. */
+template <typename Entry>
+bool flatSizeFits(const Entry& entry) {
+#if TETHER_IO_SCHEMA_ENABLED
+    if (entry.schema.key != SchemaKey{}) return true;
+#endif
+    return entry.maxValueSize <= MAX_FLAT_VALUE_SIZE;
+}
+} // namespace
+
 bool Registry::addParam(ParamEntry entry) {
+    if (!flatSizeFits(entry)) return false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (idMap_.count(entry.id)) return false;
@@ -23,6 +35,7 @@ bool Registry::addParam(ParamEntry entry) {
 }
 
 bool Registry::addSignal(SignalEntry entry) {
+    if (!flatSizeFits(entry)) return false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (idMap_.count(entry.id)) return false;

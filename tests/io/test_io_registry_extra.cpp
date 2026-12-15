@@ -370,3 +370,50 @@ TEST(IORegistryExtra, ParamWritableViaVarWriteFn) {
     EXPECT_TRUE(p.writable());
     EXPECT_TRUE(p.flags() & EntryFlags::Writable);
 }
+
+// ===========================================================================
+// maxValueSize width: schema-typed values may exceed 64 KiB (camera images);
+// flat entries announce the size as U16 on the wire and stay capped.
+// ===========================================================================
+
+TEST(IORegistryExtra, SchemaSignalAcceptsValueOver64KiB) {
+    Registry reg;
+    SignalEntry s;
+    s.id = 500;
+    s.name = "camera.image";
+    s.valueType = ValueType::Binary;
+    s.schema.key[0] = 1;
+    s.maxValueSize = 8u * 1024u * 1024u;  // 8 MiB
+    s.varReadFn = [](void*, size_t) -> size_t { return 0; };
+    ASSERT_TRUE(reg.addSignal(std::move(s)));
+
+    const auto view = reg.find(500);
+    ASSERT_TRUE(static_cast<bool>(view));
+    EXPECT_EQ(view.maxValueSize(), 8u * 1024u * 1024u);  // not truncated to 16 bits
+}
+
+TEST(IORegistryExtra, FlatEntriesStayCappedAtU16) {
+    Registry reg;
+    SignalEntry atCap;
+    atCap.id = 501;
+    atCap.name = "flat.at_cap";
+    atCap.valueType = ValueType::Binary;
+    atCap.maxValueSize = MAX_FLAT_VALUE_SIZE;
+    EXPECT_TRUE(reg.addSignal(std::move(atCap)));
+
+    SignalEntry over;
+    over.id = 502;
+    over.name = "flat.over_cap";
+    over.valueType = ValueType::Binary;
+    over.maxValueSize = MAX_FLAT_VALUE_SIZE + 1;
+    EXPECT_FALSE(reg.addSignal(std::move(over)));
+
+    ParamEntry overParam;
+    overParam.id = 503;
+    overParam.name = "flat.param_over_cap";
+    overParam.valueType = ValueType::Binary;
+    overParam.maxValueSize = MAX_FLAT_VALUE_SIZE + 1;
+    EXPECT_FALSE(reg.addParam(std::move(overParam)));
+    EXPECT_FALSE(static_cast<bool>(reg.find(502)));
+    EXPECT_FALSE(static_cast<bool>(reg.find(503)));
+}
