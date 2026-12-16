@@ -46,11 +46,14 @@ The following were re-verified as correctly implemented in host2 (with tests) an
 
 ### W2 — Legacy facade migration incomplete
 
-Seven examples still use the `KlippyInstance` legacy facade (`klipper_http.cpp`, `klipper_bed_leveling.cpp`, `klipper_config_macros.cpp`, `klipper_delta_kinematics.cpp`, `klipper_gcode_commands.cpp`, `klipper_klippy_instance.cpp`, `klipper_printer_objects.cpp`) rather than the host2 runtime. Work:
+Seven examples still use the `KlippyInstance` legacy facade (`klipper_http.cpp`, `klipper_bed_leveling.cpp`, `klipper_config_macros.cpp`, `klipper_delta_kinematics.cpp`, `klipper_gcode_commands.cpp`, `klipper_klippy_instance.cpp`, `klipper_printer_objects.cpp`) rather than the host2 runtime. Phased work:
 
-- Migrate remaining consumers to host2.
-- Delete the legacy facade objects (`KlippyInstance`, `PrinterObjectsProbes` facade types) once nothing references them — they are the source of phantom facade objects for modules that are now ported natively.
-- Acceptance: `grep -r KlippyInstance` outside of git history returns nothing; examples and the HTTP server run purely on host2.
+1. **Bridge** — DONE: `KlippyServerHost2` (`klippy/KlippyServerHost2.hpp`) attaches a host2 `Printer` to the facade `KlippyServer`: `syncObjects()` mirrors `Printer::lookupObjects()` into `objects_` via `Host2StatusObject` adapters (shared `StatusJson.hpp` converters), `syncState()` drives `print_stats` state + `stateMessage()` onto the server over a 0.25 s reactor timer, and `syncEndpoints()` overrides the module endpoints (`pause_resume/*`, `bed_mesh/dump_mesh`, `query_endstops/status`, `printer/*` variants) to dispatch through real host2 gcode/mc u paths. Print control (`printer/start|cancel|pause|resume`, `printer/print/*`) routes through real klippy commands. `KlippyServer` gained `objectOrder_` so `objects/list` returns registration order, and `BedMesh::dumpMeshResponse` was made public for the `bed_mesh/dump_mesh` override. Pinned by `tests/klipper/test_klipper_host2_server.cpp` (group `host2`).
+2. **Virtual MCU** — DONE: `device::TrsyncEmu` (`device/TrsyncEmu.hpp`) is the firmware-side trsync/endstop/stepper emulation promoted out of `tests/klipper/host2_mcu_fixture.hpp` (which now includes it), and `device::SimulatedMcu` (`device/SimulatedMcu.hpp`) bundles `KlipperDevice` + `TrsyncEmu` + a `LoopbackTransport` pair + wall-clock-driven virtual clock so examples/tests get a motion-capable simulated printer without the test harness.
+3. **Examples** — migrate the seven facade examples to `HostInstance` + `SimulatedMcu` (+ `KlippyServerHost2` where HTTP/UDS is involved).
+4. **Facade tests** — triage ~526 facade tests across ~20 files: delete facade-mechanism tests, port any feature gaps to `host2_*` tests.
+5. **Delete** the legacy facade objects (`KlippyInstance`, `PrinterObjectsProbes` facade types) once nothing references them — they are the source of phantom facade objects for modules that are now ported natively. The HTTP server (`KlippyHttpServer`) binds to `KlippyServer`, which remains as a pure service layer fed by the bridge; removing it entirely requires porting the Moonraker API surface.
+- Acceptance: `grep -r KlippyInstance` outside of git history returns nothing; examples and the HTTP server run purely on host2 (possibly via the bridge while `KlippyServer` survives as a service layer).
 
 ### W3 — Template engine `{{ }}` deviation decision
 
