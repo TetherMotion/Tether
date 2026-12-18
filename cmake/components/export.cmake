@@ -14,6 +14,8 @@ set(TETHER_EXPORT_SOURCES
     ${TETHER_ROOT}/src/export/GCodeExecutionModel.cpp
     ${TETHER_ROOT}/src/export/GCodeFeedMapper.cpp
     ${TETHER_ROOT}/src/export/GCodeEmitter.cpp
+    ${TETHER_ROOT}/src/export/MotionIRCompiler.cpp
+    ${TETHER_ROOT}/src/export/MotionIRCodec.cpp
 )
 
 # Filter to only existing files

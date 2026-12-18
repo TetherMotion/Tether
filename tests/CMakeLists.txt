@@ -319,7 +319,7 @@ set(IO_SERVICES_SOURCES
 set(IO_TEST_SOURCES ${IO_PROTOCOL_SOURCES} ${IO_TRANSPORT_SOURCES} ${IO_SERVICES_SOURCES})
 file(GLOB_RECURSE MOTION_TEST_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/motion/*.cpp")
 # Motion planner test sources split by sub-area
-set(MOTION_PLANNER_LIBS "tether_common;tether_motion_control;tether_motion_planner;tether_ethercat_common;tether_gcode")
+set(MOTION_PLANNER_LIBS "tether_common;tether_motion_control;tether_motion_planner;tether_ethercat_common;tether_gcode;tether_export")
 set(MOTION_PLANNER_CURVES_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/MathTypesTest.cpp"
 )
@@ -355,6 +355,7 @@ set(MOTION_PLANNER_INTEGRATION_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/OutsideCircleBlendTest.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/PlannerScenarioIntegrationTests.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/CoupledFeedforwardConstraintTests.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/test_gcode_ir_compiler.cpp"
 )
 # Analytical extrusion compensation tests (linear PressureAdvance, power-law PressureAdvance, Cross-WLF PressureAdvance,
 # LTI/LPV deconvolution, state-space LPV, flow-adaptive heater, thermal observer).
@@ -1655,7 +1656,7 @@ if(TETHER_BUILD_KLIPPER)
     # through to the "core" binary, so new test files are never dropped.
     set(_klipper_test_groups
         "host2:.*/test_klipper_host2_.*\\.cpp$"
-        "motion:.*/test_klipper_(stepcompress|steppersync|itersolve|trapq|move_algebra|step_scheduler|steppers_rails|motion_dispatcher|motion_e2e|motion_ext|motion_translator|toolhead|extruder|gcode_move|gcode_executor|cnc_gcodes|homing|thermal|thermal_integration|heater_modules|temperature_probe|shaper_calibrate|tmc_advanced|tmc_host2|calibration|autotuning_bridge|posdrive|rotary_delta|polar_winch)\\.cpp$"
+        "motion:.*/test_klipper_(stepcompress|steppersync|itersolve|ir_motion|trapq|move_algebra|step_scheduler|steppers_rails|motion_dispatcher|motion_e2e|motion_ext|motion_translator|toolhead|extruder|gcode_move|gcode_executor|cnc_gcodes|homing|thermal|thermal_integration|heater_modules|temperature_probe|shaper_calibrate|tmc_advanced|tmc_host2|calibration|autotuning_bridge|posdrive|rotary_delta|polar_winch)\\.cpp$"
         "features:.*/test_klipper_(e1_endpoints|e2_features|e3_features|e4_wiring|e2e|e2e_ext|tier_b|tier_cd|tier_features|advanced|advanced_probes|audit_fixes|reliability|reliability_ext|led|display|tsl1401cl|can_hal|service_backend|uds|peripherals|filesystem|klippy_host|instance_motion|megaplan|extrusion_compensation|export_command_parser|test_gcode_export_move_parity|multi_mcu_sync|fake_helpers|test_helpers)\\.cpp$"
     )
     set(_klipper_remaining ${KLIPPER_TEST_SOURCES})
