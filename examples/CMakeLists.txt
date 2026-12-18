@@ -70,8 +70,8 @@ target_compile_features(tether_examples_common PRIVATE cxx_std_20)
 # Helper function to create an example executable
 function(add_tether_example name)
     set(options)
-    set(oneValueArgs SOURCE)
-    set(multiValueArgs LIBRARIES)
+    set(oneValueArgs)
+    set(multiValueArgs SOURCE LIBRARIES)
     cmake_parse_arguments(EX "${options}" "${oneValueArgs}" "${multiValueArgs}" ${ARGN})
 
     if(NOT EX_SOURCE)
@@ -623,6 +623,12 @@ if(TETHER_BUILD_KLIPPER)
         add_tether_example(klipper_http
             SOURCE klipper_http.cpp
             LIBRARIES Tether::KlipperHttp Tether::Klipper tether_common tether_simulation)
+
+        # matrix_teststand_host: KlippyInstance host for the matrix_teststand
+        # firmware (Klipper MCU over a PTY) + Mainsail/Fluidd web UI.
+        add_tether_example(matrix_teststand_host
+            SOURCE matrix_teststand_host.cpp WebUiHelpers.cpp
+            LIBRARIES Tether::KlipperHttp Tether::Klipper tether_common)
     else()
         message(STATUS "TETHER_ENABLE_KLIPPER_HTTP is OFF; skipping klipper_http example")
     endif()
