@@ -134,6 +134,17 @@ add_tether_example(g64_demo_export
 add_tether_example(gcode_path_compare
     LIBRARIES tether_gcode tether_motion_planner tether_motion_geometry tether_export tether_common)
 
+# --- G-code IR compiler example ---
+# Compiles a whole print file into timed-motion IR using windowed planning.
+add_tether_example(gcode_ir_compile
+    LIBRARIES tether_motion_planner tether_export tether_motion_geometry tether_gcode tether_common)
+
+# --- G-code statistics example ---
+# Single-pass print-file statistics: segments, extrusion, path, plan duration
+# and timed-motion IR size estimation.
+add_tether_example(gcode_statistics
+    LIBRARIES tether_motion_planner tether_export tether_motion_geometry tether_gcode tether_common)
+
 # --- G-code motion export example ---
 # Parses G-code, plans it, and exports a certified count-optimized G-code
 # program (lines or lines+arcs) within a geometric tolerance.
@@ -595,7 +606,7 @@ if(TETHER_BUILD_KLIPPER)
         LIBRARIES Tether::Klipper tether_common)
     add_tether_example(klipper_delta_kinematics
         SOURCE klipper_delta_kinematics.cpp
-        LIBRARIES Tether::Klipper tether_common)
+        LIBRARIES tether_kinematics Tether::Klipper tether_common)
     add_tether_example(klipper_thermal_control
         SOURCE klipper_thermal_control.cpp
         LIBRARIES Tether::Klipper tether_common)
