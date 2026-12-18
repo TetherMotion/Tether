@@ -17,10 +17,18 @@ target_link_libraries(tether_io_client_lib PUBLIC
 )
 
 # tether_io_client — the actual binary (argparse + shell + tui + main).
-add_executable(tether_io_client
-    main.cpp
-    tui.cpp
-)
+# tui.cpp needs tether_terminal_ui; without it a stub keeps `tui` linking.
+if(TARGET tether_terminal_ui)
+    add_executable(tether_io_client
+        main.cpp
+        tui.cpp
+    )
+else()
+    add_executable(tether_io_client
+        main.cpp
+        tui_stub.cpp
+    )
+endif()
 
 target_link_libraries(tether_io_client PRIVATE
     tether_io_client_lib
