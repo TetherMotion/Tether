@@ -322,6 +322,15 @@ public:
     }
 
     /**
+     * Limits for decodeValue(): largest bytes / string field, element count,
+     * nesting depth. The default allows 1 MiB per field; a client that
+     * receives larger values (e.g. camera images) raises maxBytes once,
+     * before it decodes. Not thread-safe against concurrent decodeValue().
+     */
+    void setValueLimits(const SchemaValueLimits& limits) { valueLimits_ = limits; }
+    const SchemaValueLimits& valueLimits() const { return valueLimits_; }
+
+    /**
      * Convenience: decode a raw value against a schema slot.
      * Requires exact consumption of `len` bytes.
      * @param schemaSlot Wire schema slot the value was encoded against.
@@ -336,7 +345,7 @@ public:
             return std::unexpected(
                 ClientError{ErrorCode::InvalidMessage, "unknown schema slot"});
         }
-        auto v = decodeSchemaValue(schemaGraph_, *node, data, len);
+        auto v = decodeSchemaValue(schemaGraph_, *node, data, len, valueLimits_);
         if (!v) {
             return std::unexpected(
                 ClientError{ErrorCode::InvalidMessage, v.error()});
@@ -680,6 +689,7 @@ private:
 
     std::unique_ptr<ITransport> transport_;
     uint32_t defaultTimeoutMs_;
+    SchemaValueLimits valueLimits_{};
 #if TETHER_IO_STREAMING_ENABLED
     StreamDataCallback streamCallback_;
     std::vector<ClientStreamLayoutEntry> streamLayout_;
