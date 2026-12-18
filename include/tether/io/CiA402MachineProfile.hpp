@@ -899,12 +899,21 @@ inline SchemaGraph machineProfileSchemaGraph() {
 
 /**
  * @brief Manifest roots every machine.cia402.v1 endpoint must commit.
+ *        The shared scalar/string primitives are included so catalog
+ *        entries can reference them by schema slot.
  * @param graph  Schema graph the manifest entries describe.
  * @return manifest descriptor.
  */
 inline std::vector<SchemaManifestEntry> machineProfileManifest(const SchemaGraph& graph) {
     std::vector<SchemaManifestEntry> manifest;
-    for (const auto& key : {driveSnapshotSchemaKey(8), schemaKey(MachineSchemaId::MachineDescriptor),
+    for (const auto& key : {driveSnapshotSchemaKey(1), driveSnapshotSchemaKey(2),
+                            driveSnapshotSchemaKey(3), driveSnapshotSchemaKey(4),
+                            driveSnapshotSchemaKey(5), driveSnapshotSchemaKey(6),
+                            driveSnapshotSchemaKey(7), driveSnapshotSchemaKey(8),
+                            schemaKey(MachineSchemaId::String128),
+                            schemaKey(MachineSchemaId::Bool),
+                            schemaKey(MachineSchemaId::F64),
+                            schemaKey(MachineSchemaId::MachineDescriptor),
                             schemaKey(MachineSchemaId::MachineSnapshot), schemaKey(MachineSchemaId::EventPage),
                             schemaKey(MachineSchemaId::AuthoritySnapshot), schemaKey(MachineSchemaId::AuthorityResult),
                             schemaKey(MachineSchemaId::CommandRequest), schemaKey(MachineSchemaId::CommandReceipt),

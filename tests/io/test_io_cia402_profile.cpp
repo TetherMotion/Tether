@@ -97,7 +97,7 @@ TEST(CiA402MachineProfileTest, SimulatedFleetPublishesSchemaValidatedReadOnlySig
     const auto graph = machineProfileSchemaGraph();
     ASSERT_TRUE(validateSchemaGraph(graph));
     const auto manifest = machineProfileManifest(graph);
-    ASSERT_EQ(manifest.size(), 31U);
+    ASSERT_EQ(manifest.size(), 41U);
 
     SchemaCatalog catalog;
     ASSERT_TRUE(SimulatedCiA402Fleet::installSchemas(graph, catalog));

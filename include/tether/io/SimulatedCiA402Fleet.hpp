@@ -268,7 +268,7 @@ public:
 
     static bool installSchemas(const SchemaGraph& graph, SchemaCatalog& catalog) {
         const auto manifest = machineProfileManifest(graph);
-        return manifest.size() == 31 && catalog.install(graph, manifest);
+        return manifest.size() == 41 && catalog.install(graph, manifest);
     }
 
     bool registerSignals(Registry& registry, const SchemaCatalog& catalog) {

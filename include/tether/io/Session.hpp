@@ -653,6 +653,17 @@ private:
     /**Scratch for correlation-id insertion in sendRaw() (sendMutex_). */
     std::vector<uint8_t> txCorBuf_;
 
+    /// Schema slot advertised on the wire for a catalog value.  Entries with
+    /// an explicit slot or schema ref use it; legacy typed entries resolve
+    /// to a canonical catalog schema matching their ValueType so V6 clients
+    /// can decode values.  Slot 0 is a valid catalog slot, so it cannot
+    /// double as "no schema".
+    SchemaSlot effectiveSchemaSlot(SchemaSlot slot, const SchemaRef& schema,
+                                   ValueType type);
+    /// Cache for effectiveSchemaSlot() legacy-type lookups, keyed by
+    /// (schemaEpoch << 8) | ValueType.
+    std::map<uint64_t, SchemaSlot> legacyTypeSlots_;
+
 #if TETHER_IO_LOG_SUBSCRIPTIONS_ENABLED
     // ==== Log subscriptions ====
     std::vector<LogSubscription> logSubscriptions_;

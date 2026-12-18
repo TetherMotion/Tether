@@ -132,6 +132,35 @@ private:
     }
 };
 
+/// Map a schema node to the wire (ValueType, fixed-size) pair used for
+/// catalog entries.  Follows Alias/Optional targets; composite kinds map
+/// to their closest ValueType.
+inline std::pair<ValueType, uint8_t>
+slotTypeInfo(const SchemaGraph& graph, const SchemaNode& node, int depth = 0) {
+    switch (node.kind) {
+    case SchemaKind::Scalar:
+        return {node.scalarType, valueTypeSize(node.scalarType)};
+    case SchemaKind::String:  return {ValueType::String, 0};
+    case SchemaKind::Bytes:   return {ValueType::Binary, 0};
+    case SchemaKind::Enum:    return {ValueType::Enum, 0};
+    case SchemaKind::Struct:  return {ValueType::Struct, 0};
+    case SchemaKind::FixedArray:
+    case SchemaKind::DynamicArray:
+        return {ValueType::Array, 0};
+    case SchemaKind::Optional:
+    case SchemaKind::Alias:
+        if (depth < 8 && node.target) {
+            if (const auto* target = graph.find(node.target->key))
+                return slotTypeInfo(graph, *target, depth + 1);
+        }
+        return {ValueType::Struct, 0};
+    case SchemaKind::Map:
+    case SchemaKind::OneOf:
+        return {ValueType::Struct, 0};
+    }
+    return {ValueType::Binary, 0};
+}
+
 } // namespace
 
 // ===========================================================================
@@ -238,6 +267,14 @@ TetherIOClient::TetherIOClient(std::unique_ptr<ITransport> transport,
         if (!validateSchemaGraph(graph)) {
             transport_->close();
             return;
+        }
+        // Retain slot → type info: ServerHello.schemas is emitted in
+        // SchemaCatalog slot order, so index i corresponds to slot i.
+        schemaSlotInfo_.assign(serverHello.schemas.size(),
+                               {ValueType::Binary, 0});
+        for (size_t i = 0; i < serverHello.schemas.size(); ++i) {
+            if (const auto* node = graph.find(serverHello.schemas[i].ref.key))
+                schemaSlotInfo_[i] = slotTypeInfo(graph, *node);
         }
         schemaGraph_ = std::move(graph);
     }
@@ -785,6 +822,12 @@ std::expected<uint32_t, ClientError> TetherIOClient::ping(uint32_t nonce) {
     return echoed;
 }
 
+std::optional<std::pair<ValueType, uint8_t>>
+TetherIOClient::typeForSlot(uint32_t schemaSlot) const {
+    if (schemaSlot >= schemaSlotInfo_.size()) return std::nullopt;
+    return schemaSlotInfo_[schemaSlot];
+}
+
 // ---- List Parameters ----
 
 std::expected<std::vector<ClientCatalogEntry>, ClientError>
@@ -827,6 +870,12 @@ TetherIOClient::listParams(uint32_t offset, uint32_t maxCount) {
             e.schemaSlot = r.getU32();
         }
         e.flags = r.getU32();
+        if (e.typeTag == EntryTypeTag::Schema) {
+            if (auto ti = typeForSlot(e.schemaSlot)) {
+                e.type = ti->first;
+                e.valueSize = ti->second;
+            }
+        }
         e.name = r.getString16();
         e.description = r.getString16();
         e.group = r.getString16();
@@ -932,6 +981,12 @@ TetherIOClient::listSignals(uint32_t offset, uint32_t maxCount) {
             e.schemaSlot = r.getU32();
         }
         e.flags = r.getU32();
+        if (e.typeTag == EntryTypeTag::Schema) {
+            if (auto ti = typeForSlot(e.schemaSlot)) {
+                e.type = ti->first;
+                e.valueSize = ti->second;
+            }
+        }
         e.name = r.getString16();
         e.description = r.getString16();
         e.group = r.getString16();
@@ -1038,6 +1093,8 @@ TetherIOClient::listFunctions(uint32_t offset, uint32_t maxCount) {
             param.key = r.getU32();
             param.schemaSlot = r.getU32();
             param.flags = r.getU32();
+            if (auto ti = typeForSlot(param.schemaSlot))
+                param.type = ti->first;
             if (param.flags & 2) { // hasDefault
                 uint32_t defaultLen = r.getVarint();
                 param.hasDefault = true;
@@ -1055,6 +1112,8 @@ TetherIOClient::listFunctions(uint32_t offset, uint32_t maxCount) {
             r.getString16(); // return name
             r.getString16(); // return description
             f.returnSchemaSlot = r.getU32();
+            if (auto ti = typeForSlot(f.returnSchemaSlot))
+                f.returnType = ti->first;
             r.getU32();   // return flags
             uint32_t metaCount = r.getU32();
             for (uint32_t m = 0; m < metaCount && r.ok(); ++m) {
@@ -1210,6 +1269,10 @@ TetherIOClient::configureStreamWire(const std::vector<uint64_t>& entryIds,
             e.schemaSlot = r.getU32();
         }
         e.valueSize = r.getU8();
+        if (e.typeTag == EntryTypeTag::Schema) {
+            if (auto ti = typeForSlot(e.schemaSlot))
+                e.type = ti->first;
+        }
         cr.layout.push_back(std::move(e));
     }
     if (!r.ok()) return std::unexpected(makeError(ErrorCode::InvalidMessage, "Malformed ConfigureStreamAck"));

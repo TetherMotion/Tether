@@ -38,9 +38,11 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 #include <expected>
 #include <variant>
@@ -508,6 +510,13 @@ public:
     void setInvokeHandler(InvokeHandler cb);
 #endif // TETHER_IO_FUNCTIONS_ENABLED
 
+    /// Resolve a catalog `schemaSlot` to its wire ValueType and fixed size.
+    /// Returns std::nullopt when the slot is unknown or the server did not
+    /// negotiate a schema catalog.  Populated from the V6 schema graph
+    /// retained during the ClientHello/SchemaCommit handshake.
+    std::optional<std::pair<ValueType, uint8_t>>
+    typeForSlot(uint32_t schemaSlot) const;
+
 #if TETHER_IO_STREAMING_ENABLED
     // ---- Streaming ----
 
@@ -798,6 +807,11 @@ private:
 
     /**State consistency for catalog-like members (was the big lock). */
     std::mutex stateMutex_;
+
+    /// schemaSlot → (ValueType, fixed size) learned during schema
+    /// negotiation.  Index order matches the server's SchemaCatalog slot
+    /// order (ServerHello.schemas is emitted in slot order).
+    std::vector<std::pair<ValueType, uint8_t>> schemaSlotInfo_;
     std::atomic<uint64_t> nextRequestId_{1};
     uint64_t schemaEpoch_ = 0;
 #if TETHER_IO_SCHEMA_ENABLED
