@@ -253,3 +253,337 @@ machinery is retained for exactly this generalization. The pulse
 solver's own cold-to-cold requirement is the second lever — a hot
 boundary-value extension of the closed-form pulse family would remove
 the greedy emission path entirely.
+
+## 6. Hot-boundary construction (in progress)
+
+### Evidence that motivates it
+
+Time decomposition of the cold-contract solution on the kissen small
+probe (2293.9 s total): **68.4% of print time is constant-jerk ramping,
+15% snap phases, 16.5% constant-velocity cruise — and 0% acceleration
+plateaus**. The trajectory never reaches sustained acceleration: every
+cold boundary forces a complete jerk ramp-down/ramp-up cycle inside
+each piece. Candidate classification on the same input: 2425 of 2573
+hard candidates are true corner stamps; envelope local minima and
+discontinuities are negligible. The cold-contract cost therefore lives
+at the corner stamps themselves, not at envelope features.
+
+### The contract argument
+
+A corner stamp is a speed **limit**, not a target: crossing slower is
+safe, merely suboptimal — exactly what an interior cap already is. The
+optimal profile touches the ceiling when binding, so cap treatment
+loses nothing. The remaining physical question is whether nonzero
+scalar `(a,j)` may cross a corner. Within the instantaneous-corner
+abstraction used by the whole model family (the velocity vector
+rotates instantaneously; the corner speed limit is the heuristic bound
+on that violation), the rotation consumes no time and interacts with
+tangential acceleration only through finite-time cornering dynamics
+the abstraction does not represent. The tangential axis acceleration
+is bounded by the scalar (a,j) bounds, which already encode axis
+authority along the path. Hot stamp crossings are therefore as sound
+as the corner model itself; the stamp speed limit stays exact and
+non-negotiable.
+
+### Architecture delta
+
+- Every envelope candidate (stamps included) becomes an interior cap:
+  a pointwise velocity ceiling the emission crosses hot with
+  oracle-exact lookahead. Undershoot is legal — the miss check only
+  fires when exceeding.
+- Cold `(a,j)=0` boundaries survive only at dwells and the path
+  endpoints, where rest is physics. The pulse base case still applies
+  to cap-free spans that begin and end cold.
+- Piece segmentation is retained for piece-local dynamic bounds
+  (`am, jm, sm` vary with geometry authority along the path), but
+  boundaries become transparent: no target speed, no coldness, no
+  sweep reduction. The cold-to-cold boundary sweep is bypassed — its
+  feasibility model is the contract being removed.
+- Greedy emission carries the full target list (caps + dwells + end)
+  with exact braking lookahead across piece boundaries.
+
+### Session findings: why marginal-slack greedy cannot finish the job
+
+The first hot implementation (uncommitted) passes the dense-stamp
+cluster regression and the full suite, but fails emission on the
+production probe and must not be committed over the cold baseline.
+The failure analysis produced four durable results:
+
+1. **The maximum-braking extremal is the wrong emission shape for hot
+   caps.** It is the correct *feasibility* oracle (if even max braking
+   violates the cap, the state is doomed), but as a control it arrives
+   at the cap with deeply negative acceleration — it is constructed to
+   reach rest, not to cross a cap. Measured on kissen piece 2: entry
+   state `(v=3.9, a=-428, j=-12)` whose unavoidable acceleration-
+   reversal dip costs ~96 mm/s of velocity against 3.9 available —
+   certain velocity collapse. The correct corner approach reverses
+   acceleration *before* the cap: the time-optimal isolated-corner
+   crossing has its velocity minimum **at** the cap with `a ≈ 0`
+   (dip-at-cap), and chained caps degenerate to ceiling cruise.
+
+2. **Velocity viability is a separate constraint from (a,j)
+   viability.** `SnapBrakingOracle::viableState` covers the accel/jerk
+   kernel only. A hot state is additionally nonviable when
+   `v + bleedDv(a,j) < 0` — the velocity cost of shedding the residual
+   acceleration with maximum recovery effort exceeds the velocity
+   itself. The greedy must never create such states; the urgency gate
+   must fire early enough that braking never needs them.
+
+3. **Knife-edge marginal control oscillates.** Driving the feasibility
+   slack to exactly zero means any truncation or re-dispatch error
+   produces infeasibility downstream; augmenting the violation measure
+   with the viability deficit produced Zeno loops (micro-progress
+   braking/acceleration alternation at `slack ≈ 1e-16`). Greedy
+   urgency oracles that evaluate a *different* control than the one
+   being emitted cannot fix this structurally.
+
+4. **The correct construction is the reverse-time backward pass.**
+   `SnapBrakingOracle::reverseColdBoundaryState(vTerminal, distance)`
+   already propagates backward upstream of a terminal `(vT, 0, 0)`
+   state with reverse-time maximal acceleration and returns forward-
+   sign hot states — exactly the boundary of states that can arrive at
+   a cap with zero acceleration. The hot-cap feasibility question is a
+   state-space comparison against this boundary, not a scalar velocity
+   comparison under forward max braking. Integrating it as the urgency
+   oracle (and ideally as an envelope the forward pass tracks, in the
+   classical TOPP-RA backward-pass/forward-pass structure) is the
+   required next construction.
+
+### Smaller defects fixed in the hot branch (all verified)
+
+- Braking emission was not clamped at piece ends: a brake phase aimed
+  at a downstream cap spanned multiple pieces inside one `emitPiece`
+  call while the piece loop re-emitted the same interval — overlapping
+  arcs. All braking/cruise target `sLimit` assignments now clamp at
+  the piece end; hot state carries across pieces and braking chains
+  correctly.
+- `brakeRun` skipped the shedding excursion when the bisected
+  deceleration level was zero (`aE = 0`), producing zero-progress
+  braking for states whose residual `(a,j)` alone overshoots the cap.
+  The excursion now emits whenever the state is hot.
+- The early-out guard in `brakeRun` ignored positive `(a,j)` energy:
+  with `vT ≥ v` it returned without action although the mechanical
+  energy carried velocity above the cap.
+
+### Status decision
+
+The hot-boundary work stays uncommitted: it regresses the production
+input (`kissen_small` emission fails at the piece-2 viability death
+and silently falls back) against the committed cold baseline which
+solves it end-to-end certified. The backward-pass construction is the
+documented next step; the oracle primitives it needs
+(`reverseColdBoundaryState`, `brakeStateAtDistance`,
+`maxBrake`/`stopDistance`) are committed and tested.
+
+
+## 7. Backward-pass construction (second hot iteration)
+
+### What the first iteration proved does NOT work
+
+Catalogue of failed approaches, so they are not retried:
+
+- **Forward max-braking as the emission control** — arrives at caps
+  with deeply negative acceleration (constructed to reach rest, not to
+  cross), produces velocity-nonviable states and collapse.
+- **Velocity-targeted `brakeRun` alone** — correct landing shape
+  `(vT, -aE, 0)` but the max-braking urgency gate fires at the latest
+  possible moment, so even the shaped brake is forced into deep
+  deceleration levels whose reversal dip kills the velocity.
+- **Viability-augmented urgency** (adding the post-cap bleed dip to
+  the violation measure) — directionally right but evaluates the wrong
+  future control (max braking instead of the shaped arrival), so it
+  either zeno-oscillates at the knife edge (`slack ~ 1e-16`,
+  micro-progress alternating brake/accelerate) or blocks all motion
+  from low speeds.
+- **Any greedy urgency oracle that evaluates a different control than
+  the one being emitted** — the gate/emission mismatch is structural,
+  not a tuning problem.
+
+### The classical structure adapted to snap space
+
+Scalar TOPP-RA: backward pass integrates maximum braking backward from
+each constraint to build the ceiling `v_max(s)`; forward pass
+accelerates maximally and tracks the ceiling. The forward pass never
+needs a feasibility oracle — the ceiling already encodes it.
+
+Snap-space generalization:
+
+- **Backward pass**: propagate `reverseColdBoundaryState`-extremals
+  backward from terminals (path end, dwells `(0,0,0)`, and every cap
+  `(vT, 0, 0)`). At each cap position where the extremal arriving from
+  downstream exceeds the cap velocity, the cap becomes the binding
+  terminal: restart propagation from `(vT, 0, 0)` there. The result is
+  a scalar velocity ceiling field `v_max(s)` plus — along binding
+  segments — the exact extremal `(a, j)` braking shape.
+- Iteration-1 simplifications, documented as such:
+  - backward propagation uses the weakest global `(am, jm, sm)` bounds
+    (conservative: the ceiling is never too high; pieces with stronger
+    authority simply brake earlier than optimal);
+  - the ceiling is sampled on a per-piece/grid basis rather than
+    stored analytically.
+- **Forward pass**: the existing greedy emitter keeps its acceleration
+  dispatch, but urgency is replaced by ceiling contact:
+  - braking is required when the forward state's maximum-braking
+    trajectory would exceed `v_max` anywhere ahead (exact test: the
+    forward max-braking trajectory velocity at distance d vs ceiling
+    at s+d — the forward trajectory dips BELOW the ceiling when
+    feasible);
+  - the emission shape when braking follows the reverse extremal —
+    i.e. the ceiling's own `(a, j)` shape where available, falling
+    back to `brakeRun` shaped braking elsewhere.
+
+### Why this fixes the iteration-1 failures
+
+- The ceiling inherently encodes the acceleration-reversal cost: it is
+  built from terminals at `(vT, 0, 0)`, so every point on it is a
+  state that can arrive with zero acceleration — exactly the dip-at-
+  cap physics.
+- Velocity viability is built in: the reverse extremal never dives
+  velocity below what recovery supports because its terminal is the
+  crossing state itself.
+- No knife-edge urgency: braking begins at ceiling contact, which is a
+  geometric event (position+velocity), not a marginal slack zero.
+- Gate = emission consistency: both are the same extremal family.
+
+### Implementation steps
+
+1. `buildBackwardCeiling(targets, pieces)` — reverse pass producing
+   ceiling samples + binding-segment table.
+2. Replace urgency evaluation in the greedy emitter with the
+   ceiling-contact test.
+3. Emission braking shape follows the ceiling extremal.
+4. Verify: DenseCluster, HugeSnap, full suite, kissen_small end-to-end
+   (target: solved=1, time < 2294s cold baseline).
+
+
+### Backward-pass iteration results (measured, this session)
+
+Built and validated:
+
+- `ReverseExtremalTracer` in the oracle — incremental reverse-time
+  extremal propagation; exact consistency with the one-shot
+  `reverseColdBoundaryState` is pinned by
+  `ReverseExtremalTracerMatchesOneShot`.
+- `buildBackwardCeiling` — single-curve backward pass with resets at
+  binding terminals only (independently propagating from non-binding
+  caps would wrongly tighten the upstream ceiling — the distinction
+  matters). Conservative cell-minimum sampling at 0.2 mm.
+- Ceiling-contact urgency inside `urgent()`: the forward max-braking
+  trajectory of the candidate state is compared against the ceiling at
+  24 geometric samples. Correct in principle: the ceiling IS the
+  max-braking profile ending cold at the terminal, so the comparison
+  reads exactly zero at ceiling contact — the classical structure.
+
+Measured progress on `kissen_small`: the emission stall moved from
+piece 2 (iteration 1) to the end of piece 1 (165 mm of correct
+cruise+brake behavior) — the ceiling and urgency are doing their job.
+
+### What does NOT work — round two
+
+- **Weakest-global-bounds propagation** — a single low-authority
+  (steep) piece anywhere on the path caps `gAm` at ~53 mm/s² where
+  typical pieces have ~400, making the ceiling descend hundreds of
+  millimetres too early everywhere. Fixed by per-terminal bounds
+  (bounds of the piece containing the terminal) — ceiling values then
+  match the `v² ≈ vT² + 2a·d` scale. Remaining approximation:
+  piece crossings within the braking window.
+- **Velocity-targeted `brakeRun` as the hot emission** — commits to
+  the final target speed immediately: braked from 100 to 2 mm/s in
+  30 mm for a cap 194 mm away, arriving with `a ≈ -432` — velocity
+  collapse. The ceiling descent is a *profile to track*, not a target
+  speed to reach.
+- **Cold-arrival braking (`brakeRun(cold=true)`) for hot caps** —
+  correct shape for isolated corners, but physically impossible in
+  dense stamp clusters: the bleed distance exceeds the millimetre
+  gaps. Dense caps require genuine hot crossings with nonzero jerk —
+  this is exactly the degree of freedom the cold contract gave up.
+
+### The remaining construction (concrete)
+
+The forward pass must **track the ceiling profile**, not brake toward
+target speeds:
+
+1. The ceiling extremal is itself the correct braking shape —
+  reverse-time maximal acceleration replayed forward. The forward
+  replay is maximum braking truncated at the moment the state arrives
+  at `(vT, a≈0)`: brake hard first, then recover acceleration into the
+  cap — the dip-at-cap profile, with velocity viability built in by
+  construction.
+2. Implementation sketch: at ceiling contact, emit the oracle's
+  `maxBrake` phase sequence but truncated at the reverse-computed
+  arrival time for the binding terminal (not at rest); between contact
+  and terminal the state follows the ceiling by construction.
+3. In dense clusters the ceiling is nearly flat at the crawl speed —
+  ceiling-tracking degenerates to ceiling-cruise, no deep braking is
+  ever committed. This is the case iteration-1 velocity-targeted
+  braking could never represent.
+4. Open design point: the exact truncation condition — arrival
+  `(a=0, j free)` vs `(a=0, j=0)` — bounds the recoverable corner
+  speedup and should be chosen by measuring both variants against the
+  cold-contract baseline on the dense-cluster benchmark.
+
+
+### Dense-crawl Zeno loop (diagnosed failure mode, DenseStampCluster piece 272)
+
+State `(v=27.775, a=0, j=0)` — cold, essentially AT the cap speed
+(27.84) — 0.015 mm before the end of a 0.078 mm micro piece. Correct
+action: trivial cruise through. Observed: the dispatcher selects
+`accel` every iteration, but the emitted acceleration pulse produces
+zero forward progress (`sAcc` never advances) — an infinite
+zero-progress loop. Mechanism hypothesis: the accel pulse from a state
+already at the cap speed immediately exceeds the next hot cap, the
+hot-cap-aware pulse certification rejects the emission entirely
+(rather than truncating at the cap), and the dispatcher retries the
+same dispatch forever. Two invariant violations compound here:
+
+1. the dispatcher has no "accel would violate the nearest cap ⇒
+   cruise instead" fallthrough — the urgency (`u0=6.2` positive from
+   the ceiling-contact test) is high, yet neither accel nor cruise is
+   emitted;
+2. pulse rejection is binary — no partial emission up to the
+   constraint boundary, which is the classical forward-pass behavior
+   (integrate until the constraint, then track it).
+
+This is the same structural lesson as the marginal-slack finding:
+every layer of the forward pass must degrade to *constraint tracking*,
+never to binary accept/reject. The ceiling-tracking redesign above is
+the unified answer: emission integrates along the ceiling, and cap
+contact is a tracking mode, not a rejection event.
+
+
+### Envelope interaction findings (measured, HugeSnapLimitRecoversJerkOptimal)
+
+- Hot crossings can carry velocity that is legal in one piece into a
+  neighbour whose envelope is lower. Every emission from the
+  violating state is then correctly rejected as infeasible — the
+  dispatcher oscillates instantaneous jerk flips with exactly zero
+  distance progress (a jerk-space Zeno loop), because no legal
+  control exists at all. Lesson: the backward ceiling must know the
+  continuous envelope, not only point caps at split positions —
+  envelope drops that are not local minima generate no stamp
+  candidates and were invisible to the backward pass.
+- Implemented fix: the ceiling is clamped pointwise at the continuous
+  envelope after construction. No backward propagation of the clamp
+  is needed — the urgency test simulates the forward max-braking
+  trajectory, so the envelope constraint is felt exactly one braking
+  distance upstream, the same semantics the extremal ceiling has by
+  construction.
+- Zero-distance-progress detection: cap-rejected pulses can consume
+  phase time while producing denormal distance, so the stall counter
+  (keyed on `used <= 0`) never fires and the loop spins to the 4096
+  guard. The emission loop now detects iterations without position
+  progress and degrades cold states to constant-velocity cruise —
+  constraint tracking instead of binary pulse rejection. This fixed
+  the dense-cluster micro-piece stall (pieces cruising at cap speed).
+
+### Status of the iteration (honest)
+
+Ceiling construction, per-terminal bounds, ceiling-contact urgency,
+envelope clamp and cruise degradation are in place; DenseCluster and
+the core scenarios pass again. The remaining failure — both in
+`HugeSnapLimitRecoversJerkOptimal` and on production input — is one
+single mechanism: the velocity-targeted braking emission dives the
+velocity into the nonviable region (deep negative acceleration at low
+speed) whenever the braking target is far below the cruise speed. The
+fix is the ceiling-tracking emission described above; nothing else in
+the gate/urgency/ceiling stack is implicated by the current evidence.

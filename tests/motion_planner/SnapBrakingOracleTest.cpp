@@ -362,3 +362,65 @@ TEST(SnapBrakingOracle, BrakeStateAtDistanceStopsBeforeHorizon) {
     EXPECT_DOUBLE_EQ(q.v, 0.0);
     EXPECT_NEAR(q.distance, ex.stopDistance, 1e-12 * (1.0 + ex.stopDistance));
 }
+
+TEST(SnapBrakingOracle, SharedExtremalDistanceQueriesMatchOneShot) {
+    // The ceiling-contact check samples many distances along one unchanged
+    // extremal through the shared-extremal overload. That fast path must be
+    // a pure reuse optimization: every result identical to recomputing the
+    // one-shot query independently.
+    auto o = oracle();
+    const double cases[][3] = {
+        {42.0, 80.0, 900.0},
+        {12.0, 20.0, 300.0},
+        {80.0, 0.0, 0.0},
+    };
+    for (const auto& c : cases) {
+        auto ex = o.maxBrake(c[0], c[1], c[2]);
+        ASSERT_TRUE(ex.valid);
+        for (const double f : {0.05, 0.3, 0.5, 0.87, 1.2}) {
+            const double x = f * ex.stopDistance;
+            const auto shared = o.brakeStateAtDistance(
+                c[0], c[1], c[2], x, ex);
+            const auto independent = o.brakeStateAtDistance(
+                c[0], c[1], c[2], x);
+            EXPECT_DOUBLE_EQ(shared.v, independent.v);
+            EXPECT_DOUBLE_EQ(shared.a, independent.a);
+            EXPECT_DOUBLE_EQ(shared.j, independent.j);
+            EXPECT_DOUBLE_EQ(shared.distance, independent.distance);
+            EXPECT_EQ(shared.stopped, independent.stopped);
+            EXPECT_EQ(shared.viableEntry, independent.viableEntry);
+        }
+    }
+}
+
+TEST(SnapBrakingOracle, ReverseExtremalTracerMatchesOneShot) {
+    // The incremental tracer must reproduce the one-shot
+    // reverseColdBoundaryState exactly at arbitrary upstream distances:
+    // same phase sequence, same closed forms, evaluated parametrically.
+    auto o = oracle();
+    SnapBrakingOracle::ReverseExtremalTracer tr(8.0, kAm, kJm, kSm);
+    for (const double xTarget : {0.5, 2.0, 5.0, 12.0, 30.0, 80.0}) {
+        auto rb = o.reverseColdBoundaryState(8.0, xTarget);
+        // Find the reverse time covering xTarget by bisection on x(t).
+        double lo = 0.0, hi = 1.0;
+        double u, A, J, x;
+        tr.eval(hi, u, A, J, x);
+        while (x < xTarget) {
+            hi *= 2.0;
+            tr.eval(hi, u, A, J, x);
+            ASSERT_LT(hi, 1e6);
+        }
+        for (int k = 0; k < 100; ++k) {
+            const double mid = 0.5 * (lo + hi);
+            tr.eval(mid, u, A, J, x);
+            if (x < xTarget) lo = mid; else hi = mid;
+        }
+        const double tmid = 0.5 * (lo + hi);
+        tr.eval(tmid, u, A, J, x);
+        EXPECT_NEAR(u, rb.v, 1e-7 * (1.0 + rb.v)) << "x=" << xTarget;
+        EXPECT_NEAR(-A, rb.a, 1e-7 * (1.0 + std::abs(rb.a)))
+            << "x=" << xTarget;
+        EXPECT_NEAR(J, rb.j, 1e-7 * (1.0 + std::abs(rb.j)))
+            << "x=" << xTarget;
+    }
+}

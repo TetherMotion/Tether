@@ -196,9 +196,9 @@ cmake --build build --target tether_klipper_tests -j8
 cmake --build build --target tether_motion_planner_integration_tests \
     tether_motion_planner_analytical_extrusion_tests \
     tether_motion_geometry_tests tether_gcode_interpolation_tests -j8
-./build/bin/tests/tether_motion_planner_integration_tests   # 352 tests, ~9s
+./build/bin/tests/tether_motion_planner_integration_tests   # 438 tests, ~95s
 ./build/bin/tests/tether_motion_planner_analytical_extrusion_tests
-./build/bin/tests/tether_motion_geometry_tests              # 58 tests
+./build/bin/tests/tether_motion_geometry_tests              # 139 tests
 ./build/bin/tests/tether_gcode_interpolation_tests          # 201 tests
 ```
 
@@ -268,11 +268,26 @@ corner velocities + dwell points) →
   the production default.
 
 - **Solver model**: one scalar `(V, A, J, snap)` bound per piece via
-  `globalBounds()` over the *certified* envelope's candidate set, then
-  one accel/decel pulse per piece (`optimizePulsePlan`). The fine-grid
-  TOPP-RA machinery (forward pass / snapspace) is retained under
-  `#if 0` but inactive — the pulse staircase approximates the true
-  continuous optimal envelope, it does not reach it.
+  `globalBounds()` over the *certified* envelope's candidate set. Pure
+  time-optimal weights first run `solveSplitTopra`: exact split positions
+  from the certified envelope, a reverse-extremal backward ceiling, then
+  hot-state snap-space emission whose arcs are pointwise envelope-certified.
+  `timeOptimalExactSolve()` distinguishes that construction from the
+  weighted level-set/pulse fallback. Dynamic bounds are positional:
+  `(v,a,j)` stay continuous across piece boundaries, crossing states are
+  audited against the entered piece's raw bounds, and measurement spans
+  use weakest-over-crossed-range raw authority (a conservative inner
+  approximation, not hybrid piecewise optimality). Cold terminal braking
+  is fitted once as a boundary-value problem and replayed across piece
+  boundaries (`CommittedColdBrake`); truncating the final snap recovery is
+  invalid even when its spatial extent is below solver epsilon. Hot-target
+  coherence-arc measurements are memoized only by exact solver inputs
+  (candidate state, position, cap and authority); do not replace the scan
+  with velocity-only cap dominance/skyline pruning — that measured slower,
+  not faster, motion because it ignores hot `(a,j)` carry. See
+  `docs/motion/SnapspaceRewriteEvaluation.md` §8 for the full design
+  contract, debug channels, solver-cost rules, and known conservative
+  approximations.
 - **Certified envelope** (`analytical/ExactEnvelope.hpp`): per piece,
   `bezierDecompose()` gives exact Bernstein spans; the velocity terms
   (`√(a_c/κ)`, `vmax_i/|T_i|`, feeds) become polynomial/rational
@@ -456,6 +471,12 @@ corner velocities + dwell points) →
   (PieceCtx trim + intervalBound) stays sequential: `trim` mutates the
   shared original pieces' lazy caches, so parallelizing it needs a
   cache warm-up pass first. Byte-identical output verified.
+- **Snap-space regression pins**:
+  `PlannerScenarios_Toppra.MixedAuthorityTailExactSolve` covers the
+  positional-authority handoff on the compressed densebench tail;
+  `DenseStampClusterExactSolve` covers terminal commitment through dense
+  micro-pieces; `SnapBrakingOracle.ReverseExtremalTracerMatchesOneShot`
+  pins the reverse terminal manifold used by the ceiling.
 - **Regression pins** (silent quality collapses the WSS-validity
   checks missed): `RoundedSquareGCodeTest` asserts dense feed-stepped
   paths produce many arcs and maxV stays off the ~4 mm/s global-min

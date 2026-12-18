@@ -372,6 +372,23 @@ public:
         if (distance <= 0.0 || v0 <= 0.0) return out;
 
         const BrakeExtremal ex = maxBrake(v0, a0, j0);
+        return brakeStateAtDistance(v0, a0, j0, distance, ex);
+    }
+
+    /**
+     * Distance query with a caller-supplied extremal for the same entry
+     * state. Dense ceiling-contact checks sample many distances along one
+     * unchanged extremal; recomputing its phase sequence for every sample
+     * is pure overhead. The distance inversion itself is unchanged.
+     */
+    BrakeDistanceState brakeStateAtDistance(double v0, double a0, double j0,
+                                            double distance,
+                                            const BrakeExtremal& ex) const {
+        BrakeDistanceState out;
+        out.v = v0; out.a = a0; out.j = j0;
+        out.viableEntry = viableState(a0, j0, am_, jm_, sm_);
+        if (distance <= 0.0 || v0 <= 0.0) return out;
+
         if (!std::isfinite(ex.stopDistance) || ex.phases.empty()) {
             out.stopped = v0 <= 0.0;
             return out;
@@ -534,6 +551,76 @@ public:
         out.viable = viableState(out.a, out.j, am_, jm_, sm_);
         return out;
     }
+
+    /**
+     * Incremental tracer for the reverse-time boundary extremal: the
+     * same phase sequence reverseColdBoundaryState integrates in one
+     * shot (snap spin-up, optional jerk-capped singular hold, snap
+     * spin-down, unbounded acceleration plateau), but evaluated
+     * parametrically in reverse time so a backward pass can sample the
+     * extremal at arbitrary upstream distances. Reverse-time sign
+     * convention: u is velocity, A reverse acceleration (positive —
+     * forward braking), J reverse jerk. Forward signs are
+     * (v = u, a = -A, j = +J).
+     */
+    class ReverseExtremalTracer {
+    public:
+        ReverseExtremalTracer(double vTerminal, double amax,
+                              double jmax, double smax)
+            : u_(vTerminal), am_(amax), jm_(jmax), sm_(smax) {
+            const double jSwitch = std::sqrt(smax * amax);
+            capped_ = jSwitch > jmax;
+            tauUp_ = (capped_ ? jmax : jSwitch) / smax;
+        }
+
+        /** Reverse-time state (u, A, J) and distance x at time t. */
+        void eval(double t, double& u, double& A, double& J,
+                  double& x) const {
+            u = u_; A = 0.0; J = 0.0; x = 0.0;
+            double rem = t;
+            // Phase 1: snap +sm spin-up.
+            {
+                const double dt = std::min(rem, tauUp_);
+                x += dsSnap(u, A, J, sm_, dt);
+                propSnap(u, A, J, sm_, dt);
+                rem -= dt;
+                if (rem <= 0.0) return;
+            }
+            // Phase 2 (jerk-capped only): singular hold on the jerk
+            // limit until A reaches the switching curve.
+            if (capped_ && J > 0.0) {
+                const double aCurve = am_ - jm_ * jm_ / (2.0 * sm_);
+                const double tauHold =
+                    std::max(0.0, (aCurve - A) / J);
+                const double dt = std::min(rem, tauHold);
+                x += dsSing(u, A, J, dt);
+                propSing(u, A, J, dt);
+                rem -= dt;
+                if (rem <= 0.0) return;
+                if (dt < tauHold) return;
+            }
+            // Phase 3: snap -sm spin-down to J = 0.
+            if (J > 0.0) {
+                const double tauDown = J / sm_;
+                const double dt = std::min(rem, tauDown);
+                x += dsSnap(u, A, J, -sm_, dt);
+                propSnap(u, A, J, -sm_, dt);
+                rem -= dt;
+                if (rem <= 0.0) return;
+            }
+            // Phase 4: unbounded singular plateau (J = 0, A const).
+            if (rem > 0.0) {
+                x += dsSing(u, A, J, rem);
+                propSing(u, A, J, rem);
+            }
+        }
+
+    private:
+        double u_;
+        double am_, jm_, sm_;
+        double tauUp_ = 0.0;
+        bool capped_ = false;
+    };
 
     /** Exact stopping distance from a hot state. */
     double stopDistance(double v, double a, double j) const {

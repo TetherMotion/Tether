@@ -2157,3 +2157,83 @@ TEST(PlannerScenarios_Toppra, DenseStampClusterExactSolve) {
     // Feed cap is 150 mm/s (F9000): must never be exceeded.
     EXPECT_LE(maxV, 150.0 * 1.02 + 0.5);
 }
+
+
+// Mixed piecewise authority is positional state, not a per-piece scalar
+// reset. This compact reproduction of the densebench tail compresses a
+// tessellated radius-20 mm loop into long curved pieces whose geometric
+// jerk authority alternates between the full 1000 mm/s^3 and ~20 mm/s^3.
+// The straight entry piece can therefore carry a state shaped under high
+// authority directly toward low-authority terminal pieces. Regression pins:
+//  1. downstream authority must shape the approach before the crossing,
+//  2. the committed cold terminal brake may span several pieces but must
+//     replay coherently instead of being re-solved into a jerk ratchet,
+//  3. the final snap recovery belongs to the boundary contract even when
+//     its positional extent is far below the solver distance epsilon —
+//     omitting it leaves the terminal state hot (the densebench failure).
+TEST(PlannerScenarios_Toppra, MixedAuthorityTailExactSolve) {
+    KinematicLimits<3, double> L;
+    L.path.maxPathVelocity = 200.0;
+    L.path.maxPathAcceleration = 3000.0;
+    L.path.maxPathJerk = 1000.0;
+    L.path.maxPathSnap = 50000.0;
+    L.path.maxCentripetalAcceleration = 500.0;
+    L.path.jerkLimitEnabled = true;
+    L.path.snapLimitEnabled = true;
+    for (int ax = 0; ax < 3; ++ax) {
+        L.axis.maxVelocity[ax] = 200.0;
+        L.axis.maxAcceleration[ax] = 3000.0;
+        L.axis.maxJerk[ax] = 1000.0;
+    }
+    L.axis.jerkLimitEnabled = true;
+
+    constexpr double approach = 50.0;
+    constexpr double radius = 20.0;
+    constexpr int nseg = 200;
+    std::ostringstream os;
+    os << header() << "M83\nG0 X0 Y0 F18000\n";
+    os << "G1 X" << approach << " Y0 E0.5 F12000\n";
+    const double cx = approach + radius;
+    for (int i = 1; i <= nseg; ++i) {
+        const double th = M_PI + 2.0 * M_PI * i / nseg;
+        os << "G1 X" << cx + radius * std::cos(th)
+           << " Y" << radius * std::sin(th) << " E0.002 F12000\n";
+    }
+
+    tether::motion::SegmentRecompressOptions rcOpts;
+    rcOpts.enabled = true;
+    rcOpts.tolerance = 0.02;
+    auto r = buildPathFromGcode(os.str(), L, 0.05, &rcOpts);
+    ASSERT_TRUE(r.failedAt.empty()) << r.failedAt;
+    ASSERT_LE(r.numNurbsPieces, 5u)
+        << "the regression needs long recompressed authority spans";
+
+    mpa::ParetoTimeEnergyOptimalVelocityPlanner<3, double> planner(L, {});
+    auto profile = planner.computeProfile(r.path, 200.0, 0.0, 0.0, 4000);
+    ASSERT_NE(profile, nullptr)
+        << "planner failed entirely: " << planner.failureReason();
+    EXPECT_TRUE(planner.timeOptimalExactSolve())
+        << "mixed-authority emission fell back instead of solving exactly";
+
+    const auto& wss = planner.weightedSource();
+    ASSERT_NE(wss, nullptr);
+    ASSERT_FALSE(wss->arcs().empty());
+    const double T = wss->totalTime();
+    ASSERT_GT(T, 0.0);
+    double prevS = -1e-9;
+    for (int i = 0; i <= 2000; ++i) {
+        const double s = wss->arcLength(T * i / 2000.0);
+        ASSERT_TRUE(std::isfinite(s));
+        EXPECT_GE(s, prevS - 1e-6) << "backward at step " << i;
+        prevS = s;
+    }
+    EXPECT_NEAR(wss->arcLength(T), r.pathLength, 1e-3);
+    EXPECT_NEAR(wss->pathVelocity(0.0), 0.0, 1e-6);
+    EXPECT_NEAR(wss->pathVelocity(T), 0.0, 1e-6);
+
+    const auto& tail = wss->arcs().back();
+    EXPECT_NEAR(tail.v1, 0.0, 1e-6);
+    EXPECT_NEAR(tail.a1, 0.0, 1e-4);
+    EXPECT_NEAR(tail.j1, 0.0, 1e-3)
+        << "terminal control tail omitted: endpoint jerk is still hot";
+}

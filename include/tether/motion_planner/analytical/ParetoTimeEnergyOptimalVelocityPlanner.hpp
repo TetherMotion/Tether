@@ -80,8 +80,10 @@
 #include "../PathAdapter.hpp"
 
 #include <algorithm>
+#include <numeric>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -5493,14 +5495,15 @@ public:
         // Time-optimal construction (snap-space TOPP-RA equivalent).
         //
         // Constraint points sit at every certified envelope candidate,
-        // so each piece carries a single monotone envelope term. Boundary
-        // speeds come from the classic backward/forward reachable sweep —
-        // inverting the snap-limited transition distance at each
-        // constraint point — and each piece's pulse peak is verified
-        // pointwise against the envelope instead of capped at the
-        // interval minimum. No interval-min collapse, no dense sampling:
-        // the only envelope evaluations are at candidate positions and
-        // at pulse-arc extrema, plus bisection root-finding.
+        // so each piece carries a single monotone envelope term. Ordinary
+        // split positions are transparent hot crossings; dwells and path
+        // endpoints are the only cold boundary contracts. Far-terminal
+        // velocity constraints are represented by the backward reverse-
+        // extremal ceiling, while local full-state braking decisions use
+        // the exact hot-state target scan. Uncapped pieces use the exact
+        // cold-to-cold pulse; cap-shaped pieces use closed-form snap-space
+        // emission. Every emitted arc is verified pointwise against the
+        // envelope — no interval-min collapse and no dense grid solve.
         Evaluator envEvaluator(limits_, feedRate);
         const auto envAt = [&](double sGlobal) -> double {
             const double s = std::clamp(
@@ -5525,6 +5528,8 @@ public:
         // not physical constraint violations.
         constexpr double kSolverEpsS = 1e-5;
 
+        uint64_t firstEnvViolationCalls = 0;
+
         // Certified adaptive scan of g(τ) = v(τ) − env(s0 + ds(τ)) over
         // τ∈[0,dur]: returns the first τ where the envelope constraint
         // cannot be certified — a point evaluation below the envelope,
@@ -5540,6 +5545,7 @@ public:
         const auto firstEnvViolation =
             [&](double s0, double dur, const auto& vAtF,
                 const auto& dsAtF, const auto& jAtF) -> double {
+            ++firstEnvViolationCalls;
             const double infD =
                 std::numeric_limits<double>::infinity();
             if (!(dur > 0.0)) return infD;
@@ -5563,11 +5569,17 @@ public:
                 return 0.5 * (lo + hi);
             };
             // τ-positions of env breakpoints inside the arc's s-span.
+            // The certified candidate list is sorted; every emission phase
+            // queries it, so this must be a binary search rather than an
+            // O(number of path candidates) scan per arc.
             std::vector<double> tBps;
-            for (const auto& c : envRes.candidates) {
-                if (c.s <= s0 + 1e-9) continue;
-                if (c.s >= sEnd - 1e-9) break;
-                const double tb = tauInArc(c.s - s0);
+            auto cIt = std::lower_bound(
+                envRes.candidates.begin(), envRes.candidates.end(),
+                s0 + 1e-9,
+                [](const auto& c, double value) { return c.s < value; });
+            for (; cIt != envRes.candidates.end() &&
+                   cIt->s < sEnd - 1e-9; ++cIt) {
+                const double tb = tauInArc(cIt->s - s0);
                 if (std::isfinite(tb) && tb > 1e-12 &&
                     tb < dur - 1e-12)
                     tBps.push_back(tb);
@@ -5724,6 +5736,17 @@ public:
             return true;
         };
 
+        // Opt-in snap-space diagnostics. `TETHER_DEBUG_TOPRA` prints
+        // high-level solve statistics and failure reasons. Select one
+        // emission piece with `TETHER_DEBUG_TOPRA_PIECE=<index>` (-1 for
+        // all); `TETHER_DEBUG_TOPRA_PHASE` then adds piece entry/exit and
+        // every emitted phase. `TETHER_DEBUG_TOPRA_BRAKE` enables the
+        // braking-oracle internals, `TETHER_DEBUG_TOPRA_SCAN` the target
+        // scan, and `TETHER_DEBUG_TOPRA_UDEBUG` the urgency decomposition.
+        // `TETHER_DEBUG_TOPRA_BOUNDS` and `..._CEILDUMP=<s>` inspect the
+        // positional authority and backward-ceiling tables;
+        // `TETHER_DEBUG_TOPRA_TIMING` reports phase timings and operation
+        // counts. None of these channels affects the control construction.
         // Solve split pieces with the TOPP-RA sweep + envelope-verified
         // peaks. Same PieceCtx setup as solveSplit; different boundary
         // and per-piece phases.
@@ -5733,6 +5756,103 @@ public:
             std::vector<typename WSS::Arc> tmpArcs;
             double tmpCost = 0.0;
             double tmpAStar = 0.0;
+
+            // Debug channel lookup is cached once per solve: these checks
+            // sit inside the emission and bisection loops, where repeated
+            // getenv() calls are measurable on dense production paths.
+            const bool dbgTopra =
+                std::getenv("TETHER_DEBUG_TOPRA") != nullptr;
+            const bool dbgTopraB =
+                std::getenv("TETHER_DEBUG_TOPRA_B") != nullptr;
+            const bool dbgTopraBounds =
+                std::getenv("TETHER_DEBUG_TOPRA_BOUNDS") != nullptr;
+            const bool dbgTopraBrake =
+                std::getenv("TETHER_DEBUG_TOPRA_BRAKE") != nullptr;
+            const char* dbgTopraCeilDump =
+                std::getenv("TETHER_DEBUG_TOPRA_CEILDUMP");
+            const bool dbgTopraPhase =
+                std::getenv("TETHER_DEBUG_TOPRA_PHASE") != nullptr;
+            const char* dbgTopraPieceSel =
+                std::getenv("TETHER_DEBUG_TOPRA_PIECE");
+            const bool dbgTopraScan =
+                std::getenv("TETHER_DEBUG_TOPRA_SCAN") != nullptr;
+            const bool dbgTopraUdebug =
+                std::getenv("TETHER_DEBUG_TOPRA_UDEBUG") != nullptr;
+            const bool dbgTopraTiming =
+                std::getenv("TETHER_DEBUG_TOPRA_TIMING") != nullptr;
+            struct TopraTiming {
+                using Clock = std::chrono::steady_clock;
+                bool enabled;
+                Clock::time_point start;
+                Clock::time_point last;
+                double thinningMs = 0.0;
+                double pieceSetupMs = 0.0;
+                double ceilingMs = 0.0;
+                double prepareMs = 0.0;
+                double emissionMs = 0.0;
+                bool emissionOpen = false;
+                uint64_t emissionIterations = 0;
+                uint64_t urgentEvals = 0;
+                uint64_t targetViolations = 0;
+                uint64_t hotArcDistCalls = 0;
+                uint64_t hotArcSolves = 0;
+                uint64_t evalHotArcCalls = 0;
+                uint64_t bleedCeilViolCalls = 0;
+                uint64_t bleedAuthorityPasses = 0;
+                uint64_t brakeStateSamples = 0;
+                uint64_t emittedArcs = 0;
+                const uint64_t& firstEnvViolationCalls;
+                explicit TopraTiming(bool en, const uint64_t& envCalls)
+                    : enabled(en), start(Clock::now()), last(start),
+                      firstEnvViolationCalls(envCalls) {}
+                void mark(double& dst) {
+                    if (!enabled) return;
+                    const auto now = Clock::now();
+                    dst += std::chrono::duration<double, std::milli>(
+                        now - last).count();
+                    last = now;
+                }
+                ~TopraTiming() {
+                    if (!enabled) return;
+                    const auto now = Clock::now();
+                    if (emissionOpen) {
+                        // A failed emission returns before the normal closing
+                        // mark. Attribute the open interval anyway; otherwise
+                        // precisely the failure cases the timing channel is
+                        // meant to diagnose are reported as unaccounted time.
+                        emissionMs += std::chrono::duration<double, std::milli>(
+                            now - last).count();
+                        emissionOpen = false;
+                    }
+                    const double totalMs =
+                        std::chrono::duration<double, std::milli>(
+                            now - start).count();
+                    const double accounted = thinningMs + pieceSetupMs +
+                        ceilingMs + prepareMs + emissionMs;
+                    std::fprintf(stderr,
+                        "[TOPRA timing] total=%.1fms thinning=%.1fms "
+                        "pieceSetup=%.1fms ceiling=%.1fms prepare=%.1fms "
+                        "emission=%.1fms other=%.1fms\n",
+                        totalMs, thinningMs, pieceSetupMs, ceilingMs,
+                        prepareMs, emissionMs, totalMs - accounted);
+                    std::fprintf(stderr,
+                        "[TOPRA counts] iter=%llu urgent=%llu tgtViol=%llu "
+                        "hotArcDist=%llu hotArcSolve=%llu evalHotArc=%llu "
+                        "bleedViol=%llu bleedPass=%llu brakeSamples=%llu "
+                        "envScan=%llu arcs=%llu\n",
+                        (unsigned long long)emissionIterations,
+                        (unsigned long long)urgentEvals,
+                        (unsigned long long)targetViolations,
+                        (unsigned long long)hotArcDistCalls,
+                        (unsigned long long)hotArcSolves,
+                        (unsigned long long)evalHotArcCalls,
+                        (unsigned long long)bleedCeilViolCalls,
+                        (unsigned long long)bleedAuthorityPasses,
+                        (unsigned long long)brakeStateSamples,
+                        (unsigned long long)firstEnvViolationCalls,
+                        (unsigned long long)emittedArcs);
+                }
+            } topraTiming(dbgTopraTiming, firstEnvViolationCalls);
 
             // Candidate thinning: cold (a=j=0) boundary transitions over
             // candidate-dense stretches are reachable only at speeds far
@@ -5771,6 +5891,39 @@ public:
                 caps.push_back(std::move(cur));
             }
             const std::vector<PathSplit>& splits = msp;
+            if (dbgTopra) {
+                size_t nStamp = 0, nDwell = 0, nSoft = 0, nCaps = 0;
+                for (const auto& sp2 : splits) {
+                    if (sp2.isDwell) ++nDwell;
+                    else if (sp2.isStamp) ++nStamp;
+                    else ++nSoft;
+                }
+                for (const auto& c2 : caps) nCaps += c2.size();
+                // Piece-length quantiles.
+                std::vector<double> lens;
+                for (size_t q = 0; q < splits.size(); ++q) {
+                    const double s0 = q == 0 ? 0.0 : splits[q - 1].s;
+                    lens.push_back(splits[q].s - s0);
+                }
+                lens.push_back(static_cast<double>(pathLength) -
+                    (splits.empty() ? 0.0 : splits.back().s));
+                std::sort(lens.begin(), lens.end());
+                const auto qtile = [&](double f) {
+                    return lens.empty() ? 0.0 :
+                        lens[std::min(lens.size() - 1,
+                            static_cast<size_t>(f * lens.size()))];
+                };
+                std::fprintf(stderr,
+                    "[TOPRA splitstats] splits=%zu stamp=%zu dwell=%zu "
+                    "soft=%zu caps=%zu | piece len mm: p10=%.3f p50=%.3f "
+                    "p90=%.3f mean=%.3f\n",
+                    splits.size(), nStamp, nDwell, nSoft, nCaps,
+                    qtile(0.1), qtile(0.5), qtile(0.9),
+                    lens.empty() ? 0.0 :
+                        std::accumulate(lens.begin(), lens.end(), 0.0) /
+                            lens.size());
+            }
+            topraTiming.mark(topraTiming.thinningMs);
 
             const auto& originalPath = pathCopy->inner();
             struct PieceCtx {
@@ -5828,6 +5981,8 @@ public:
                 pc.solver->intervalBound(pc.cacheSize);
             }
 
+            topraTiming.mark(topraTiming.pieceSetupMs);
+
             // Boundary speeds B[0..nsp+1] (split points + endpoints).
             const int nsp = static_cast<int>(splits.size());
             std::vector<double> B(nsp + 2);
@@ -5846,17 +6001,16 @@ public:
                 // the tangential landing room to converge underneath it.
                 // Cost is negligible: worst-case time inflation is the
                 // same 1e-4 relative on pieces that ride the envelope.
-                if (B[j + 1] > 0.0)
+                if (B[j + 1] > 0.0 && splits[j].isDwell)
                     B[j + 1] *= (1.0 - 1e-4);
             }
 
             // ---- Hot-state emission machinery --------------------------
-            // Piece boundary states are cold in this construction. Inside
-            // a piece the emitters below propagate the full hot (v,a,j)
-            // state and simulate the bang-bang snap phases directly (no
-            // grid, no fixed step — adaptive root-finds only). Interior
-            // caps may be crossed hot; the cold contraction is imposed
-            // only at piece boundaries.
+            // The emitters below propagate the full hot (v,a,j) state and
+            // simulate the bang-bang snap phases directly (no grid, no
+            // fixed step — adaptive root-finds only). Interior caps and
+            // ordinary split positions may be crossed hot; cold state is a
+            // physical contract only at dwells and the path endpoints.
 
             struct HotSt { double v, a, j; };
 
@@ -5920,8 +6074,7 @@ public:
             // ends the excursion early.
             const auto driveExc =
                 [&](HotSt& tp, double aT, double jm, double sm,
-                    const std::function<double(double, double, bool,
-                                               double)>& step) {
+                    auto&& step) {
                 bool ok = true;
                 auto go = [&](double sigma, double jh, bool isSnap,
                               double dur) {
@@ -5992,7 +6145,8 @@ public:
                     double jm, double sm,
                     const std::function<double(double, double, bool,
                                                double)>& emit,
-                    double aEOverride = -1.0)
+                    double aEOverride = -1.0,
+                    double* aEOut = nullptr)
                     -> std::pair<double, HotSt> {
                 double s = 0.0;
                 bool stop = false;
@@ -6062,13 +6216,15 @@ public:
                 // on the reserve (zero hold).
                 double aE = am;
                 const double dvNeed = st.v - vT;
-                // Non-cold targets below vT need nothing. Cold
-                // targets with a hot (a,j) still need the shedding
-                // excursion — it raises v past vT before the tail
-                // lands (vT, a≈0).
-                if (dvNeed <= 0.0 &&
-                    (!cold || (std::abs(st.a) < 1e-9 &&
-                               std::abs(st.j) < 1e-9)))
+                // Below the target nothing is needed only for a cold
+                // state. A hot (a,j) still needs the shedding excursion
+                // even when v0 < vT: positive residual energy carries
+                // velocity up past the target before it can decay —
+                // for hot caps exactly the case slack-0 braking exists
+                // for. The excursion raises v onto/through the peak and
+                // the bisected decel level lands it back on vT.
+                if (dvNeed <= 0.0 && std::abs(st.a) < 1e-9 &&
+                    std::abs(st.j) < 1e-9)
                     return {0.0, st};
                 if (excMargin(am) < 0.0) {
                     if (excMargin(0.0) <= 0.0) {
@@ -6087,7 +6243,19 @@ public:
                 }
                 if (aEOverride >= 0.0)
                     aE = std::clamp(aEOverride, 0.0, am);
-                if (aE > 1e-9)
+                if (aEOut) *aEOut = aE;
+                if (dbgTopraBrake)
+                    std::fprintf(stderr,
+                        "      brakeRun aE=%.8g v0=%.8g a0=%.8g j0=%.8g "
+                        "vT=%.8g cold=%d dvNeed=%.8g\n",
+                        aE, st.v, st.a, st.j, vT, (int)cold, dvNeed);
+                // The excursion runs even at aE = 0: its target is then
+                // aT = 0 — the pure shedding of a residual hot (a,j).
+                // Skipping the drive at aE = 0 emits nothing at all,
+                // which strands marginal states that need exactly that
+                // shedding to make progress.
+                if (aE > 1e-9 || std::abs(st.a) > 1e-9 ||
+                    std::abs(st.j) > 1e-9)
                     driveExc(st, -aE, jm, sm, step);
                 const double tailDv = cold ? [&] {
                     HotSt tp = st;
@@ -6098,9 +6266,19 @@ public:
                 if (!stop && st.a < -1e-14 && st.v > vT) {
                     const double vStop = cold ? vT + tailDv : vT;
                     const double t = (st.v - vStop) / (-st.a);
+                    if (dbgTopraBrake)
+                        std::fprintf(stderr,
+                            "      brakeHold vPostExc=%.10g a=%.10g "
+                            "tailDv=%.10g vStop=%.10g t=%.10g\n",
+                            st.v, st.a, tailDv, vStop, t);
                     if (t > 0.0) step(0.0, 0.0, false, t);
                 }
                 if (cold && !stop) tailPhases(st, true);
+                if (dbgTopraBrake)
+                    std::fprintf(stderr,
+                        "      brakeEnd v=%.10g a=%.10g j=%.10g s=%.10g "
+                        "stop=%d\n",
+                        st.v, st.a, st.j, s, (int)stop);
                 return {s, st};
             };
 
@@ -6121,11 +6299,283 @@ public:
                     noEmit;
                 auto res = brakeRun(st, vT, cold, am, jm, sm, noEmit,
                                     aEOverride);
-                // +inf only when the brake sequence lands above the
-                // target — undershooting below is legal.
-                if (res.second.v > vT + 1e-6 * (1.0 + vT))
+                // Hot caps are ceilings: undershooting them is legal.
+                // Cold endpoints are exact boundary contracts. In
+                // particular a stop target has no negative-velocity
+                // continuation, so a sequence whose cold landing falls
+                // below vT is not a conservative approximation — it is
+                // physically impossible and must be infeasible here.
+                const double vErr = res.second.v - vT;
+                if (vErr > 1e-6 * (1.0 + vT))
+                    return std::numeric_limits<double>::infinity();
+                if (cold && vErr < -1e-6 * (1.0 + vT))
                     return std::numeric_limits<double>::infinity();
                 return res.first;
+            };
+
+            // Simulate driveExc(aT) on a state copy, accumulating
+            // exact phase distance and duration. Shared by the hot
+            // braking arc solver and its feasibility measure — gate
+            // and emission must evaluate the same arc family.
+            const auto simExc = [&](HotSt tp, double aT, double jm,
+                                    double sm, double& dsOut,
+                                    double& tOut) {
+                double ds = 0.0, tt = 0.0;
+                auto sim = [&](double sigma, double jh, bool isSnap,
+                               double dur) -> double {
+                    ds += isSnap ? dsSnap(tp, sigma, dur)
+                                 : dsSing(tp, jh, dur);
+                    if (isSnap) applySnap(tp, sigma, dur);
+                    else applySing(tp, jh, dur);
+                    tt += dur;
+                    return dur;
+                };
+                driveExc(tp, aT, jm, sm, sim);
+                dsOut = ds;
+                tOut = tt;
+                return tp;
+            };
+            // Evaluate the cold-ended braking arc at onset depth aE:
+            // jerk excursion (a,j) → (−aE, 0), plateau at −aE for Tp,
+            // recovery excursion back to (0, 0). Writes the plateau
+            // duration and terminal speed; returns the total distance.
+            // The recovery shape (shed, duration, zero-entry-velocity
+            // distance) is entry-velocity independent — the (j,a)-plane
+            // excursion is the same at every speed, and distance is
+            // linear in entry velocity by superposition of the
+            // polynomial integrals.
+            const auto evalHotArc = [&](const HotSt& qst, double vT,
+                                        double aE, double jm, double sm,
+                                        double& tpOut,
+                                        double& vEndOut) -> double {
+                if (topraTiming.enabled) ++topraTiming.evalHotArcCalls;
+                HotSt rp{0.0, -aE, 0.0};
+                double dsR0 = 0.0, tR = 0.0;
+                const HotSt rpEnd = simExc(rp, 0.0, jm, sm, dsR0, tR);
+                const double shed = -rpEnd.v;
+                HotSt onS = qst;
+                double dsOn = 0.0, tOn = 0.0;
+                const HotSt onEnd = simExc(onS, -aE, jm, sm, dsOn, tOn);
+                const double vOn = onEnd.v;
+                const double vRecE = vT + shed;
+                const double rawTp =
+                    (vOn - vRecE) / std::max(aE, 1e-12);
+                double Tp = rawTp;
+                double vEnd = vT;
+                if (Tp < 0.0) {
+                    Tp = 0.0;
+                    vEnd = vOn - shed;
+                }
+                const double vRecStart = vOn - aE * Tp;
+                const double dsPlateau =
+                    vOn * Tp - 0.5 * aE * Tp * Tp;
+                const double dsRec = dsR0 + vRecStart * tR;
+                // tpOut carries the UNCLAMPED plateau time: the
+                // bisection in solveHotArcCoh decides its descent
+                // direction from the sign — clamping here would make
+                // the test permanently false and pin every brake arc
+                // at full depth regardless of the actual velocity shed.
+                tpOut = rawTp;
+                vEndOut = vEnd;
+                return dsOn + dsPlateau + dsRec;
+            };
+            // Coherence-depth solve for the cold-ended hot braking
+            // arc. The depth–distance relation is NOT monotone: deep
+            // excursions carry fixed jerk-ramp extents that dominate
+            // small sheds, so distance fitting by depth bisection is
+            // ill-posed. The canonical arc is instead the coherence
+            // depth — onset and recovery together shed exactly
+            // v0 − vT with zero plateau — the deepest exact-arriving
+            // arc, hence the time-optimal one in the family. Large
+            // sheds saturate the depth at the accel bound and make
+            // up the remainder with the plateau. Monotonicity of Tp
+            // in aE is exact: deeper excursions shed more, so the
+            // plateau requirement decreases strictly.
+            const auto solveHotArcCoh =
+                [&](const HotSt& qst, double vT, double am, double jm,
+                    double sm, double& aEOut, double& tpOut,
+                    double& vEndOut) -> double {
+                if (topraTiming.enabled) ++topraTiming.hotArcSolves;
+                double tpA = 0.0, vA = 0.0;
+                const double dA = evalHotArc(qst, vT, am, jm, sm,
+                                             tpA, vA);
+                if (tpA > 0.0) {
+                    // Saturated: even maximum depth needs the plateau
+                    // for the velocity budget — deep braking.
+                    aEOut = am;
+                    tpOut = tpA;
+                    vEndOut = vA;
+                    return dA;
+                }
+                double lo = 1e-9 * am + 1e-12, hi = am;
+                for (int k = 0; k < 24; ++k) {
+                    const double mid = 0.5 * (lo + hi);
+                    double tp2 = 0.0, v2 = 0.0;
+                    evalHotArc(qst, vT, mid, jm, sm, tp2, v2);
+                    // Tp < 0 means the depth already over-sheds the
+                    // velocity budget — too deep for coherence.
+                    (tp2 < 0.0) ? hi = mid : lo = mid;
+                }
+                const double aE = 0.5 * (lo + hi);
+                double tpC = 0.0, vC = 0.0;
+                const double dC =
+                    evalHotArc(qst, vT, aE, jm, sm, tpC, vC);
+                aEOut = aE;
+                tpOut = std::max(0.0, tpC);
+                vEndOut = vC;
+                return dC;
+            };
+            // Maximum velocity reached while bleeding (a,j) to zero with
+            // the given jerk/snap authority. The bleed is independent of
+            // any particular downstream cap, so target scans reuse one
+            // evaluation per candidate state instead of recomputing the
+            // same closed-form excursion for every cap.
+            const auto hotBleedCarry = [&](const HotSt& qst, double jm,
+                                           double sm) {
+                HotSt bl = qst;
+                auto blSim = [&](double sigma, double jh, bool isSnap,
+                                 double dur) -> double {
+                    if (isSnap) applySnap(bl, sigma, dur);
+                    else applySing(bl, jh, dur);
+                    return dur;
+                };
+                driveExc(bl, 0.0, jm, sm, blSim);
+                return std::max(qst.v, bl.v);
+            };
+
+            // Distance of the coherence-depth hot braking arc — the
+            // consistent feasibility measure parallel to brakeDist:
+            // the gate evaluates exactly the family the emission emits,
+            // so zero slack means the emitted control exactly still
+            // fits. +inf when the entry state is nonviable.
+            const auto hotArcDistWithCarry =
+                [&](const HotSt& qst, double vT, double am, double jm,
+                    double sm, double carry) {
+                if (topraTiming.enabled) ++topraTiming.hotArcDistCalls;
+                if (qst.v <= vT && std::abs(qst.a) < 1e-9 &&
+                    std::abs(qst.j) < 1e-9)
+                    return 0.0;
+                // Non-binding cap: when even the maximum hotness carry
+                // — the velocity reached after bleeding (a,j) to zero
+                // along the snap-optimal path, with velocity rising
+                // monotonically for positive hotness — stays below the
+                // cap, the crossing is legal at whatever speed results.
+                // Braking toward a cap above the carry is a nonsense
+                // control: it dives velocity away from a limit the
+                // state cannot even reach, and the coherence-arc
+                // algebra degenerates (negative sheds, negative
+                // distances, explosive plateau durations).
+                if (carry <= vT + 1e-9 * (1.0 + vT))
+                    return 0.0;
+                if (!SnapBrakingOracle::viableState(
+                        qst.a, qst.j, am, jm, sm))
+                    return std::numeric_limits<double>::infinity();
+                double aE = 0.0, tp = 0.0, ve = 0.0;
+                return solveHotArcCoh(qst, vT, am, jm, sm, aE, tp, ve);
+            };
+            const auto hotArcDist = [&](const HotSt& qst, double vT,
+                                        double am, double jm,
+                                        double sm) {
+                return hotArcDistWithCarry(
+                    qst, vT, am, jm, sm, hotBleedCarry(qst, jm, sm));
+            };
+
+            // Exact cold-ended braking arc to a hot cap. Structure:
+            //   1. jerk onset excursion (a,j) → (−aE, 0)   [driveExc]
+            //   2. constant-acceleration plateau at −aE, duration Tp
+            //   3. recovery excursion (−aE, 0) → (0, 0)    [driveExc]
+            // Both excursions are driveExc's exact closed-form jerk
+            // switches, so the arc ends exactly cold for ANY depth —
+            // the velocity minimum is the terminal point itself, never
+            // an upstream dive-through. This is the forward replay of
+            // the reverse-time ceiling extremal: hard braking first,
+            // acceleration recovered back to zero exactly at the cap
+            // (the dip-at-cap profile). Velocity is monotone decreasing
+            // across all three phases for a cold entry, so the crossing
+            // is the arc minimum and every upstream point is faster —
+            // legal for a pointwise ceiling.
+            //
+            // The plateau duration Tp enforces the velocity budget for
+            // any depth — velocity shed during onset and recovery is
+            // depth-dependent but entry-velocity-independent, so
+            //   Tp = (vOnsetEnd − (vT + shedRec(aE))) / aE.
+            // Distance is deliberately NOT fitted by depth: the
+            // depth–distance relation is non-monotone because deep
+            // excursions carry fixed jerk-ramp extents that dominate
+            // small sheds. The canonical control is the coherence depth
+            // (Tp = 0, or saturation at the accel bound with Tp > 0),
+            // and the lookahead gate measures exactly that same family.
+            // If even that exact-arriving arc cannot fit, the unclamped
+            // sign of Tp identifies the over-shedding side of the family;
+            // the emitted truncated arc then undershoots the cap speed,
+            // which is legal for a pointwise ceiling.
+            const auto brakeHotArc =
+                [&](HotSt& st, double vT, double rem, double am,
+                    double jm, double sm,
+                    const std::function<double(double, double, bool,
+                                               double)>& emitFn)
+                    -> std::pair<double, HotSt> {
+                // A cap at/above the current speed needs no braking
+                // when the state is cold — emitting anything would dive
+                // the velocity needlessly below the legal crossing.
+                if (st.v <= vT && std::abs(st.a) < 1e-9 &&
+                    std::abs(st.j) < 1e-9)
+                    return {0.0, st};
+                // Coherence depth: onset and recovery exactly shed
+                // the velocity drop with zero plateau — the deepest
+                // exact-arriving arc, saturating at the accel bound
+                // for genuinely deep braking. Never distance-fitted:
+                // the depth–distance relation is non-monotone (jerk
+                // ramp extents dominate small sheds), so a distance
+                // bisection is ill-posed. The emission covers whatever
+                // distance the coherence arc covers; the consistent
+                // slack measure fires exactly when it fits.
+                double aE = am, Tp = 0.0, vEnd = vT;
+                solveHotArcCoh(st, vT, am, jm, sm, aE, Tp, vEnd);
+                if (dbgTopraBrake)
+                    std::fprintf(stderr,
+                        "      brakeHotArc aE=%.8g Tp=%.8g v0=%.8g "
+                        "a0=%.8g j0=%.8g vT=%.8g rem=%.8g vEnd=%.8g\n",
+                        aE, Tp, st.v, st.a, st.j, vT, rem, vEnd);
+                // Emit the three phases through the shared step
+                // wrapper — truncation (envelope/distance clamps)
+                // stops the sequence and the loop re-plans the rest.
+                double s = 0.0;
+                bool stop = false;
+                // State-advance ownership: the shared emit wrapper
+                // advances st itself when present (st = adv at arc
+                // completion), so this step must NOT apply the phase
+                // again in emission mode — doing so double-integrates
+                // every leg, corrupting the state by exactly one extra
+                // phase per emission. In measurement mode (no emitFn)
+                // the step applies the transition itself.
+                auto step = [&](double sigma, double jh, bool isSnap,
+                                double dur) -> double {
+                    if (stop || dur <= 0.0) return 0.0;
+                    if (emitFn) {
+                        const HotSt before = st;
+                        const double use =
+                            emitFn(sigma, jh, isSnap, dur);
+                        if (use <= 0.0) { stop = true; return 0.0; }
+                        s += isSnap ? dsSnap(before, sigma, use)
+                                    : dsSing(before, jh, use);
+                        if (use < dur - 1e-12) stop = true;
+                        return use;
+                    }
+                    s += isSnap ? dsSnap(st, sigma, dur)
+                                : dsSing(st, jh, dur);
+                    if (isSnap) applySnap(st, sigma, dur);
+                    else applySing(st, jh, dur);
+                    return dur;
+                };
+                if (std::abs(st.a - (-aE)) > 1e-9 ||
+                    std::abs(st.j) > 1e-9)
+                    driveExc(st, -aE, jm, sm, step);
+                if (!stop && Tp > 1e-12)
+                    step(0.0, 0.0, false, Tp);
+                if (!stop)
+                    driveExc(st, 0.0, jm, sm, step);
+                return {s, st};
             };
 
             // Bleed (a,j) → (0,0): closed-form excursion via driveExc.
@@ -6184,10 +6634,10 @@ public:
             };
 
 
-            // Piece-local dynamic bounds. The sweep and the emission must
-            // use the same bounds model: boundary states are cold in this
-            // construction, so there is no hot neighboring-piece interface
-            // state whose bounds would need intersecting.
+            // Piece-local dynamic bounds. Split positions classify the
+            // path and piecewise authority, but ordinary boundaries are
+            // transparent hot crossings in this construction; only dwells
+            // and path endpoints impose cold state.
             const auto pieceBounds =
                 [&](int i, double& am, double& jm, double& sm) {
                 auto& pc = pcs[static_cast<size_t>(i)];
@@ -6195,81 +6645,13 @@ public:
                 jm = pc.solver ? pc.solver->jerkBound() : 0.0;
                 sm = pc.solver ? pc.solver->snapBound() : 0.0;
             };
-            const auto transitionOk = [&](int i, double vL,
-                                          double vR) -> bool {
-                auto& pc = pcs[static_cast<size_t>(i)];
-                if (!pc.solver) return std::abs(vL - vR) <= 1e-9;
-                const double len = pc.sEnd - pc.sStart;
-                const double usable = len * (1.0 - 1e-6);
-                // Boundary speeds in this construction are cold states.
-                // Every transition therefore uses the exact cold-to-cold
-                // pulse distance. Mixing a hot reverse manifold into the
-                // sweep is inconsistent: it admits entry speeds from which
-                // no cold-landing control exists (the downstream emission
-                // then starts in an already-unrecoverable state).
-                return pc.solver->transitionDistanceFeasible(
-                    vL, vR, usable);
-            };
-
-            // Largest feasible entry speed <= cap given exit speed vR.
-            // For cap > vR the answer is the decel-limit boundary on
-            // [vR, cap]; for cap <= vR an infeasible cap means the exit
-            // is unreachable from below — return cap unchanged and let
-            // the forward pass lower vR instead.
-            const auto maxEntry = [&](int i, double vR,
-                                      double cap) -> double {
-                if (transitionOk(i, cap, vR)) return cap;
-                if (cap <= vR || !transitionOk(i, vR, vR)) return cap;
-                double lo = vR, hi = cap;
-                for (int k = 0; k < 48; ++k) {
-                    const double mid = 0.5 * (lo + hi);
-                    if (transitionOk(i, mid, vR)) lo = mid;
-                    else hi = mid;
-                }
-                return lo;
-            };
-            // Largest feasible exit speed <= cap given entry speed vL —
-            // mirror image of maxEntry.
-            const auto maxExit = [&](int i, double vL,
-                                     double cap) -> double {
-                if (transitionOk(i, vL, cap)) return cap;
-                if (cap <= vL || !transitionOk(i, vL, vL)) return cap;
-                double lo = vL, hi = cap;
-                for (int k = 0; k < 48; ++k) {
-                    const double mid = 0.5 * (lo + hi);
-                    if (transitionOk(i, vL, mid)) lo = mid;
-                    else hi = mid;
-                }
-                return lo;
-            };
-            // Backward/forward reachable sweep, iterated to a fixed
-            // point: forward-lowered exits can invalidate entries the
-            // backward pass accepted, so the pair repeats until
-            // boundary speeds stop moving (they only decrease, so
-            // convergence is guaranteed).
-            for (int pass = 0; pass < 32; ++pass) {
-                bool changed = false;
-                for (int i = nsp; i >= 1; --i) {
-                    const double prev = B[static_cast<size_t>(i)];
-                    const double nv =
-                        maxEntry(i, B[static_cast<size_t>(i + 1)], prev);
-                    if (nv < prev - 1e-9) {
-                        B[static_cast<size_t>(i)] = nv;
-                        changed = true;
-                    }
-                }
-                for (int i = 0; i <= nsp; ++i) {
-                    const double prev = B[static_cast<size_t>(i + 1)];
-                    const double nv =
-                        maxExit(i, B[static_cast<size_t>(i)], prev);
-                    if (nv < prev - 1e-9) {
-                        B[static_cast<size_t>(i + 1)] = nv;
-                        changed = true;
-                    }
-                }
-                if (!changed) break;
-            }
-            if (std::getenv("TETHER_DEBUG_TOPRA_B")) {
+            // No cold-boundary backward/forward reduction sweep is used
+            // here. Its transition model requires cold endpoints at every
+            // boundary, while ordinary split boundaries are transparent hot
+            // crossings. Feasibility against downstream caps is decided by
+            // the emission's exact oracle lookahead; dwells and endpoints
+            // are fixed rest contracts reached or failed loudly.
+            if (dbgTopraB) {
                 std::fprintf(stderr, "[TOPRA B]");
                 for (int j = 0; j <= nsp + 1; j += 20)
                     std::fprintf(stderr, " %d:%.2f", j,
@@ -6277,15 +6659,521 @@ public:
                 std::fprintf(stderr, "\n");
             }
 
-            // Boundary classification in the cold-to-cold construction:
-            // every split boundary is landed cold. Only interior envelope
-            // caps may be crossed hot. This is the exact contract assumed
-            // by transitionDistanceFeasible() in the sweep; admitting hot
-            // mid-run boundary states would make the forward emission and
-            // backward reachability solve different problems.
+            // Boundary classification in the hot construction: corner
+            // stamps are speed limits, not targets — crossing slower is
+            // safe, and within the instantaneous-corner abstraction the
+            // tangential scalar state (a,j) is continuous across the
+            // corner. Every split boundary is therefore a transparent
+            // hot crossing except dwells and the path endpoints, where
+            // rest is physics. Piece segmentation now serves only the
+            // piece-local dynamic bounds; correctness never depends on
+            // it because every cap is certified pointwise.
             const auto coldBoundary = [&](int i) -> bool {
-                (void)i;
-                return true;
+                if (i > nsp) return true;   // path end
+                return splits[static_cast<size_t>(i - 1)].isDwell;
+            };
+
+            // Maximum braking distance over the whole path: from the
+            // highest reachable speed, cold-braked to rest with the
+            // weakest piece bounds. Hot crossings make braking decisions
+            // piece-independent — a cap farther than this window can
+            // never bind a braking decision at the current position, so
+            // the emission's target lookahead may safely truncate there.
+            double brakeWindow = 1.0;
+            {
+                double gAm = 1e30, gJm = 1e30, gSm = 1e30;
+                for (size_t pi = 0; pi <= splits.size(); ++pi) {
+                    double am2, jm2, sm2;
+                    pieceBounds(static_cast<int>(pi), am2, jm2, sm2);
+                    if (am2 > 0.0) gAm = std::min(gAm, am2);
+                    if (jm2 > 0.0) gJm = std::min(gJm, jm2);
+                    if (sm2 > 0.0) gSm = std::min(gSm, sm2);
+                }
+                const double vMax =
+                    std::max(1.0, static_cast<double>(feedRate));
+                if (gAm > 0.0 && gAm < 1e29 &&
+                    gJm > 0.0 && gSm > 0.0) {
+                    const SnapBrakingOracle gOracle(gAm, gJm, gSm);
+                    const double d = gOracle.stopDistance(vMax, 0.0, 0.0);
+                    if (std::isfinite(d) && d > 0.0)
+                        brakeWindow = d + 0.05 * d + 1e-3;
+                    else
+                        brakeWindow =
+                            vMax * vMax / (2.0 * gAm) * 4.0 + 1.0;
+                } else {
+                    brakeWindow = vMax * vMax / 2.0 + 1.0;
+                }
+            }
+
+            // ---------------------------------------------------------
+            // Backward-pass velocity ceiling.
+            //
+            // Classical TOPP-RA structure generalized to snap space:
+            // reverse-time extremals propagate backward from every
+            // terminal (cap, dwell, path end) at its crossing state
+            // (vT, 0, 0). Where the extremal arriving from downstream
+            // exceeds a cap velocity, that cap becomes the binding
+            // terminal and propagation restarts from it. The ceiling
+            // inherently encodes the acceleration-reversal cost that
+            // killed the marginal-greedy iteration: every point on it
+            // is a state that can still arrive at its terminal with
+            // zero acceleration — the dip-at-cap physics is built in,
+            // and velocity viability can never be violated by a state
+            // at or below the ceiling.
+            //
+            // Iteration-1.5 simplification: each terminal propagates with
+            // the dynamic bounds of the piece containing that terminal.
+            // This avoids the worst-global-authority collapse on mixed-
+            // authority paths, but it is still not the exact piecewise-
+            // authority backward pass when a braking window crosses into
+            // a weaker or stronger piece. Cells store the minimum velocity
+            // seen inside them; the query interpolates those conservative
+            // cell-centre values so the violation oracle does not inherit
+            // a discontinuity at every cell edge.
+            // ---------------------------------------------------------
+            const auto pieceIndexAt = [&](double sPos) -> size_t {
+                size_t lo = 0, hi = splits.size();
+                while (lo < hi) {
+                    const size_t mid = (lo + hi) / 2;
+                    if (splits[mid].s < sPos) lo = mid + 1;
+                    else hi = mid;
+                }
+                return lo;
+            };
+            struct PB { double am, jm, sm; };
+            std::vector<PB> pbCache(splits.size() + 1);
+            for (size_t pi = 0; pi <= splits.size(); ++pi) {
+                double am2, jm2, sm2;
+                pieceBounds(static_cast<int>(pi), am2, jm2, sm2);
+                pbCache[pi] = {am2, jm2, sm2};
+            }
+            if (dbgTopraBounds) {
+                for (size_t pi = 0; pi <= splits.size(); ++pi) {
+                    const double s0 = pi == 0 ? 0.0 : splits[pi - 1].s;
+                    const double s1 = pi == splits.size()
+                        ? static_cast<double>(pathLength) : splits[pi].s;
+                    std::fprintf(stderr,
+                        "[TOPRA pb] i=%zu s=[%.6g,%.6g] b=(%.8g,%.8g,%.8g)\n",
+                        pi, s0, s1, pbCache[pi].am, pbCache[pi].jm,
+                        pbCache[pi].sm);
+                }
+            }
+            const double ceilDs = 0.2;
+            const size_t ceilN = static_cast<size_t>(
+                std::ceil(static_cast<double>(pathLength) / ceilDs)) + 2;
+            std::vector<double> ceilV(ceilN,
+                                      std::numeric_limits<double>::max());
+            {
+                // Terminal list in global coordinates, ascending.
+                struct Term { double s; double v; };
+                std::vector<Term> terms;
+                for (size_t pi = 0; pi <= splits.size(); ++pi) {
+                    for (const auto& cp : caps[pi])
+                        terms.push_back({cp.first, cp.second});
+                    if (pi < splits.size()) {
+                        const auto& sp2 = splits[pi];
+                        const double vv = sp2.isDwell ? 0.0 :
+                            std::min(sp2.boundaryV, envAt(sp2.s));
+                        terms.push_back({sp2.s, vv});
+                    }
+                }
+                terms.push_back({static_cast<double>(pathLength),
+                                 endVelocity});
+                std::sort(terms.begin(), terms.end(),
+                          [](const Term& a, const Term& b) {
+                              return a.s < b.s;
+                          });
+                // Weakest global bounds — conservative propagation.
+                double gAm = 1e30, gJm = 1e30, gSm = 1e30;
+                for (size_t pi = 0; pi <= splits.size(); ++pi) {
+                    double am2, jm2, sm2;
+                    pieceBounds(static_cast<int>(pi), am2, jm2, sm2);
+                    if (am2 > 0.0) gAm = std::min(gAm, am2);
+                    if (jm2 > 0.0) gJm = std::min(gJm, jm2);
+                    if (sm2 > 0.0) gSm = std::min(gSm, sm2);
+                }
+                // Per-terminal propagation bounds: the bounds of the
+                // piece containing the terminal. The weakest global
+                // bounds are dominated by rare steep low-authority
+                // pieces and would make the ceiling descend hundreds
+                // of millimetres too early everywhere. Iteration-1.5
+                // approximation: the braking window rarely crosses
+                // many pieces, so the terminal piece's authority is
+                // representative; crossing into stronger pieces is
+                // conservative (never overestimates authority there),
+                // crossing into weaker pieces is certified pointwise
+                // downstream. The bounds lookup maps a global position
+                // to its piece index.
+                const double uLimit = std::max(
+                    1.5 * static_cast<double>(feedRate),
+                    static_cast<double>(feedRate) + 1.0);
+                size_t cellsFilled = 0;
+                if (gAm > 0.0 && gAm < 1e29 && !terms.empty()) {
+                    // Single-curve backward pass: propagate the reverse
+                    // extremal upstream from the last terminal; whenever
+                    // the curve reaches an upstream terminal position
+                    // above that terminal's speed, the terminal binds and
+                    // propagation restarts from it at (vT, 0, 0). Caps the
+                    // curve passes under are non-binding and left
+                    // untouched — propagating from them independently
+                    // would wrongly tighten the upstream ceiling.
+                    size_t ti = terms.size() - 1;
+                    double termS = terms[ti].s;
+                    double termV = terms[ti].v;
+                    PB tb = pbCache[std::min(
+                        pieceIndexAt(termS), splits.size())];
+                    SnapBrakingOracle::ReverseExtremalTracer tr(
+                        termV, tb.am, tb.jm, tb.sm);
+                    double t = 0.0;
+                    // Next upstream terminal candidate index.
+                    size_t scan = ti;
+                    while (termS > 0.0) {
+                        double u, A, J, x;
+                        tr.eval(t, u, A, J, x);
+                        const double pos = termS - x;
+                        if (pos <= 0.0) break;
+                        const size_t cell = static_cast<size_t>(
+                            pos / ceilDs);
+                        if (cell < ceilN && u < ceilV[cell]) {
+                            ceilV[cell] = u;
+                            ++cellsFilled;
+                        }
+                        // Reset check: the next upstream terminal whose
+                        // position the curve is about to cross.
+                        if (scan > 0) {
+                            const double us = terms[scan - 1].s;
+                            if (us < termS && pos <= us) {
+                                // Evaluate the curve exactly at us.
+                                const double xcap = termS - us;
+                                double lo = 0.0, hi = t;
+                                double uu = 0.0, AA = 0.0, JJ = 0.0,
+                                       xx = 0.0;
+                                for (int k = 0; k < 80; ++k) {
+                                    const double mid = 0.5 * (lo + hi);
+                                    tr.eval(mid, uu, AA, JJ, xx);
+                                    if (xx < xcap) lo = mid;
+                                    else hi = mid;
+                                }
+                                tr.eval(0.5 * (lo + hi),
+                                        uu, AA, JJ, xx);
+                                if (uu > terms[scan - 1].v + 1e-9) {
+                                    // Binding: restart propagation
+                                    // from this terminal.
+                                    ti = scan - 1;
+                                    termS = terms[ti].s;
+                                    termV = terms[ti].v;
+                                    tb = pbCache[std::min(
+                                        pieceIndexAt(termS),
+                                        splits.size())];
+                                    tr = SnapBrakingOracle::
+                                        ReverseExtremalTracer(
+                                            termV, tb.am, tb.jm, tb.sm);
+                                    t = 0.0;
+                                    scan = ti;
+                                    continue;
+                                }
+                                // Non-binding: skip it permanently.
+                                --scan;
+                                continue;
+                            }
+                        }
+                        if (u > uLimit && scan == 0) break;
+                        // Adaptive exact step: closed-form evaluation
+                        // is exact at any dt; only cell sampling
+                        // resolution matters.
+                        const double dt = std::min(
+                            2e-3, std::max(1e-5,
+                                ceilDs / (3.0 * std::max(u, 1.0))));
+                        t += dt;
+                    }
+                }
+                // Clamp the ceiling pointwise at the continuous path
+                // envelope. Caps only exist at split positions, but the
+                // envelope constrains velocity everywhere — a hot
+                // crossing can otherwise carry velocity legal in one
+                // piece into a neighbouring piece whose envelope is
+                // lower, where every further emission is rejected as
+                // infeasible (the zero-progress jerk-flip dance). The
+                // clamp needs no backward propagation of its own: the
+                // urgency comparison simulates the forward braking
+                // trajectory, so the envelope constraint is felt
+                // exactly one braking distance upstream — the same
+                // semantics the extremal ceiling has by construction.
+                for (size_t ci = 0; ci < ceilN; ++ci) {
+                    const double ev = envAt(
+                        (static_cast<double>(ci) + 0.5) * ceilDs);
+                    if (ev < ceilV[ci]) ceilV[ci] = ev;
+                }
+                if (dbgTopra)
+                    std::fprintf(stderr,
+                        "[TOPRA ceiling] cells=%zu filled=%zu\n",
+                        ceilN, cellsFilled);
+            }
+            // ---------------------------------------------------------
+            // Per-cell positional dynamic authority.
+            //
+            // Snap/jerk/accel are continuous state — a piece boundary
+            // cannot reset them. The exact crossing audit and the
+            // positional feasibility probes below therefore need the
+            // weakest RAW piece bounds over arbitrary position spans.
+            // Dense-cluster pieces (down to 0.06 mm) are smaller than the
+            // 0.2 mm ceiling-cell grid, so sampling the piece at a cell
+            // centre could miss a tighter neighbour entirely. Fill every
+            // cell touched by a piece with the minimum bounds of all such
+            // pieces; range queries below use this conservative table.
+            // ---------------------------------------------------------
+            std::vector<PB> cellB(ceilN, {1e30, 1e30, 1e30});
+            {
+                for (size_t pi = 0; pi <= splits.size(); ++pi) {
+                    const PB& pb = pbCache[pi];
+                    double ps0, ps1;
+                    if (pi < splits.size()) {
+                        ps0 = (pi == 0) ? 0.0
+                            : splits[pi - 1].s;
+                        ps1 = splits[pi].s;
+                    } else {
+                        ps0 = splits.empty() ? 0.0
+                            : splits.back().s;
+                        ps1 = static_cast<double>(pathLength);
+                    }
+                    size_t c0 = static_cast<size_t>(
+                        std::max(0.0, ps0 / ceilDs));
+                    size_t c1 = static_cast<size_t>(
+                        std::max(0.0, ps1 / ceilDs));
+                    if (c1 >= ceilN) c1 = ceilN - 1;
+                    if (c0 >= ceilN) c0 = ceilN - 1;
+                    for (size_t ci = c0; ci <= c1; ++ci) {
+                        PB& cb = cellB[ci];
+                        if (pb.jm > 0.0 && pb.jm < cb.jm)
+                            cb.jm = pb.jm;
+                        if (pb.am > 0.0 && pb.am < cb.am)
+                            cb.am = pb.am;
+                        if (pb.sm > 0.0 && pb.sm < cb.sm)
+                            cb.sm = pb.sm;
+                    }
+                }
+            }
+            // O(1) range-minimum authority over the raw piece-bound
+            // cells. Feasibility probes that cross from a strong piece
+            // into a weaker one must not measure their continuation with
+            // the strong piece's bounds. The exact position-dependent
+            // optimal control would switch authority at the boundary;
+            // using the weakest bound over the crossed interval is the
+            // conservative inner approximation: any continuation it
+            // certifies is executable under the true piecewise bounds.
+            std::vector<int> cellLog(ceilN + 1, 0);
+            for (size_t x = 2; x <= ceilN; ++x)
+                cellLog[x] = cellLog[x / 2] + 1;
+            const size_t nLevels = static_cast<size_t>(cellLog[ceilN]) + 1;
+            std::vector<std::vector<double>> rmqAm(
+                nLevels, std::vector<double>(ceilN, 1e30));
+            std::vector<std::vector<double>> rmqJm(
+                nLevels, std::vector<double>(ceilN, 1e30));
+            std::vector<std::vector<double>> rmqSm(
+                nLevels, std::vector<double>(ceilN, 1e30));
+            for (size_t ci = 0; ci < ceilN; ++ci) {
+                rmqAm[0][ci] = cellB[ci].am;
+                rmqJm[0][ci] = cellB[ci].jm;
+                rmqSm[0][ci] = cellB[ci].sm;
+            }
+            for (size_t lev = 1; lev < nLevels; ++lev) {
+                const size_t span = size_t(1) << lev;
+                const size_t half = span >> 1;
+                for (size_t ci = 0; ci + span <= ceilN; ++ci) {
+                    rmqAm[lev][ci] = std::min(
+                        rmqAm[lev - 1][ci], rmqAm[lev - 1][ci + half]);
+                    rmqJm[lev][ci] = std::min(
+                        rmqJm[lev - 1][ci], rmqJm[lev - 1][ci + half]);
+                    rmqSm[lev][ci] = std::min(
+                        rmqSm[lev - 1][ci], rmqSm[lev - 1][ci + half]);
+                }
+            }
+            const auto rmqAt = [](const std::vector<std::vector<double>>& tab,
+                                  size_t lo, size_t hi, size_t lev) {
+                const size_t span = size_t(1) << lev;
+                return std::min(tab[lev][lo], tab[lev][hi - span + 1]);
+            };
+            const auto boundsInRange = [&](double s0, double s1) {
+                double lo = std::min(s0, s1), hi = std::max(s0, s1);
+                const double L = static_cast<double>(pathLength);
+                lo = std::clamp(lo, 0.0, L);
+                hi = std::clamp(hi, 0.0, L);
+                size_t c0 = static_cast<size_t>(lo / ceilDs);
+                size_t c1 = static_cast<size_t>(hi / ceilDs);
+                if (c0 >= ceilN) c0 = ceilN - 1;
+                if (c1 >= ceilN) c1 = ceilN - 1;
+                if (c1 < c0) std::swap(c0, c1);
+                const size_t lenCells = c1 - c0 + 1;
+                const size_t lev = static_cast<size_t>(cellLog[lenCells]);
+                PB out{
+                    rmqAt(rmqAm, c0, c1, lev),
+                    rmqAt(rmqJm, c0, c1, lev),
+                    rmqAt(rmqSm, c0, c1, lev)};
+                if (out.am > 1e29 || out.jm > 1e29 || out.sm > 1e29) {
+                    const size_t piF = std::min(
+                        pieceIndexAt(0.5 * (lo + hi)), splits.size());
+                    const PB fb = pbCache[piF];
+                    if (out.am > 1e29) out.am = fb.am;
+                    if (out.jm > 1e29) out.jm = fb.jm;
+                    if (out.sm > 1e29) out.sm = fb.sm;
+                }
+                return out;
+            };
+            // Continuous ceiling: linear interpolation between cell
+            // centres. The backward-propagated reverse extremal is a
+            // smooth surface; the per-cell minimum quantisation turns
+            // it into a step function, and every violation measure
+            // comparing a continuous trajectory against it inherits a
+            // jump discontinuity at cell boundaries — exactly the
+            // discontinuity that collapses the urgency bisection to
+            // zero duration when the bleed path endpoint straddles a
+            // cell edge. Interpolation recovers the smooth surface up
+            // to second-order cell-spacing error; the per-cell minimum
+            // conservatism is retained at the centres themselves.
+            const auto ceilingAt = [&](double sPos) -> double {
+                if (ceilN == 0) return ceilV.empty()
+                    ? std::numeric_limits<double>::max()
+                    : ceilV.front();
+                const double half = 0.5 * ceilDs;
+                if (sPos <= half) return ceilV.front();
+                const double x = sPos / ceilDs - 0.5;
+                const size_t c0 = static_cast<size_t>(x);
+                if (c0 + 1 >= ceilN) return ceilV.back();
+                const double f = x - static_cast<double>(c0);
+                const double a = ceilV[c0], b = ceilV[c0 + 1];
+                if (a == std::numeric_limits<double>::max()) return b;
+                if (b == std::numeric_limits<double>::max()) return a;
+                return a + (b - a) * f;
+            };
+            if (dbgTopraCeilDump) {
+                const double d0 = std::atof(
+                    dbgTopraCeilDump);
+                for (double dd = d0; dd < d0 + 200.0; dd += 2.0)
+                    std::fprintf(stderr, "  ceil[%.1f]=%.4g\n",
+                                 dd, ceilingAt(dd));
+            }
+
+            topraTiming.mark(topraTiming.ceilingMs);
+
+            // Worst excess of the (a,j)→0 bleed trajectory above the
+            // compound velocity constraint min(env, backward ceiling)
+            // along its own path. This is the shaped-arrival admission
+            // measure: while the bleed trajectory fits, the state can
+            // still reach the sustained ceiling through the exact
+            // (a,j)→0 arrival shape — monotone velocity, no emergency
+            // braking. A positive value means the state is overdriven:
+            // even its mildest feasible continuation already crosses
+            // the constraint, and every stronger rescue dives the
+            // velocity below the ceiling and must re-accelerate — the
+            // sawtooth whose full-authority correction snaps dig the
+            // deep jerk holes. Acceleration candidates are therefore
+            // admitted only while this measure stays non-positive.
+            const auto bleedCeilViol = [&](const HotSt& q0, double sBase,
+                                           double am, double jm,
+                                           double sm) {
+                if (topraTiming.enabled) ++topraTiming.bleedCeilViolCalls;
+                const double sEnd = static_cast<double>(pathLength);
+                auto violAt = [&](const HotSt& h, double sP) {
+                    double lim = envAt(sP);
+                    const double cv = ceilingAt(sP);
+                    if (cv != std::numeric_limits<double>::max())
+                        lim = std::min(lim, cv);
+                    return h.v - lim;
+                };
+                // One bleed pass with the given jerk/snap authority;
+                // returns {worst violation, spatial extent}. The real
+                // authority is piece-local. Iterating the pass with the
+                // weakest RAW piece bounds over the latest extent gives
+                // a conservative fixed-point approximation: when the
+                // authority no longer decreases, it is everywhere weaker
+                // than (or equal to) the true piecewise authority on the
+                // simulated path, so the certified continuation is
+                // executable. The raw bounds are essential here: they
+                // are the control authority actually available to the
+                // bleed, not merely a boundary-state magnitude.
+                auto pass = [&](double jmUse, double smUse,
+                                double& sExtent) {
+                    if (topraTiming.enabled)
+                        ++topraTiming.bleedAuthorityPasses;
+                    HotSt tp = q0;
+                    double sPos = sBase;
+                    double worst = violAt(tp, sPos);
+                    bool hitEnd = false;
+                    const std::function<double(double, double, bool,
+                                               double)>
+                        meas = [&](double sigma, double jh, bool isSnap,
+                                   double dur) -> double {
+                            if (hitEnd) return 0.0;
+                            constexpr int nSub = 6;
+                            double tPrev = 0.0;
+                            for (int si2 = 1; si2 <= nSub; ++si2) {
+                                const double tNow = dur * si2 / nSub;
+                                const double dt = tNow - tPrev;
+                                if (dt <= 0.0) continue;
+                                const double d = isSnap
+                                    ? dsSnap(tp, sigma, dt)
+                                    : dsSing(tp, jh, dt);
+                                if (isSnap) applySnap(tp, sigma, dt);
+                                else applySing(tp, jh, dt);
+                                sPos += d;
+                                tPrev = tNow;
+                                if (sPos >= sEnd) {
+                                    // End-of-path is a measurement
+                                    // horizon, not a full-phase success:
+                                    // reporting `dur` here makes driveExc
+                                    // believe the entire phase was applied
+                                    // even though the integration above
+                                    // reached only this substep, corrupting
+                                    // every subsequent bleed phase. Report
+                                    // the actual elapsed phase time and
+                                    // terminate the sequence instead.
+                                    hitEnd = true;
+                                    return tNow;
+                                }
+                                worst = std::max(worst,
+                                                 violAt(tp, sPos));
+                            }
+                            return dur;
+                        };
+                    bleedRun(tp, meas, am, jmUse, smUse);
+                    sExtent = sPos;
+                    return worst;
+                };
+                double jmUse = jm, smUse = sm;
+                double worst = -std::numeric_limits<double>::infinity();
+                double sExtent = sBase;
+                for (int passIdx = 0; passIdx < 8; ++passIdx) {
+                    double sExtPass = sBase;
+                    const double worstPass =
+                        pass(jmUse, smUse, sExtPass);
+                    worst = std::max(worst, worstPass);
+                    sExtent = sExtPass;
+                    const PB rb = boundsInRange(
+                        sBase, std::min(sEnd, sExtPass + 1e-7));
+                    const double jmNeed = std::min(jm, rb.jm);
+                    const double smNeed = std::min(sm, rb.sm);
+                    if (dbgTopraBrake)
+                        std::fprintf(stderr,
+                            "      bpathDS pass=%d jmUse=%.6g smUse=%.6g "
+                            "worst=%.6g sExt=%.6g need=(%.6g,%.6g)\n",
+                            passIdx, jmUse, smUse, worstPass, sExtPass,
+                            jmNeed, smNeed);
+                    const double tolJ = 1e-10 * std::max(1.0, jmUse);
+                    const double tolS = 1e-10 * std::max(1.0, smUse);
+                    const bool fixed =
+                        jmNeed >= jmUse - tolJ &&
+                        smNeed >= smUse - tolS;
+                    if (fixed) break;
+                    jmUse = std::min(jmUse, jmNeed);
+                    smUse = std::min(smUse, smNeed);
+                }
+                if (dbgTopraBrake)
+                    std::fprintf(stderr,
+                        "      bpath q0=(%.6g,%.6g,%.6g) sBase=%.6g "
+                        "jmUse=%.6g smUse=%.6g worst=%.6g sExt=%.6g\n",
+                        q0.v, q0.a, q0.j, sBase, jmUse, smUse, worst,
+                        sExtent);
+                return worst;
             };
 
             // Forward-emit one piece: max-effort accel until the brake
@@ -6294,6 +7182,43 @@ public:
             // Emitted arcs are appended to `out` with global s/t offsets;
             // `tCursor` and `tmpCost` accumulate. Returns false on a
             // boundary miss or a phase that cannot cover distance forward.
+            // Committed cold-braking extremal. Cold braking is a boundary
+            // value problem, not a memoryless feedback law: once the onset
+            // is emitted, the remaining control sequence is fixed by the
+            // terminal position/state contract. Re-solving the same family
+            // after every micro-piece truncates it changes the parameterized
+            // depth (especially inside the recovery tail) and is exactly the
+            // source of the dense-tail terminal miss. Recording the sequence
+            // once and replaying it across piece boundaries preserves the
+            // invariant that measurement, emission, and continuation are the
+            // same trajectory.
+            struct CommittedColdBrake {
+                struct Phase {
+                    double sigma = 0.0;
+                    double jh = 0.0;
+                    bool isSnap = false;
+                    double duration = 0.0;
+                    double remaining = 0.0;
+                };
+                bool active = false;
+                std::vector<Phase> phases;
+                size_t index = 0;
+                double targetS = 0.0;
+                double vT = 0.0;
+                double plannedDistance = 0.0;
+                double aE = 0.0;
+                void clear() {
+                    active = false;
+                    phases.clear();
+                    index = 0;
+                    targetS = 0.0;
+                    vT = 0.0;
+                    plannedDistance = 0.0;
+                    aE = 0.0;
+                }
+            };
+            CommittedColdBrake committedColdBrake;
+
             double tCursor = 0.0;
             const auto emitPiece = [&](int i, HotSt& st, double vT,
                                        bool coldLand,
@@ -6303,13 +7228,37 @@ public:
                 const double len = pc.sEnd - pc.sStart;
                 double am, jm, sm;
                 pieceBounds(i, am, jm, sm);
-                const double bleed = jm * jm / (2.0 * sm);
+                const double amRaw = am, jmRaw = jm, smRaw = sm;
+                // Authority-transition interior approximation: when the
+                // directly entered next piece is stricter, shape this
+                // piece's control with the stricter triple as well. The
+                // exact optimum may use the stronger upstream authority
+                // briefly and re-enter the tighter kernel exactly at the
+                // boundary, but that boundary-value shaping is not yet
+                // represented by the pulse/brake families. Using the
+                // tighter bounds throughout the upstream piece is the
+                // conservative executable inner approximation: every arc
+                // it emits is legal on both sides of the crossing, so the
+                // hot handoff cannot violate the downstream piece. This
+                // is deliberately control-side (not merely a measurement
+                // tightening): measurement-only tightening still lets an
+                // emergency brake excavate a full-authority jerk hole
+                // immediately before the boundary.
+                if (i < nsp) {
+                    double amN = 0.0, jmN = 0.0, smN = 0.0;
+                    pieceBounds(i + 1, amN, jmN, smN);
+                    if (amN > 0.0) am = std::min(am, amN);
+                    if (jmN > 0.0) jm = std::min(jm, jmN);
+                    if (smN > 0.0) sm = std::min(sm, smN);
+                }
+                const bool authorityTightened =
+                    am < amRaw || jm < jmRaw || sm < smRaw;
                 const double sOff = pc.sStart;
                 if (am <= 0.0 || jm <= 0.0 || sm <= 0.0) return false;
                 const SnapBrakingOracle brakeOracle(am, jm, sm);
                 const bool dbgPiece = [&] {
-                    const char* e = std::getenv("TETHER_DEBUG_TOPRA_PIECE");
-                    return e && std::atoi(e) == i;
+                    const char* e = dbgTopraPieceSel;
+                    return e && (std::atoi(e) == i || std::atoi(e) < 0);
                 }();
 
                 // Exact base case: with no interior caps, a cold-to-cold
@@ -6327,7 +7276,7 @@ public:
                 // rejects the pulse and the piece falls through to the
                 // ceiling-following greedy emitter — exactly the case
                 // where the pure pulse family is not the optimum.
-                if (coldLand &&
+                if (coldLand && !authorityTightened &&
                     std::abs(st.a) <= 1e-6 &&
                     std::abs(st.j) <= 1e-6) {
                     // buildTransitionPlan deliberately ignores the scalar
@@ -6341,7 +7290,7 @@ public:
                     // monotone, so its minimum sits at an endpoint. Capping
                     // there keeps the pulse inside the envelope whenever
                     // the boundaries fit; the max() floor never squeezes
-                    // below the sweep-certified boundary speeds themselves
+                    // below the classified boundary speeds themselves
                     // (a boundary riding the ceiling then degenerates the
                     // pulse to the exact constant-velocity cruise). A
                     // rejected certificate still routes to the greedy
@@ -6356,7 +7305,7 @@ public:
                     const auto pulse = pc.solver->buildTransitionPlan(
                         st.v, vT, len, peakCap);
                     if (!pulse.feasible &&
-                        std::getenv("TETHER_DEBUG_TOPRA"))
+                        dbgTopra)
                         std::fprintf(stderr,
                             "[TOPRA pulseFail] i=%d len=%.8g v0=%.8g vT=%.8g "
                             "reason=%s\n",
@@ -6379,7 +7328,7 @@ public:
                         // cannot. Peak pinned to v0: a pure decel piece.
                         plan = pc.solver->buildTransitionPlan(
                             st.v, vT, len, st.v, /*decelFirst=*/true);
-                        if (!plan.feasible && std::getenv("TETHER_DEBUG_TOPRA"))
+                        if (!plan.feasible && dbgTopra)
                             std::fprintf(stderr,
                                 "[TOPRA pulseDFfail] i=%d len=%.8g v0=%.8g "
                                 "vT=%.8g reason=%s arcs=%zu finalS=%.8g "
@@ -6391,9 +7340,9 @@ public:
                             plan.feasible && !plan.arcs.empty() &&
                             arcsWithinEnvelope(plan.arcs, pc.sStart,
                                                pc.interiorCaps);
-                        if (std::getenv("TETHER_DEBUG_TOPRA") &&
-                            std::getenv("TETHER_DEBUG_TOPRA_PIECE") &&
-                            std::atoi(std::getenv("TETHER_DEBUG_TOPRA_PIECE")) == i) {
+                        if (dbgTopra &&
+                            dbgTopraPieceSel &&
+                            std::atoi(dbgTopraPieceSel) == i) {
                             std::fprintf(stderr,
                                 "  [dfplan] feasible=%d arcs=%zu finalS=%.8g "
                                 "finalV=%.8g reason=%s\n",
@@ -6412,14 +7361,14 @@ public:
                                     envAt(pc.sStart + arc.s1));
                         }
                         if (pulseEnvelopeOk &&
-                            std::getenv("TETHER_DEBUG_TOPRA"))
+                            dbgTopra)
                             std::fprintf(stderr,
                                 "[TOPRA pulseDecelFirst] i=%d len=%.8g "
                                 "v0=%.8g vT=%.8g\n",
                                 i, len, st.v, vT);
                     }
                     if (!pulseEnvelopeOk &&
-                        std::getenv("TETHER_DEBUG_TOPRA"))
+                        dbgTopra)
                         std::fprintf(stderr,
                             "[TOPRA pulseEnv] i=%d len=%.8g v0=%.8g vT=%.8g\n",
                             i, len, st.v, vT);
@@ -6445,22 +7394,38 @@ public:
                     }
                 }
 
-                // Exact velocity-cap violation after maximum braking over
-                // `rem` millimetres. Negative means the downstream cap is
-                // reachable even when braking maximally from the current
-                // hot state; positive means no control can satisfy it.
-                // This replaces the cold-proxy braking-distance heuristic.
-                const auto exactHotViolation =
-                    [&](const HotSt& q, double rem,
-                        double targetV) -> double {
-                    if (!SnapBrakingOracle::viableState(
-                            q.a, q.j, am, jm, sm))
-                        return 1e6;
-                    if (rem <= kSolverEpsS) return q.v - targetV;
-                    const auto qs = brakeOracle.brakeStateAtDistance(
-                        q.v, q.a, q.j, rem);
-                    if (!qs.viableEntry) return 1e6;
-                    return qs.v - targetV;
+                // Normalized violation of the raw position-dependent
+                // dynamic bounds at a global path position. The query is
+                // nudged infinitesimally downstream so a point exactly on
+                // a piece boundary is governed by the piece being entered,
+                // whose constraints apply immediately after the crossing.
+                // The measure is dimensionless; only its sign is used in
+                // the urgency lattice. Negative means inside the exact
+                // viability kernel, positive means no legal control can
+                // continue at that position without already having shed
+                // the state farther upstream.
+                const auto authorityViolAt = [&](const HotSt& qq,
+                                                 double sGlobal) {
+                    const double L = static_cast<double>(pathLength);
+                    const double sQ = std::clamp(
+                        sGlobal + 1e-7, 0.0, L);
+                    const size_t pi = std::min(
+                        pieceIndexAt(sQ), splits.size());
+                    const PB& pb = pbCache[pi];
+                    const double aScale = std::max(1.0, pb.am);
+                    const double jScale = std::max(1.0, pb.jm);
+                    double worst = std::max(
+                        (std::abs(qq.a) - pb.am) / aScale,
+                        (std::abs(qq.j) - pb.jm) / jScale);
+                    const double rise =
+                        qq.j * qq.j / (2.0 * std::max(pb.sm, 1e-12));
+                    double committed = 0.0;
+                    if (qq.j > 0.0)
+                        committed = (qq.a + rise - pb.am) / aScale;
+                    else if (qq.j < 0.0)
+                        committed = (-pb.am - qq.a + rise) / aScale;
+                    worst = std::max(worst, committed);
+                    return worst;
                 };
                 double sAcc = 0.0;
                 double sLimit = len;
@@ -6590,6 +7555,15 @@ public:
                         (isSnap ? dsSnap(st, sigma, use)
                                 : dsSing(st, jh, use));
                     arc.v1 = adv.v; arc.a1 = adv.a; arc.j1 = adv.j;
+                    if (dbgPiece && dbgTopraPhase)
+                        std::fprintf(stderr,
+                            "      emit sgm=%.4g jh=%.4g snap=%d req=%.6g "
+                            "use=%.6g disp=%s "
+                            "st=(%.6g,%.6g,%.6g)->(%.6g,%.6g,%.6g) "
+                            "ds=%.6g\n",
+                            sigma, jh, (int)isSnap, dur, use, disp,
+                            st.v, st.a, st.j, adv.v, adv.a, adv.j,
+                            arc.s1 - arc.s0);
                     // Distance accumulation can land a few ulps below the
                     // piece origin on a very short phase. A negative local
                     // s makes envAt() evaluate just upstream of the split,
@@ -6634,6 +7608,7 @@ public:
                     }
                     st = adv;
                     out.push_back(arc);
+                    if (topraTiming.enabled) ++topraTiming.emittedArcs;
                     return use;
                 };
                 // Choose the next max-accel phase from the state.
@@ -6641,6 +7616,7 @@ public:
                                             double& sigma, double& jh,
                                             bool& isSnap,
                                             double& dur) -> bool {
+                    const double bleedE = jm * jm / (2.0 * sm);
                     const double curve = am - q.j * q.j / (2.0 * sm);
                     if (q.j > 1e-12 && q.a >= curve - 1e-9) {
                         // j-bleed: σ- until j=0 lands a=+am.
@@ -6675,10 +7651,10 @@ public:
                         }
                         return true;
                     }
-                    if (q.a < am - bleed - 1e-9 && q.j > 1e-12) {
+                    if (q.a < am - bleedE - 1e-9 && q.j > 1e-12) {
                         // +jm hold until the bleed curve.
                         sigma = 0.0; jh = q.j; isSnap = false;
-                        dur = (am - bleed - q.a) / q.j;
+                        dur = (am - bleedE - q.a) / q.j;
                         return true;
                     }
                     // +am hold (unbounded — switch found by caller).
@@ -6698,11 +7674,96 @@ public:
                         tgts.push_back({cp.first - pc.sStart,
                                         cp.second, false});
                 }
+                // Hot-boundary lookahead: braking for a low cap inside
+                // a following piece can require starting in this one —
+                // piece boundaries are transparent now, so the target
+                // list must extend across them. The scan window is a
+                // braking distance in the locally available authority
+                // (computed just below), not the weakest authority on the
+                // whole path. Cold-ended pieces (dwells) terminate in a
+                // full stop, after which downstream constraints restart
+                // independently — no extension needed.
+                if (!coldLand) {
+                    // The lookahead horizon is a braking distance in the
+                    // authority actually available here. Using the weakest
+                    // authority anywhere downstream makes the terminal stop
+                    // visible hundreds of millimetres too early on mixed-
+                    // authority paths; the range-minimum feasibility model
+                    // then judges the present hot state against jerk limits
+                    // it only has to satisfy far downstream and commits to
+                    // a physically impossible terminal brake. The backward
+                    // ceiling still encodes the far terminals globally; this
+                    // window is only for full-state hot lookahead.
+                    double localBrakeWindow = brakeWindow;
+                    if (am > 0.0 && jm > 0.0 && sm > 0.0) {
+                        const SnapBrakingOracle localOracle(am, jm, sm);
+                        const double vMax = std::max(
+                            1.0, static_cast<double>(feedRate));
+                        const double d =
+                            localOracle.stopDistance(vMax, 0.0, 0.0);
+                        if (std::isfinite(d) && d > 0.0)
+                            localBrakeWindow = d + 0.05 * d + 1e-3;
+                    }
+                    const double lookEnd = pc.sStart + localBrakeWindow;
+                    bool dwellBlocks = false;
+                    // This piece's own end boundary cap.
+                    for (size_t pi = static_cast<size_t>(i) + 1;
+                         pi <= splits.size(); ++pi) {
+                        const double pieceBoundS =
+                            splits[static_cast<size_t>(pi - 1)].s;
+                        if (pieceBoundS > lookEnd) break;
+                        // Interior caps of the downstream piece.
+                        for (const auto& cp : caps[pi]) {
+                            if (cp.first > lookEnd) break;
+                            if (cp.first <= pc.sEnd) continue;
+                            tgts.push_back({cp.first - pc.sStart,
+                                            cp.second, false});
+                        }
+                        // The downstream boundary cap itself. A dwell
+                        // is a cold rest target even seen from afar:
+                        // braking for it must shed (a,j), not merely
+                        // reach the speed.
+                        tgts.push_back(
+                            {pieceBoundS - pc.sStart,
+                             std::min(splits[pi - 1].boundaryV,
+                                      envAt(pieceBoundS)),
+                             splits[pi - 1].isDwell});
+                        if (splits[pi - 1].isDwell) {
+                            dwellBlocks = true;
+                            break;
+                        }
+                    }
+                    // The path end is a genuine cold terminal and must be
+                    // visible before the final piece: the backward ceiling
+                    // is a velocity surface for states already on the
+                    // braking extremal, not a sufficient braking-distance
+                    // oracle for a cold cruising state. A dwell terminates
+                    // downstream dependence earlier and already blocks the
+                    // scan above.
+                    if (!dwellBlocks &&
+                        static_cast<double>(pathLength) <= lookEnd) {
+                        tgts.push_back({static_cast<double>(pathLength) -
+                                            pc.sStart,
+                                        static_cast<double>(endVelocity),
+                                        true});
+                    }
+                }
                 std::sort(tgts.begin(), tgts.end(),
                           [](const Tgt& a, const Tgt& b) {
                               return a.s < b.s;
                           });
                 tgts.push_back({len, vT, coldLand});
+                if (dbgPiece) {
+                    std::fprintf(stderr,
+                        "  tgts i=%d sOff=%.4f n=%zu:", i, sOff,
+                        tgts.size());
+                    for (size_t ti2 = 0; ti2 < tgts.size() &&
+                         ti2 < 14; ++ti2)
+                        std::fprintf(stderr, " (%.3f,v=%.3f,c=%d)",
+                            tgts[ti2].s, tgts[ti2].v,
+                            tgts[ti2].cold ? 1 : 0);
+                    std::fprintf(stderr, "\n");
+                }
 
                 // Forward emission with lookahead: at every step the
                 // brake slack to EACH remaining target is
@@ -6719,69 +7780,180 @@ public:
                 // epsilon-scale, yet still leaves a nonzero terminal speed.
                 // Stronger decel shortens the closed-form sequence, weaker
                 // decel lengthens it, so bisection in aE gives the exact fit.
-                const auto emitBrakeFit = [&](double vT, bool cold) {
-                    if (!cold) {
-                        brakeRun(st, vT, cold, am, jm, sm, emit);
-                        return;
-                    }
-                    const double rem = sLimit - sAcc;
-                    const auto distAt = [&](double aE) {
-                        return brakeDist(st, vT, cold, am, jm, sm, aE);
-                    };
-                    // Prefer the ordinary exact-target brake whenever it fits
-                    // within the solver distance-artifact budget. Distance-only
-                    // inversion is otherwise ill-posed for stronger braking:
-                    // overshooting the target velocity can reduce the net
-                    // signed distance without representing the desired cold
-                    // target arrival.
-                    {
-                        const std::function<double(double, double, bool,
-                                                   double)> noEmit;
-                        auto exact = brakeRun(st, vT, cold, am, jm, sm,
-                                              noEmit);
-                        const bool exactOk =
-                            exact.second.v <= vT + 1e-6 * (1.0 + vT);
-                        // A brake that stops short of the boundary is
-                        // only admissible when the remainder can be
-                        // cruised at the target speed. A stop-speed
-                        // target (vT~=0) has no cruise continuation:
-                        // stopping even epsilon short strands the piece
-                        // in a zero-progress state — the exact-fit
-                        // bisection below must extend the braking
-                        // distance to cover the full remainder.
-                        if (exactOk && exact.first <= rem + kSolverEpsS &&
-                            (vT > 1e-9 ||
-                             exact.first >= rem - kSolverEpsS)) {
-                            brakeRun(st, vT, cold, am, jm, sm, emit);
-                            return;
+                // Hot caps use the coherence-depth braking arc instead: the
+                // gate measures exactly that emitted family, so zero slack
+                // means the control still fits without a marginal oracle
+                // mismatch. Truncation at the cap position is the emit()
+                // distance clamp; after crossing, the next dispatch step
+                // reassesses the remaining downstream targets.
+                // Replay the recorded cold-braking sequence. A phase may be
+                // truncated exactly at a piece end; the remaining duration is
+                // carried into the next piece unchanged. Any other truncation
+                // means the emitted state has left the planned extremal, so
+                // continuing the recording would be physically meaningless.
+                const auto emitCommittedColdBrake = [&]() -> bool {
+                    // Distance is the terminal position only up to the
+                    // solver artifact budget; the control tail is part of
+                    // the boundary contract. In particular the exact stop
+                    // extremal often ends with a snap recovery whose
+                    // positional extent is orders of magnitude below the
+                    // distance epsilon but whose omission leaves (a,j)
+                    // hot. Do not abandon those phases merely because the
+                    // long braking plateau already reached s=len.
+                    const bool targetInPiece =
+                        committedColdBrake.active &&
+                        committedColdBrake.targetS <=
+                            sOff + len + kSolverEpsS;
+                    while (committedColdBrake.active &&
+                           (len - sAcc > kSolverEpsS ||
+                            (targetInPiece &&
+                             committedColdBrake.index <
+                                 committedColdBrake.phases.size()))) {
+                        if (committedColdBrake.index >=
+                            committedColdBrake.phases.size()) {
+                            committedColdBrake.clear();
+                            break;
                         }
+                        auto& ph = committedColdBrake.phases[
+                            committedColdBrake.index];
+                        if (ph.remaining <= 1e-14) {
+                            ++committedColdBrake.index;
+                            continue;
+                        }
+                        const double sBefore = sAcc;
+                        const double use = emit(ph.sigma, ph.jh, ph.isSnap,
+                                                ph.remaining);
+                        if (use <= 0.0) {
+                            if (len - sAcc <= kSolverEpsS) break;
+                            if (dbgTopra)
+                                std::fprintf(stderr,
+                                    "[TOPRA commitStall] i=%d s=%.8g "
+                                    "phase=%zu rem=%.8g\n",
+                                    i, sAcc, committedColdBrake.index,
+                                    ph.remaining);
+                            return false;
+                        }
+                        if (use >= ph.remaining - 1e-12) {
+                            ++committedColdBrake.index;
+                            continue;
+                        }
+                        ph.remaining -= use;
+                        if (len - sAcc <= kSolverEpsS)
+                            break;   // ordinary piece-boundary truncation
+                        if (dbgTopra)
+                            std::fprintf(stderr,
+                                "[TOPRA commitTrunc] i=%d s=%.8g len=%.8g "
+                                "phase=%zu use=%.8g rem=%.8g ds=%.8g\n",
+                                i, sAcc, len, committedColdBrake.index,
+                                use, ph.remaining, sAcc - sBefore);
+                        return false;
                     }
-                    const double dStrong = distAt(am);
-                    if (!std::isfinite(dStrong) ||
-                        dStrong > rem + kSolverEpsS) {
-                        // Already infeasible even at full decel: emit the
-                        // automatic sequence so the hard miss diagnostic is
-                        // faithful instead of silently clamping.
-                        brakeRun(st, vT, cold, am, jm, sm, emit);
+                    return true;
+                };
+
+                // Record and activate the exact cold-braking sequence for
+                // the true distance to the terminal. The sequence is fitted
+                // once at the onset. Later pieces replay it verbatim rather
+                // than re-solving a parameterization whose continuation is
+                // not invariant inside the recovery tail.
+                const auto startCommittedColdBrake = [&](double vTgt,
+                                                         double tgtDist) {
+                    if (committedColdBrake.active) return true;
+                    const double sHere = sOff + sAcc;
+                    const PB rb = boundsInRange(sHere, sHere + tgtDist);
+                    const double amU = std::max(1e-12, std::min(am, rb.am));
+                    const double jmU = std::max(1e-12, std::min(jm, rb.jm));
+                    const double smU = std::max(1e-12, std::min(sm, rb.sm));
+                    const std::function<double(double, double, bool,
+                                               double)> noEmit;
+                    double aCoh = 0.0;
+                    const auto resCoh = brakeRun(st, vTgt, true,
+                                                 amU, jmU, smU, noEmit,
+                                                 -1.0, &aCoh);
+                    const double vTol = 1e-7 * (1.0 + vTgt);
+                    double aFit = aCoh;
+                    const bool cohExact =
+                        std::abs(resCoh.second.v - vTgt) <= vTol;
+                    if (cohExact && resCoh.first < tgtDist - 1e-9 &&
+                        aCoh > 1e-12) {
+                        // Invert distance over the exact-landing family.
+                        // Weaker depths add positive plateau time and hence
+                        // stretch the covered distance; depths beyond the
+                        // coherence point undershoot the terminal velocity
+                        // and are outside the admissible family.
+                        double lo = 0.0, hi = aCoh;
+                        for (int k = 0; k < 64; ++k) {
+                            const double mid = 0.5 * (lo + hi);
+                            const auto pr = brakeRun(st, vTgt, true,
+                                                     amU, jmU, smU, noEmit,
+                                                     mid);
+                            const bool exact =
+                                std::abs(pr.second.v - vTgt) <= vTol;
+                            bool tooWeak;
+                            if (!exact)
+                                tooWeak = pr.second.v > vTgt;
+                            else
+                                tooWeak = pr.first > tgtDist;
+                            if (tooWeak) lo = mid; else hi = mid;
+                        }
+                        aFit = 0.5 * (lo + hi);
+                    }
+
+                    std::vector<typename CommittedColdBrake::Phase> phases;
+                    const std::function<double(double, double, bool,
+                                               double)> record =
+                        [&](double sigma, double jh, bool isSnap,
+                            double dur) -> double {
+                            if (dur > 0.0)
+                                phases.push_back({sigma, jh, isSnap,
+                                                  dur, dur});
+                            return dur;
+                        };
+                    const auto planned = brakeRun(st, vTgt, true,
+                                                  amU, jmU, smU, record,
+                                                  aFit);
+                    if (phases.empty()) return false;
+                    committedColdBrake.clear();
+                    committedColdBrake.active = true;
+                    committedColdBrake.phases = std::move(phases);
+                    committedColdBrake.index = 0;
+                    committedColdBrake.targetS = sHere + tgtDist;
+                    committedColdBrake.vT = vTgt;
+                    committedColdBrake.plannedDistance = planned.first;
+                    committedColdBrake.aE = aFit;
+                    if (dbgTopraBrake ||
+                        (dbgPiece && dbgTopraPhase))
+                        std::fprintf(stderr,
+                            "      commitStart i=%d aE=%.10g aCoh=%.10g "
+                            "rem=%.10g planD=%.10g vEnd=%.10g phases=%zu "
+                            "tgtS=%.10g\n",
+                            i, aFit, aCoh, tgtDist, planned.first,
+                            planned.second.v,
+                            committedColdBrake.phases.size(),
+                            committedColdBrake.targetS);
+                    return true;
+                };
+
+                // `tgtDist` is the TRUE distance to the binding
+                // target — possibly pieces ahead. sLimit is clamped at
+                // the piece end for emission truncation only; fitting
+                // the arc to the clamped remainder would compress the
+                // whole braking excursion into one micro-piece.
+                const auto emitBrakeFit = [&](double vT, bool cold,
+                                              double tgtDist) {
+                    if (!cold) {
+                        // Hot caps: cold-ended braking arc fitted to the
+                        // exact remaining distance — onset excursion,
+                        // plateau, recovery. Never the velocity-targeted
+                        // shape: that one lands on the cap with negative
+                        // acceleration still applied and dives through.
+                        brakeHotArc(st, vT, tgtDist, am, jm, sm,
+                                    emit);
                         return;
                     }
-                    const double dWeak = distAt(0.0);
-                    if (!(dWeak > rem)) {
-                        // Even the weakest shedding/braking family fits with
-                        // room to spare; the target is not marginal and the
-                        // ordinary amplitude selection is appropriate.
-                        brakeRun(st, vT, cold, am, jm, sm, emit);
+                    if (!startCommittedColdBrake(vT, tgtDist))
                         return;
-                    }
-                    double lo = 0.0, hi = am;
-                    for (int k = 0; k < 48; ++k) {
-                        const double mid = 0.5 * (lo + hi);
-                        const double d = distAt(mid);
-                        if (!std::isfinite(d) || d > rem) lo = mid;
-                        else hi = mid;
-                    }
-                    const double aE = 0.5 * (lo + hi);
-                    brakeRun(st, vT, cold, am, jm, sm, emit, aE);
+                    (void)emitCommittedColdBrake();
                 };
 
                 // Termination on the exact remainder: len-sAcc is
@@ -6789,14 +7961,59 @@ public:
                 // precomputed len-eps form can differ from the
                 // accumulated sAcc by one ulp either way and spin the
                 // loop inside the artifact budget.
+                double progS = sAcc;
+                int noProg = 0;
                 while (len - sAcc > kSolverEpsS) {
+                    if (topraTiming.enabled)
+                        ++topraTiming.emissionIterations;
                     if (guard++ > 4096 || stall > 4) {
-                        if (std::getenv("TETHER_DEBUG_TOPRA"))
+                        if (dbgTopra)
                             std::fprintf(stderr,
                                 "[TOPRA stall] i=%d s=%.9f len=%.9f "
                                 "st=(%.4f,%.4f,%.4f) tIdx=%zu\n",
                                 i, sAcc, len, st.v, st.a, st.j, tIdx);
                         return false;
+                    }
+                    if (committedColdBrake.active) {
+                        disp = "brakeCommit";
+                        if (!emitCommittedColdBrake())
+                            return false;
+                        continue;
+                    }
+                    // Zero-distance-progress detection. Emission can
+                    // consume phase time while producing only denormal
+                    // distance (cap-rejected pulses truncated to their
+                    // first instant) — the stall counter never fires
+                    // because `used` stays positive and the loop spins
+                    // to the 4096 guard. When several consecutive
+                    // iterations fail to advance the piece position,
+                    // a cold state degrades to cruise at constant
+                    // velocity: constraint tracking rather than binary
+                    // pulse rejection. Cruise cannot violate any cap
+                    // the state is already below.
+                    if (sAcc - progS > 1e-9) {
+                        progS = sAcc;
+                        noProg = 0;
+                    } else if (++noProg > 8 &&
+                               st.v > 1e-9 &&
+                               std::abs(st.a) < 1e-6 &&
+                               std::abs(st.j) < 1e-6 &&
+                               st.v <= ceilingAt(sOff + sAcc) +
+                                   1e-6) {
+                        const double cu = emit(0.0, 0.0, false,
+                                               (len - sAcc) / st.v);
+                        if (dbgTopra)
+                            std::fprintf(stderr,
+                                "[TOPRA cruisefb] i=%d s=%.6f/%.6f "
+                                "v=%.4f used=%.6g\n",
+                                i, sAcc, len, st.v, cu);
+                        if (cu > 0.0) {
+                            stall = 0;
+                            noProg = 0;
+                            progS = sAcc;
+                            continue;
+                        }
+                        noProg = 0;
                     }
                     // Consume targets the trajectory has crossed. Interior
                     // caps are hot crossings usually located mid-phase:
@@ -6812,7 +8029,7 @@ public:
                         if (tgts[tIdx].cold &&
                             st.v >
                             tgts[tIdx].v + 1e-5 * (1.0 + tgts[tIdx].v)) {
-                            if (std::getenv("TETHER_DEBUG_TOPRA"))
+                            if (dbgTopra)
                                 std::fprintf(stderr,
                                     "[TOPRA miss] i=%d st.v=%.4f > "
                                     "tg.v=%.4f @s=%.4f/%.4f a=%.4f "
@@ -6838,23 +8055,172 @@ public:
                     // are a pure hot-state question. Cold boundaries are
                     // different: the velocity is only an upper bound, but
                     // the hot state must be shed to (a,j)=0 before the
-                    // boundary because the backward sweep assumes cold
-                    // boundary states. Below the cap the feasibility
+                    // boundary: cold state is the physical dwell/endpoint
+                    // contract, not merely a velocity value. Below the cap
+                    // the feasibility
                     // question is therefore bleed distance first, not a
                     // cold pulse that artificially reaches the cap speed.
+                    double carryKeyV = std::numeric_limits<double>::quiet_NaN();
+                    double carryKeyA = 0.0, carryKeyJ = 0.0;
+                    double carryKeyS = 0.0, carryKeyJm = 0.0,
+                           carryKeySm = 0.0;
+                    double carryValue = 0.0;
+                    bool carryValid = false;
+                    struct ArcCacheEntry {
+                        double vT, am, jm, sm, dist;
+                    };
+                    std::vector<ArcCacheEntry> arcCache;
+                    double arcCacheV = std::numeric_limits<double>::quiet_NaN();
+                    double arcCacheA = 0.0, arcCacheJ = 0.0;
+                    double arcCacheS = 0.0;
+                    bool arcCacheValid = false;
                     const auto targetViolation =
                         [&](const HotSt& q, double rem,
                             const Tgt& tg) -> double {
-                        if (!tg.cold)
-                            return exactHotViolation(q, rem, tg.v);
+                        if (topraTiming.enabled)
+                            ++topraTiming.targetViolations;
                         const double scale =
                             std::max(1.0, tg.v) /
                             std::max(1.0, rem);
+                        const double sTgt = sOff + tg.s;
+                        const double sQ = sTgt - rem;
+                        if (!tg.cold) {
+                            // Hot-cap feasibility in the SAME arc family
+                            // the emission uses — the cold-ended braking
+                            // arc. Gate = emission consistency: zero
+                            // slack means the emitted control exactly
+                            // still fits, never earlier (lost time) or
+                            // later (the dive cascade). The max-braking
+                            // oracle is the wrong measure here — it
+                            // ends at rest without the recovery tail,
+                            // so it underestimates the distance the
+                            // emitted arc physically needs.
+                            // Positional authority cannot be represented
+                            // by the weakest bound over the whole distance
+                            // to the target: that would apply a downstream
+                            // low-authority piece retroactively to control
+                            // exercised millimetres upstream, choking every
+                            // snap pulse to the downstream jerk bound (the
+                            // mixed-authority Zeno). Measure first with the
+                            // exact piece the arc starts in. Only when that
+                            // best-local arc would actually cross a piece
+                            // boundary do we widen the span and remeasure
+                            // with the weakest authority over the widened
+                            // span. The iteration is monotone in span and
+                            // stops when the measured arc lies inside the
+                            // span whose minimum authority certified it —
+                            // a conservative but much less restrictive
+                            // inner approximation of the piecewise-optimal
+                            // control.
+                            double sQc = std::clamp(
+                                sQ, 0.0, static_cast<double>(pathLength));
+                            size_t piA = pieceIndexAt(
+                                std::min(static_cast<double>(pathLength),
+                                         sQc + 1e-10));
+                            while (piA < splits.size() &&
+                                   splits[piA].s <= sQc + 1e-10)
+                                ++piA;
+                            piA = std::min(piA, splits.size());
+                            const PB pbA = pbCache[piA];
+                            const double amA = std::min(am, pbA.am);
+                            const double jmA = std::min(jm, pbA.jm);
+                            const double smA = std::min(sm, pbA.sm);
+                            // The coherence-arc distance is independent of
+                            // the remaining target distance; it depends only
+                            // on the candidate state, terminal cap and
+                            // authority. Dense envelope scans repeat the same
+                            // cap values at many positions (periodic stamps
+                            // and symmetric junctions), so memoize exact
+                            // inputs within one candidate-state scan. This is
+                            // a pure value cache: hits reuse the same
+                            // deterministic solve rather than approximating
+                            // or interpolating it.
+                            const bool arcStateHit = arcCacheValid &&
+                                arcCacheV == q.v && arcCacheA == q.a &&
+                                arcCacheJ == q.j && arcCacheS == sQc;
+                            if (!arcStateHit) {
+                                arcCache.clear();
+                                arcCacheV = q.v; arcCacheA = q.a;
+                                arcCacheJ = q.j; arcCacheS = sQc;
+                                arcCacheValid = true;
+                            }
+                            const auto arcDistCached =
+                                [&](double vT2, double am2, double jm2,
+                                    double sm2, bool useCarry) {
+                                for (const auto& ce : arcCache) {
+                                    if (ce.vT == vT2 && ce.am == am2 &&
+                                        ce.jm == jm2 && ce.sm == sm2)
+                                        return ce.dist;
+                                }
+                                const double d = useCarry
+                                    ? hotArcDistWithCarry(
+                                        q, vT2, am2, jm2, sm2, carryValue)
+                                    : hotArcDist(
+                                        q, vT2, am2, jm2, sm2);
+                                arcCache.push_back(
+                                    {vT2, am2, jm2, sm2, d});
+                                return d;
+                            };
+                            const bool carryHit = carryValid &&
+                                carryKeyV == q.v && carryKeyA == q.a &&
+                                carryKeyJ == q.j && carryKeyS == sQc &&
+                                carryKeyJm == jmA && carryKeySm == smA;
+                            if (!carryHit) {
+                                carryValue = hotBleedCarry(q, jmA, smA);
+                                carryKeyV = q.v; carryKeyA = q.a;
+                                carryKeyJ = q.j; carryKeyS = sQc;
+                                carryKeyJm = jmA; carryKeySm = smA;
+                                carryValid = true;
+                            }
+                            double aD = arcDistCached(
+                                tg.v, amA, jmA, smA, true);
+                            if (std::isfinite(aD) && aD < rem) {
+                                const double endA = piA < splits.size()
+                                    ? splits[piA].s
+                                    : static_cast<double>(pathLength);
+                                if (sQc + aD > endA + 1e-9) {
+                                    double spanEnd = std::min(
+                                        sTgt, sQc + aD);
+                                    for (int adaptiveIt = 0;
+                                         adaptiveIt < 8; ++adaptiveIt) {
+                                        const PB rs = boundsInRange(
+                                            sQc, spanEnd);
+                                        const double amR = std::min(am, rs.am);
+                                        const double jmR = std::min(jm, rs.jm);
+                                        const double smR = std::min(sm, rs.sm);
+                                        const double dR = arcDistCached(
+                                            tg.v, amR, jmR, smR, false);
+                                        aD = dR;
+                                        if (!std::isfinite(dR) ||
+                                            dR >= rem ||
+                                            sQc + dR <= spanEnd + 1e-9)
+                                            break;
+                                        spanEnd = std::min(sTgt, sQc + dR);
+                                    }
+                                }
+                            }
+                            if (!std::isfinite(aD)) return 1e6;
+                            return (aD - rem) * scale;
+                        }
+                        // Cold-target measurements still use the weakest
+                        // raw bounds over the remaining target range as a
+                        // conservative executable inner model. Unlike hot
+                        // caps they can require a long committed braking
+                        // extremal; using a stronger upstream piece for the
+                        // whole continuation would be unsound there. The
+                        // tiny look past the target carries the authority
+                        // of the piece being entered at a boundary.
+                        const PB rb = boundsInRange(
+                            sQ, std::min(static_cast<double>(pathLength),
+                                         sTgt + 1e-7));
+                        const double amU = std::min(am, rb.am);
+                        const double jmU = std::min(jm, rb.jm);
+                        const double smU = std::min(sm, rb.sm);
                         // Above the cap this is a true braking problem and
                         // the emitted brake distance is the exact measure.
                         if (q.v > tg.v + tgtEase(tg.v)) {
                             const double bD = brakeDist(
-                                q, tg.v, true, am, jm, sm);
+                                q, tg.v, true, amU, jmU, smU);
                             if (!std::isfinite(bD)) return 1e6;
                             return (bD - rem) * scale;
                         }
@@ -6877,11 +8243,11 @@ public:
                                 ds1 += d;
                                 return dur;
                             };
-                        bleedRun(q1, meas, am, jm, sm);
+                        bleedRun(q1, meas, amU, jmU, smU);
                         double need = ds1;
                         if (q1.v > tg.v + tgtEase(tg.v)) {
                             const double bD = brakeDist(
-                                q1, tg.v, true, am, jm, sm);
+                                q1, tg.v, true, amU, jmU, smU);
                             if (!std::isfinite(bD)) return 1e6;
                             need += bD;
                         }
@@ -6902,14 +8268,19 @@ public:
                     double bestSlack =
                         std::numeric_limits<double>::infinity();
                     size_t bind = tgts.size();
-                    for (size_t k = tIdx; k < tgts.size(); ++k) {
+                    // No position-based scan cutoff: the coherence-arc
+                    // distance is not bounded by the max-brake-to-rest
+                    // distance (the recovery tail near vT can be
+                    // arbitrarily longer), so horizon skipping is unsound.
+                    const size_t scanEnd = tgts.size();
+                    for (size_t k = tIdx; k < scanEnd; ++k) {
                         const double remK = tgts[k].s - sAcc;
                         // Exact immediate-braking feasibility against
                         // every downstream target. This must be evaluated
                         // even when the current scalar speed is below the
                         // cap: positive hotness can first raise velocity
-                        // and make the target unreachable — the cold
-                        // scalar sweep could not represent that case.
+                        // and make the target unreachable — a scalar
+                        // velocity-only lookahead cannot represent that.
                         const double slack =
                             -targetViolation(st, remK, tgts[k]);
                         if (slack < bestSlack) {
@@ -6917,40 +8288,91 @@ public:
                             bind = k;
                         }
                     }
-                    if (dbgPiece)
+                    if (dbgPiece) {
                         std::fprintf(stderr,
                             "  iter i=%d s=%.8g st=(%.8g,%.8g,%.8g) "
-                            "env=%.8g dv=%.8g slack=%.8g bind=%zu cold=%d\n",
+                            "env=%.8g dv=%.8g slack=%.8g bind=%zu cold=%d "
+                            "ceil=%.6g lim=(%.4g,%.4g,%.4g) viab=%d\n",
                             i, sAcc, st.v, st.a, st.j, envNow, dv,
                             bestSlack, bind,
-                            bind < tgts.size() ? (int)tgts[bind].cold : -1);
+                            bind < tgts.size() ? (int)tgts[bind].cold : -1,
+                            ceilingAt(sOff + sAcc), am, jm, sm,
+                            (int)SnapBrakingOracle::viableState(
+                                st.a, st.j, am, jm, sm));
+                        if (bind < tgts.size() && !tgts[bind].cold) {
+                            const double aD = hotArcDist(
+                                st, tgts[bind].v, am, jm, sm);
+                            double aE2=0,tp2=0,ve2=0;
+                            const double dC = solveHotArcCoh(
+                                st, tgts[bind].v, am, jm, sm,
+                                aE2, tp2, ve2);
+                            std::fprintf(stderr,
+                                "    hotprobe tgtV=%.8g aD=%.8g aE=%.6g "
+                                "tp=%.6g vEnd=%.6g rem=%.6g\n",
+                                tgts[bind].v, aD, aE2, tp2, ve2,
+                                tgts[bind].s - sAcc);
+                            (void)dC;
+                        }
+                    }
+                    if (dbgPiece && dbgTopraScan) {
+                        for (size_t k = tIdx;
+                             k < std::min(tgts.size(), tIdx + 24); ++k) {
+                            const double remK = tgts[k].s - sAcc;
+                            std::fprintf(stderr,
+                                "    scan k=%zu rem=%.6g v=%.6g vio=%.6g\n",
+                                k, remK, tgts[k].v,
+                                targetViolation(st, remK, tgts[k]));
+                        }
+                    }
                     // Emit-capable bleed with post-bleed brake
                     // feasibility: simulate the bleed first, then
                     // require the brake to every later decel/cold
                     // target still to fit — the bleed itself eats
                     // braking distance.
-                    const auto tryBleed = [&]() -> bool {
+                    const auto tryBleed = [&](size_t* failTgt = nullptr) -> bool {
+                        if (failTgt) *failTgt = tgts.size();
                         if (std::abs(st.a) < 1e-9 &&
                             std::abs(st.j) < 1e-9)
                             return false;
                         HotSt q1 = st;
                         double ds1 = 0.0;
+                        bool authFail = false;
                         const std::function<double(double, double,
                                                    bool, double)>
                             meas =
                                 [&](double sigma, double jh,
                                     bool isSnap, double dur) {
-                                    const double d = isSnap
-                                        ? dsSnap(q1, sigma, dur)
-                                        : dsSing(q1, jh, dur);
-                                    if (isSnap)
-                                        applySnap(q1, sigma, dur);
-                                    else
-                                        applySing(q1, jh, dur);
-                                    ds1 += d;
+                                    // Subsample the exact control legs so
+                                    // a piece-boundary crossing cannot hide
+                                    // inside one constant-jerk phase. The
+                                    // integration itself remains exact;
+                                    // this is only the positional authority
+                                    // audit along it.
+                                    constexpr int nSub = 6;
+                                    double tPrev = 0.0;
+                                    for (int si2 = 1; si2 <= nSub; ++si2) {
+                                        const double tNow =
+                                            dur * si2 / nSub;
+                                        const double dt = tNow - tPrev;
+                                        if (dt <= 0.0) continue;
+                                        const double d = isSnap
+                                            ? dsSnap(q1, sigma, dt)
+                                            : dsSing(q1, jh, dt);
+                                        if (isSnap)
+                                            applySnap(q1, sigma, dt);
+                                        else
+                                            applySing(q1, jh, dt);
+                                        ds1 += d;
+                                        tPrev = tNow;
+                                        if (authorityViolAt(
+                                                q1, sOff + sAcc + ds1) >
+                                            1e-9)
+                                            authFail = true;
+                                    }
                                     return dur;
                                 };
                         bleedRun(q1, meas, am, jm, sm);
+                        if (authFail) return false;
                         const double dsEnd = sAcc + ds1;
                         for (size_t k = tIdx; k < tgts.size(); ++k) {
                             const double remK = tgts[k].s - dsEnd;
@@ -6960,8 +8382,10 @@ public:
                             // may continue rising. It is legal only when
                             // exact maximum braking from the post-bleed
                             // state still satisfies every downstream cap.
-                            if (vio > scaledEps(remK, tgts[k]))
+                            if (vio > scaledEps(remK, tgts[k])) {
+                                if (failTgt) *failTgt = k;
                                 return false;
+                            }
                         }
                         bleedRun(st, emit, am, jm, sm);
                         return true;
@@ -6969,7 +8393,8 @@ public:
                     // A) Bleed (a,j)→0 when the accel-state energy
                     // would carry v to the env cap, or when a cold
                     // target's shed distance is already overdue.
-                    const double capA = envNow;
+                    const double ceilHere = ceilingAt(sOff + sAcc);
+                    const double capA = std::min(envNow, ceilHere);
                     bool wantBleed =
                         st.v + dv >= capA - 1e-9 * (1.0 + capA);
                     if (!wantBleed) {
@@ -6984,6 +8409,68 @@ public:
                     }
                     if (wantBleed && (disp = "bleed", tryBleed()))
                         continue;
+                    // A2) Velocity itself above the compound surface
+                    // min(env, ceiling): neither bleeding (which only
+                    // sheds (a,j) and lets velocity keep rising) nor
+                    // cruising (every pulse bisects to zero at the
+                    // contact) is legal. The exact recovery is a brake
+                    // onto the constraint surface itself. The ceiling
+                    // is position-dependent, so this is evaluated
+                    // again every iteration — where the surface keeps
+                    // dropping, successive small corrections track its
+                    // slope; where it rises, acceleration resumes
+                    // through the shaped admission.
+                    if (!(bind < tgts.size() && bestSlack <= 1e-9) &&
+                        st.v > capA + envEase(st.v)) {
+                        // A state already inside a braking extremal must
+                        // continue that extremal. Retargeting the scalar
+                        // ceiling speed here produces the inverse control:
+                        // the tiny velocity gap selects a shallow hot arc
+                        // whose first action is positive jerk, bleeding
+                        // away precisely the deceleration the descending
+                        // ceiling requires. When the binding terminal is
+                        // cold, its distance-fitted brake is the coherent
+                        // continuation; the scalar ceiling is only the
+                        // certificate that made braking necessary.
+                        // The binding slack is velocity-scaled. Recover
+                        // the raw distance margin before deciding that an
+                        // already braking state belongs to the cold target:
+                        // a hot-cap braking transient can otherwise be
+                        // misinterpreted as terminal braking tens of
+                        // millimetres before the stop is due.
+                        double rawSlack =
+                            std::numeric_limits<double>::infinity();
+                        if (bind < tgts.size()) {
+                            const double remBind =
+                                std::max(1e-9, tgts[bind].s - sAcc);
+                            const double scBind =
+                                std::max(1.0, tgts[bind].v) /
+                                std::max(1.0, remBind);
+                            rawSlack = bestSlack /
+                                std::max(scBind, 1e-12);
+                        }
+                        const bool continuingColdBrake =
+                            bind < tgts.size() && tgts[bind].cold &&
+                            rawSlack <= 0.02 &&
+                            (st.a < -1e-8 || st.j < -1e-8);
+                        disp = continuingColdBrake ? "brakeCeilCold"
+                                                   : "brakeCeil";
+                        const double sBefore = sAcc;
+                        if (continuingColdBrake) {
+                            sLimit = std::min(tgts[bind].s, len);
+                            emitBrakeFit(tgts[bind].v, true,
+                                         tgts[bind].s - sAcc);
+                            sLimit = len;
+                        } else {
+                            emitBrakeFit(capA, false, len - sAcc);
+                        }
+                        if (dbgPiece)
+                            std::fprintf(stderr,
+                                "    brakeCeil capA=%.8g progress=%.8g "
+                                "st=(%.8g,%.8g,%.8g)\n",
+                                capA, sAcc - sBefore, st.v, st.a, st.j);
+                        continue;
+                    }
                     // B) Brake slack exhausted → max-brake to the
                     // binding target (may span several caps).
                     if (bind < tgts.size() && bestSlack <= 1e-9) {
@@ -6994,15 +8481,31 @@ public:
                         // distance. The exact bleed is the legal action;
                         // if it does not fit, no admissible control can
                         // rescue the already-committed state.
-                        if (tgts[bind].v >
+                        if (tgts[bind].cold &&
+                            tgts[bind].v >
                             st.v + tgtEase(tgts[bind].v)) {
                             if ((disp = "bleedCold", tryBleed()))
                                 continue;
+                            if (dbgTopra)
+                                std::fprintf(stderr,
+                                    "[TOPRA noctl] i=%d s=%.8g st=(%.8g,"
+                                    "%.8g,%.8g) tgtV=%.8g cold bleed "
+                                    "infeasible\n",
+                                    i, sAcc, st.v, st.a, st.j,
+                                    tgts[bind].v);
                             return false;
                         }
                         disp = "brakeB";
-                        sLimit = tgts[bind].s;
-                        emitBrakeFit(tgts[bind].v, tgts[bind].cold);
+                        sLimit = std::min(tgts[bind].s, len);
+                        const double sBefore = sAcc;
+                        emitBrakeFit(tgts[bind].v, tgts[bind].cold,
+                                     tgts[bind].s - sAcc);
+                        if (dbgPiece)
+                            std::fprintf(stderr,
+                                "    brakeFit tgtV=%.8g cold=%d "
+                                "progress=%.8g st=(%.8g,%.8g,%.8g)\n",
+                                tgts[bind].v, (int)tgts[bind].cold,
+                                sAcc - sBefore, st.v, st.a, st.j);
                         sLimit = len;
                         continue;
                     }
@@ -7027,18 +8530,59 @@ public:
                     // switch is found by the urgency bisection.
                     double sigma = 0.0, jh = 0.0, dur = 0.0;
                     bool isSnap = false;
-                    const bool atCap =
-                        dv <= 1e-6 &&
+                    // Constraint tracking must treat the backward-pass
+                    // ceiling exactly like the envelope: a state riding
+                    // the ceiling cannot accelerate — every pulse is
+                    // bisected to zero length at the contact, which is
+                    // the binary-rejection Zeno. Cruising at constant
+                    // velocity is the legal ceiling-following action;
+                    // where the ceiling drops ahead, the ceiling-contact
+                    // urgency bisects the cruise and the braking target
+                    // logic takes over. The ease band absorbs the cell
+                    // quantisation of the ceiling surface.
+                    const double ceilNow = ceilingAt(sOff + sAcc);
+                    // Ceiling-riding is only the correct tracking action
+                    // where the surface does not rise ahead: a rising
+                    // ceiling means the binding constraint recedes and
+                    // acceleration is exactly what feasibility admits —
+                    // cruising would freeze velocity at the local cap
+                    // value while the surface lifts away (the rapid-
+                    // travel regression). The envelope is a hard global
+                    // cap and is tested on its own; capA=min(env,ceil)
+                    // must not classify a ceiling contact as an envelope
+                    // ride.
+                    const double ceilAhead =
+                        ceilingAt(sOff + sAcc + 1.0);
+                    const bool ceilRising =
+                        ceilAhead > ceilNow + 1e-6;
+                    const bool ceilFalling =
+                        ceilAhead < ceilNow - 1e-6;
+                    const bool atEnv =
                         st.v >= envNow - envEase(envNow);
-                    if (atCap && (std::abs(st.a) > 1e-9 ||
-                                  std::abs(st.j) > 1e-9)) {
+                    const bool atCeiling =
+                        !atEnv && !ceilRising &&
+                        st.v >= ceilNow - std::max(1e-6, 2e-3 * ceilNow);
+                    const bool atCap =
+                        dv <= 1e-6 && (atEnv || atCeiling);
+                    const bool hotNow =
+                        std::abs(st.a) > 1e-9 || std::abs(st.j) > 1e-9;
+                    // A descending backward ceiling is not a cold velocity
+                    // cap: its reverse-extremal states carry braking
+                    // acceleration and jerk. Bleeding that hotness as if it
+                    // were residual destroys the required braking arc mid-
+                    // flight. Preserve braking-oriented hotness there and
+                    // let the urgency/brake dispatch own the continuation.
+                    const bool brakeHotnessOnCeiling =
+                        atCeiling && ceilFalling &&
+                        (st.a < -1e-9 || st.j < -1e-9);
+                    if (atCap && hotNow && !brakeHotnessOnCeiling) {
                         // Tiny residual (a,j): kill it and land
                         // back on the ceiling.
                         disp = "killRes";
                         bleedRun(st, emit, am, jm, sm);
                         continue;
                     }
-                    if (atCap) {
+                    if (atCap && !hotNow) {
                         disp = "cruise";
                         isSnap = false;
                         jh = 0.0;
@@ -7064,22 +8608,87 @@ public:
                             sAcc, sLimit);
                     auto urgent = [&](double tau,
                                       bool headroom = true) -> double {
+                        if (topraTiming.enabled) ++topraTiming.urgentEvals;
                         HotSt q = st;
                         const double dq = isSnap
                             ? dsSnap(st, sigma, tau)
                             : dsSing(st, jh, tau);
                         if (isSnap) applySnap(q, sigma, tau);
                         else applySing(q, jh, tau);
-                        const double envQ = envAt(sOff + sAcc + dq);
-                        const double dv2 = bleedDv(q, am, jm, sm);
-                        // Envelope ceiling: the bleed-back must stay
-                        // under the envelope at every point. The ease
-                        // band absorbs envAt's certification margin —
-                        // an at-cap state reads ~1e-9·v over the
-                        // margin-scaled envelope, which is not a
-                        // violation and must not bisect the phase.
-                        double u = q.v + dv2 - envQ - envEase(q.v);
+                        // Shaped-arrival admission: the bleed-to-zero
+                        // trajectory from the candidate end state must
+                        // stay under the compound constraint min(env,
+                        // backward ceiling) along its whole path. The
+                        // max-braking ceiling-contact check below is
+                        // necessary but not sufficient — it admits
+                        // states whose only rescue dives velocity far
+                        // below the ceiling and re-accelerates, the
+                        // sawtooth whose full-authority corrections dig
+                        // the deep jerk holes. The bleed family is the
+                        // exact time-optimal arrival shape at a
+                        // sustained velocity constraint, so acceleration
+                        // candidates outside its admission are cut here.
+                        // The ease band absorbs the certification
+                        // margins of both constraint surfaces.
+                        const double uBleed = bleedCeilViol(
+                            q, sOff + sAcc + dq, am, jm, sm) -
+                            envEase(q.v);
+                        double u = uBleed;
+                        double uCc = -1e18, uTg = -1e18;
+                        const bool uDbg = dbgPiece &&
+                            dbgTopraUdebug;
+                        // Ceiling contact: the forward maximum-braking
+                        // trajectory from the candidate state must stay
+                        // below the backward-pass ceiling everywhere.
+                        // The ceiling is built to arrive at terminals
+                        // with zero acceleration, so its velocity is
+                        // strictly below what max braking can achieve
+                        // at the same positions — the comparison fires
+                        // exactly early enough to leave room for the
+                        // acceleration reversal that the iteration-1
+                        // marginal gate could not represent. Positions
+                        // are dense near the state and sparse far out;
+                        // both compared curves are smooth extremals of
+                        // the same family, so the sampling error is
+                        // second-order.
+                        if (sOff + sAcc + dq <
+                            static_cast<double>(pathLength)) {
+                            const double sBase = sOff + sAcc + dq;
+                            const double horizon =
+                                std::min(brakeWindow,
+                                    static_cast<double>(pathLength) -
+                                        sBase);
+                            if (horizon > 0.0) {
+                                constexpr int nSmp = 24;
+                                const BrakeExtremal brakeExtremal =
+                                    brakeOracle.maxBrake(q.v, q.a, q.j);
+                                for (int si2 = 0; si2 < nSmp; ++si2) {
+                                    const double f =
+                                        static_cast<double>(si2 + 1) /
+                                            nSmp;
+                                    const double d = horizon * f * f;
+                                    if (topraTiming.enabled)
+                                        ++topraTiming.brakeStateSamples;
+                                    const auto qs2 =
+                                        brakeOracle.brakeStateAtDistance(
+                                            q.v, q.a, q.j, d, brakeExtremal);
+                                    const double cv =
+                                        ceilingAt(sBase + d);
+                                    if (cv ==
+                                        std::numeric_limits<double>::
+                                            max())
+                                        continue;
+                                    uCc = std::max(uCc,
+                                        qs2.v - cv - envEase(qs2.v));
+                                    u = std::max(u,
+                                        qs2.v - cv - envEase(qs2.v));
+                                    if (qs2.stopped) break;
+                                }
+                            }
+                        }
+                        const double uDone = envEase(st.v);
                         for (size_t k = tIdx; k < tgts.size(); ++k) {
+                            if (u > uDone) break;
                             const double remK =
                                 tgts[k].s - sAcc - dq;
                             if (remK <= 0.0) {
@@ -7108,6 +8717,15 @@ public:
                                 HotSt qx = st;
                                 if (isSnap) applySnap(qx, sigma, tauX);
                                 else applySing(qx, jh, tauX);
+                                // Dynamic bounds are positional state
+                                // constraints independent of the velocity
+                                // cap semantics: a crossing that carries
+                                // jerk/acceleration the entered piece
+                                // cannot command is already infeasible at
+                                // the crossing instant, even when every
+                                // downstream velocity measure still fits.
+                                u = std::max(u, authorityViolAt(
+                                    qx, sOff + tgts[k].s));
                                 if (tgts[k].cold) {
                                     u = std::max(u, targetViolation(
                                         qx, 0.0, tgts[k]));
@@ -7126,26 +8744,41 @@ public:
                             // velocity-space oracle violation; converting
                             // the distance epsilon into that scale creates
                             // spurious zero-progress brake commands.
-                            u = std::max(
-                                u, targetViolation(q, remK, tgts[k]) +
-                                       (headroom && tgts[k].cold
-                                            ? scaledEps(remK, tgts[k])
-                                            : 0.0));
+                            const double tvK =
+                                targetViolation(q, remK, tgts[k]) +
+                                (headroom && tgts[k].cold
+                                     ? scaledEps(remK, tgts[k])
+                                     : 0.0);
+                            uTg = std::max(uTg, tvK);
+                            u = std::max(u, tvK);
                         }
+                        if (uDbg)
+                            std::fprintf(stderr,
+                                "      ucmp tau=%.3g bleed=%.6g cc=%.6g "
+                                "tg=%.6g u=%.6g\n",
+                                tau, uBleed, uCc, uTg, u);
                         return u;
                     };
                     if (dbgPiece)
                         std::fprintf(stderr,
                             "    urgentEdges dur=%.8g uDur=%.8g u0=%.8g "
-                            "ease=%.8g\n",
+                            "ease=%.8g probe=(%.4g,%.4g,%.4g,%.4g)\n",
                             dur, dur > 1e-14 ? urgent(dur) : 0.0,
-                            urgent(0.0, false), envEase(st.v));
-                    if (dur > 1e-14 && urgent(dur) > 0.0 &&
+                            urgent(0.0, false), envEase(st.v),
+                            urgent(0.0), urgent(1e-9 * dur),
+                            urgent(1e-3 * dur), urgent(0.3 * dur));
+                    if (dur > 1e-14 && urgent(dur) > envEase(st.v) &&
                         urgent(0.0, false) <= envEase(st.v)) {
                         double lo = 0.0, hi = dur;
-                        for (int k = 0; k < 48; ++k) {
+                        // 32 halvings resolve machine-scale phase times far
+                        // below the positional solver epsilon after velocity
+                        // scaling. Longer fixed bisection only multiplies
+                        // the downstream target measurements by roundoff-level
+                        // root refinement.
+                        for (int k = 0; k < 32; ++k) {
                             const double mid = 0.5 * (lo + hi);
-                            (urgent(mid) > 0.0) ? hi = mid : lo = mid;
+                            (urgent(mid) > 0.0)
+                                ? hi = mid : lo = mid;
                         }
                         dur = 0.5 * (lo + hi);
                         if (dbgPiece)
@@ -7169,35 +8802,112 @@ public:
                                     tgtEase(tgts[bind].v) &&
                                 st.v > 1e-9) {
                                 disp = "cruiseTarget";
-                                sLimit = tgts[bind].s;
+                                sLimit = std::min(tgts[bind].s, len);
                                 emit(0.0, 0.0, false,
                                      (tgts[bind].s - sAcc) / st.v);
                                 sLimit = len;
                                 continue;
                             }
-                            // If the state is at/above the target speed,
-                            // shedding (a,j) cannot reduce velocity —
-                            // braking is the only useful action. Trying
-                            // the bleed first is a no-op under a huge
-                            // snap bound (it instantaneously resets j
-                            // and then the same state recurs).
+                            // Marginal contact: the candidate pulse
+                            // bisects to zero, so acceleration is
+                            // infeasible *right now*. That contact says
+                            // nothing about braking — the correct action
+                            // depends on the state and on why the
+                            // contact binds. A hot state must first shed
+                            // its committed (a,j) — the exact feasibility-
+                            // checked bleed — which either lands it cold
+                            // on the constraint surface (cruise resumes
+                            // next iteration) or is itself infeasible,
+                            // in which case the carry genuinely violates
+                            // and braking is the only mitigation. A cold
+                            // state at a marginal cap contact is already
+                            // at the maximum feasible speed: cruising is
+                            // the time-optimal action and the zero-length
+                            // emission below degrades into the stall
+                            // cruise. Braking toward a far target while
+                            // the slack scan still reports positive
+                            // margin is never time-optimal — it produces
+                            // the shallow distance-fitted brake that
+                            // stretches over the whole remainder instead
+                            // of the late maximal-depth deceleration.
+                            const bool hotNow =
+                                std::abs(st.a) > 1e-8 ||
+                                std::abs(st.j) > 1e-8;
+                            bool bleedFailed = false;
+                            size_t bleedFailTgt = tgts.size();
+                            if (hotNow) {
+                                if ((disp = "bleedB0",
+                                     tryBleed(&bleedFailTgt)))
+                                    continue;
+                                bleedFailed = true;
+                            }
+                            // A failed bleed at positive binding slack is
+                            // not licence to brake for the far terminal
+                            // stop, nor to retarget the instantaneous
+                            // ceiling speed: both confuse the certificate
+                            // with the constraint that actually rejected
+                            // the bleed. Brake to the first downstream
+                            // target whose post-bleed arrival is infeasible
+                            // — normally the nearby hot cap whose crossing
+                            // the velocity carry would overshoot. When the
+                            // binding slack is already marginal the ordinary
+                            // branch below must own the terminal brake; a
+                            // scaled slack of a few epsilon is zero for
+                            // control purposes, not a positive margin.
+                            if (bleedFailed && bind < tgts.size()) {
+                                const double remB =
+                                    tgts[bind].s - sAcc;
+                                const double marginal =
+                                    scaledEps(remB, tgts[bind]);
+                                if (bestSlack > marginal) {
+                                    const size_t kT =
+                                        bleedFailTgt < tgts.size()
+                                            ? bleedFailTgt : bind;
+                                    disp = bleedFailTgt < tgts.size()
+                                        ? "brakeBleedTgt" : "brakeCeilB0";
+                                    sLimit = std::min(tgts[kT].s, len);
+                                    emitBrakeFit(tgts[kT].v,
+                                                 tgts[kT].cold,
+                                                 tgts[kT].s - sAcc);
+                                    sLimit = len;
+                                    continue;
+                                }
+                            }
                             if (bind < tgts.size() &&
-                                st.v >= tgts[bind].v -
-                                    tgtEase(tgts[bind].v)) {
+                                (bleedFailed ||
+                                 st.v >= tgts[bind].v -
+                                     tgtEase(tgts[bind].v)) &&
+                                (bestSlack <= 1e-9 || bleedFailed)) {
+                                // bleedFailed means the natural hotness
+                                // decay carries v beyond what exact
+                                // braking can still recover — braking
+                                // *now* is the only feasible action,
+                                // regardless of the instantaneous
+                                // velocity relative to the cap: the
+                                // committed carry, not v, decides. The
+                                // v>=cap guard still applies to hot
+                                // states whose bleed is legal, where
+                                // braking early toward a distant cap
+                                // would manufacture the shallow stretch
+                                // brake.
                                 disp = "brakeB0";
-                                sLimit = tgts[bind].s;
+                                sLimit = std::min(tgts[bind].s, len);
                                 emitBrakeFit(tgts[bind].v,
-                                             tgts[bind].cold);
+                                             tgts[bind].cold,
+                                             tgts[bind].s - sAcc);
                                 sLimit = len;
                                 continue;
                             }
-                            if ((disp = "bleedB0", tryBleed()))
+                            if (!hotNow &&
+                                (disp = "bleedB0", tryBleed()))
                                 continue;
-                            if (bind < tgts.size()) {
+                            if (bind < tgts.size() &&
+                                bestSlack <= 1e-9) {
                                 disp = "brakeB0";
-                                sLimit = tgts[bind].s;
+                                sLimit = std::min(tgts[bind].s, len);
                                 emitBrakeFit(tgts[bind].v,
-                                             tgts[bind].cold);
+                                             tgts[bind].cold,
+                                             tgts[bind].s - sAcc);
                                 sLimit = len;
                                 continue;
                             }
@@ -7212,8 +8922,9 @@ public:
                             continue;
                         if (bind < tgts.size()) {
                             disp = "brakeOD";
-                            sLimit = tgts[bind].s;
-                            emitBrakeFit(tgts[bind].v, tgts[bind].cold);
+                            sLimit = std::min(tgts[bind].s, len);
+                            emitBrakeFit(tgts[bind].v, tgts[bind].cold,
+                                         tgts[bind].s - sAcc);
                             sLimit = len;
                             continue;
                         }
@@ -7221,7 +8932,7 @@ public:
                     }
                     const double used = emit(sigma, jh, isSnap, dur);
                     if (used <= 0.0) {
-                        if (std::getenv("TETHER_DEBUG_TOPRA"))
+                        if (dbgTopra)
                             std::fprintf(stderr,
                                 "[TOPRA emit fail] i=%d s=%.4f/%.4f "
                                 "st=(%.4f,%.4f,%.4f) "
@@ -7229,14 +8940,28 @@ public:
                                 i, sAcc, len, st.v, st.a, st.j,
                                 sigma, jh, isSnap ? 1 : 0, dur);
                         ++stall;
-                        // Cover a tiny residual to the piece end
-                        // with a j=0 hold rather than spin.
-                        if (len - sAcc < 1e-4 && st.v > 1e-9 &&
-                            std::abs(st.a) < 1e-9 &&
-                            std::abs(st.j) < 1e-9) {
-                            emit(0.0, 0.0, false,
+                        // Constraint-tracking degradation: a cold
+                        // state whose accel emission was rejected
+                        // rides the nearest cap — the correct action
+                        // is cruise at constant velocity, never a
+                        // binary retry of the same dispatch. Cruise
+                        // cannot violate any cap the state is below,
+                        // and it ends exactly at the piece end.
+                        if (st.v > 1e-9 &&
+                            std::abs(st.a) < 1e-6 &&
+                            std::abs(st.j) < 1e-6 &&
+                            len - sAcc > 1e-12) {
+                            const double cu = emit(0.0, 0.0, false,
                                  (len - sAcc) / st.v);
-                            stall = 0;
+                            if (dbgTopra)
+                                std::fprintf(stderr,
+                                    "[TOPRA cruisefb] i=%d s=%.6f/%.6f "
+                                    "v=%.4f used=%.6g sLimit=%.6f\n",
+                                    i, sAcc, len, st.v, cu, sLimit);
+                            if (cu > 0.0) {
+                                stall = 0;
+                                continue;
+                            }
                         }
                         continue;
                     }
@@ -7251,7 +8976,7 @@ public:
                     if (tgts[tIdx].cold &&
                         st.v >
                         tgts[tIdx].v + 1e-5 * (1.0 + tgts[tIdx].v)) {
-                        if (std::getenv("TETHER_DEBUG_TOPRA"))
+                        if (dbgTopra)
                             std::fprintf(stderr,
                                 "[TOPRA miss] i=%d st.v=%.4f > "
                                 "tg.v=%.4f @s=%.4f/%.4f cold=%d\n",
@@ -7263,25 +8988,52 @@ public:
                     ++tIdx;
                 }
                 if (sAcc < len - kSolverEpsS &&
-                    std::getenv("TETHER_DEBUG_TOPRA"))
+                    dbgTopra)
                     std::fprintf(stderr,
                         "[TOPRA short] i=%d s=%.4f < len=%.4f\n",
                         i, sAcc, len);
                 if (coldLand && sAcc >= len - kSolverEpsS &&
                     (std::abs(st.a) > 1e-6 ||
                      std::abs(st.j) > 1e-6)) {
-                    if (std::getenv("TETHER_DEBUG_TOPRA"))
+                    if (dbgTopra)
                         std::fprintf(stderr,
                             "[TOPRA hot boundary] i=%d st=(%.4f,%.4f,%.4f) "
                             "vT=%.8g @s=%.6f/%.6f\n",
                             i, st.v, st.a, st.j, vT, sAcc, len);
                     return false;
                 }
+                if (dbgPiece && dbgTopraPhase)
+                    std::fprintf(stderr,
+                        "  pieceend i=%d sAcc=%.8g/%.8g st=(%.8g,%.8g,%.8g)\n",
+                        i, sAcc, len, st.v, st.a, st.j);
+                // Certificate of the continuous-state handoff. Dynamic
+                // bounds are positional: at the first infinitesimal point
+                // of the next piece the carried state must already lie in
+                // that piece's viability kernel. Velocity continuity is
+                // not enough — jerk and acceleration cannot reset at the
+                // boundary. Failing closed here is intentional: emitting
+                // an arc sequence with a known instantaneous bound
+                // violation is worse than reporting the solve failure.
+                if (sAcc >= len - kSolverEpsS && i < nsp) {
+                    const double authEnd = authorityViolAt(st, pc.sEnd);
+                    if (authEnd > 1e-7) {
+                        if (dbgTopra)
+                            std::fprintf(stderr,
+                                "[TOPRA auth boundary] i=%d st=(%.8g,%.8g,%.8g) "
+                                "auth=%.4g @s=%.8g\n",
+                                i, st.v, st.a, st.j, authEnd,
+                                pc.sEnd);
+                        return false;
+                    }
+                }
                 return sAcc >= len - kSolverEpsS;
             };
 
-            // Sequential emission: interior hot state carries through each
-            // piece; every split boundary is contracted back to cold.
+            topraTiming.mark(topraTiming.prepareMs);
+            topraTiming.emissionOpen = topraTiming.enabled;
+
+            // Sequential emission: the hot state carries through ordinary
+            // pieces; only dwells and endpoints impose cold contracts.
             HotSt st{static_cast<double>(v0), 0.0, 0.0};
             for (int i = 0; i <= nsp; ++i) {
                 auto& pc = pcs[static_cast<size_t>(i)];
@@ -7302,6 +9054,25 @@ public:
                 const double vT = B[static_cast<size_t>(i + 1)];
                 const bool coldLand = coldBoundary(i + 1);
                 const size_t arcBef = tmpArcs.size();
+                if (dbgTopraPhase) {
+                    const char* dbgSel =
+                        dbgTopraPieceSel;
+                    const bool dbgEntry = dbgSel &&
+                        (std::atoi(dbgSel) == i || std::atoi(dbgSel) < 0);
+                    if (dbgEntry) {
+                        double amR = 0.0, jmR = 0.0, smR = 0.0;
+                        double amN = 0.0, jmN = 0.0, smN = 0.0;
+                        pieceBounds(i, amR, jmR, smR);
+                        if (i < nsp)
+                            pieceBounds(i + 1, amN, jmN, smN);
+                        std::fprintf(stderr,
+                            "  pieceenter i=%d st=(%.8g,%.8g,%.8g) "
+                            "s0=%.6g raw=(%.6g,%.6g,%.6g) "
+                            "next=(%.6g,%.6g,%.6g)\n",
+                            i, st.v, st.a, st.j, pc.sStart,
+                            amR, jmR, smR, amN, jmN, smN);
+                    }
+                }
                 if (!emitPiece(i, st, vT, coldLand, tmpArcs)) {
                     failReason = "Snap-space emission failed in "
                                  "time-optimal solve";
@@ -7324,6 +9095,8 @@ public:
                     return false;
                 }
             }
+            topraTiming.mark(topraTiming.emissionMs);
+            topraTiming.emissionOpen = false;
             arcs = std::move(tmpArcs);
             optimalAStar = tmpAStar;
             costValue = tmpCost;
@@ -7347,8 +9120,9 @@ public:
         timeOptimalExactSolve_ = false;
         // Time-optimal construction when the weight fraction on time
         // meets the configured threshold: split at every certified
-        // envelope candidate, sweep boundary speeds forward/backward,
-        // and verify each piece's pulse pointwise against the envelope.
+        // envelope candidate, construct the backward ceiling and exact
+        // snap-space emission, and verify every arc pointwise against
+        // the envelope.
         const double wSum = wEff.w_t + wEff.w_a + wEff.w_j;
         const bool timeOptimal = wSum > 0.0 &&
             wEff.w_t >= timeOptimalThreshold_ * wSum;
@@ -7359,6 +9133,32 @@ public:
             const double Ltot = static_cast<double>(pathLength);
             const double eps =
                 std::max(1e-4 * Ltot, 1e-3);
+            if (std::getenv("TETHER_DEBUG_TOPRA")) {
+                size_t nTStamp = 0, nTLocalMin = 0, nTDisc = 0,
+                       nTSoft = 0;
+                for (const auto& c : envRes.candidates) {
+                    if (c.s <= 1e-9 || c.s >= Ltot - 1e-9) continue;
+                    const bool isStampT =
+                        c.term == ExactEnvelope<Dim, T>::Term::Stamp;
+                    bool isMin = false;
+                    for (const auto& m : envRes.localMinima)
+                        if (std::abs(m.s - c.s) < 1e-6 * Ltot + 1e-6) {
+                            isMin = true;
+                            break;
+                        }
+                    const bool isDisc =
+                        std::abs(envAt(c.s + eps) - envAt(c.s - eps)) >
+                        1e-3 * std::max(envAt(c.s - eps), 1.0);
+                    if (isStampT) ++nTStamp;
+                    else if (isMin) ++nTLocalMin;
+                    else if (isDisc) ++nTDisc;
+                    else ++nTSoft;
+                }
+                std::fprintf(stderr,
+                    "[TOPRA candstats] candidates: stamp=%zu "
+                    "localMin=%zu discontinuity=%zu soft=%zu\n",
+                    nTStamp, nTLocalMin, nTDisc, nTSoft);
+            }
             for (const auto& c : envRes.candidates) {
                 if (c.s <= 1e-9 || c.s >= Ltot - 1e-9) continue;
                 // Hard boundaries: corner stamps, envelope local
@@ -7544,7 +9344,7 @@ public:
 
     /**
      * True when the last profile in time-optimal mode was produced by the
-     * exact split-sweep construction itself rather than one of the weighted
+     * exact snap-space construction itself rather than one of the weighted
      * fallback solves. Returns false for weighted (non-time-optimal) runs
      * and before the first solve. Production diagnostics only — the
      * fallback output is certified either way, but optimality comparisons
@@ -7570,10 +9370,10 @@ public:
      *
      * When w_t / (w_t + w_a + w_j) >= timeOptimalThreshold, computeProfile
      * builds the snap-space TOPP-RA–equivalent profile: constraint points
-     * at every certified envelope candidate, boundary speeds from a
-     * backward/forward reachable sweep, and per-interval peaks verified
-     * pointwise against the velocity envelope (no interval-min collapse,
-     * no dense sampling). Default 0.999999 — the time-optimal
+     * at every certified envelope candidate, a reverse-extremal backward
+     * velocity ceiling, exact hot-state target lookahead, and every emitted
+     * arc verified pointwise against the velocity envelope (no interval-min
+     * collapse, no dense sampling). Default 0.999999 — the time-optimal
      * construction ignores w_a/w_j entirely, so it must only engage
      * when the energy weight is numerically negligible; any
      * physically-meaningful energy weight routes to the weighted

@@ -1,8 +1,10 @@
 # Snap-Space Time-Optimal Planning — Evaluation and Rewrite Basis
 
-**Status:** evaluation document for the planned rewrite of the time-optimal
-path in `ParetoTimeEnergyOptimalVelocityPlanner` (the `solveSplitTopra`
-emission path, which currently fails on production toolpaths).
+**Status:** evaluation document for the rewrite of the time-optimal path in
+`ParetoTimeEnergyOptimalVelocityPlanner` (the `solveSplitTopra` emission
+path). Sections 1–7 are the original literature/design evaluation. Section 8
+documents the design decisions of the snap-space emission implementation now
+in the tree, including the remaining conservative approximations.
 
 ## 1. The problem
 
@@ -240,3 +242,260 @@ detect the current failures — it becomes the acceptance gate:
 - Debrouwere et al. — SCP for jerk constraints, ICRA 2013
 - Palleschi et al. — bilinear + spatial B&B, RA-L 2020
 - Verscheure et al. — convex TOPP, TAC 2009
+
+## 8. Implemented snap-space emission design
+
+This section documents the current `solveSplitTopra` emission architecture.
+“Exact” below means exact closed-form arithmetic for the chosen control
+family and exact pointwise certification of the emitted arcs. It does **not**
+mean a finite exactly time-optimal control in the sustained-constraint
+chattering regime; that regime is inherently a bounded-switch approximation
+(§2.1).
+
+### 8.1 Two different lookahead objects
+
+The emission deliberately separates velocity-level terminal propagation from
+full-state local lookahead:
+
+- The **backward ceiling** is global. Reverse-time braking extremals are
+  propagated upstream from terminal boundary states `(vT,0,0)`, restarting
+  at upstream terminals when they bind and clamping pointwise to the
+  continuous envelope. It represents far-away terminal velocity constraints
+  even when those targets are not part of the emission's local target list.
+  Ceiling cells store conservative minima; queries linearly interpolate
+  between cell centres because a step-quantised ceiling makes every
+  violation oracle discontinuous at cell edges.
+- The **hot target scan** is local. Full `(v,a,j)` targets are collected
+  only inside a stopping-distance window computed with the authority
+  available at the current piece. Using the weakest authority anywhere
+  downstream made the terminal stop visible hundreds of millimetres too
+  early on mixed-authority paths and produced artificial crawl/sawtooth
+  motion. A dwell is a cold rest target and blocks further lookahead; the
+  path end becomes a genuine cold terminal once inside the local window.
+
+The ceiling is therefore the far-field safety surface, while the target scan
+is the local full-state decision object. Neither substitutes for the other.
+
+### 8.2 Coherence-depth hot braking arcs
+
+Hot-cap braking uses a three-phase cold-ended family:
+
+1. a snap/jerk excursion `(a,j) → (−aE,0)`,
+2. a constant-acceleration plateau at `−aE`,
+3. the return excursion `(−aE,0) → (0,0)`.
+
+The same family is used for admission measurement and emission. This is the
+forward shape of the reverse boundary extremal: velocity dips into the cap
+and the acceleration has returned to zero there. The depth `aE` is **not**
+fitted to distance by bisection. Depth vs distance is non-monotone because
+the jerk-ramp extents dominate small velocity sheds. Instead the solver uses
+the coherence depth — onset and recovery shed exactly the required velocity
+with zero plateau where possible — and saturates at the acceleration bound
+with a positive plateau for deep braking. The unclamped plateau sign is kept
+inside the bisection; clamping it before the sign test pins every arc at
+full depth and manufactures the jerk-hole cascade.
+
+For caps above the current speed the exact maximum-braking oracle is the
+wrong measure: it stops at rest and omits the acceleration-recovery tail.
+For cold targets above the current speed the exact braking oracle is used;
+at or below a cold cap the measure is the exact `(a,j)→0` bleed plus any
+residual braking.
+
+### 8.3 Exact solver-cost reduction
+
+The dense target scan's original hotspot was not envelope certification but
+repeated solution of the same coherence-depth hot braking arc. Two exact
+value-reuse rules remove that cost without changing the control family:
+
+- Within one candidate-state scan, each primitive coherence-arc distance
+  evaluation depends on the candidate `(v,a,j)`, its path position, the
+  terminal cap and the authority triple — but not on the target's remaining
+  distance. The conservative span adaptation can invoke that primitive at
+  several authority triples, yet every individual evaluation is independent
+  of target distance. Dense periodic toolpaths repeat the same cap values at
+  many positions, so the scan memoizes exact inputs and reuses the
+  deterministic solve. This is neither interpolation nor cap dominance: a
+  cache hit is the same mathematical value the solver would have recomputed.
+  The hotness-carry bleed is likewise evaluated once per candidate
+  state/authority instead of once per target.
+- The backward-ceiling contact check samples many distances along one
+  unchanged maximum-braking extremal. `SnapBrakingOracle::maxBrake` is
+  therefore evaluated once per candidate state and the exact distance
+  inversion is applied to the shared phase sequence. Recomputing the extremal
+  at every sample was pure overhead and its removal is bit-identical.
+- Envelope candidate breakpoints are binary-searched rather than rescanned
+  for every emitted phase, and the hot measurement callbacks are direct
+  generic lambdas rather than type-erased `std::function` indirection in the
+  innermost solve.
+
+The urgency bisection uses 32 iterations. For machine-scale phase durations
+and feedrates this leaves a positional uncertainty orders of magnitude below
+`kSolverEpsS`; the previous 48 iterations bought only roundoff-scale root
+refinement but multiplied every downstream target measurement. On the dense
+mixed-authority benchmark the 32-iteration profile time changed from
+38.648241 s to 38.650217 s (0.005%) while reducing emission cost by roughly
+another third. This is numerical-root tolerance, not a constraint margin.
+
+Measured on that benchmark, exact memoization alone reduced hot-arc distance
+evaluations from 20.4M to 2.66M, coherence solves from 6.45M to 0.67M, and
+`evalHotArc` evaluations from 167.7M to 17.4M while producing byte-identical
+output. With the oracle reuse and the 32-iteration urgency root, recompressed
+emission is approximately 2.6 s versus 24.2 s before instrumentation-guided
+optimization (non-recompressed: 2.9 s). The regression scenarios improve by
+similar factors; for example the SpiralVase pure-time solve now takes about
+0.23 s (pre-optimization measurements were multi-second) with unchanged
+trajectory time (2.348 s versus a 2.323 s jerk-only reference).
+
+Two tempting shortcuts were measured and rejected:
+
+1. A velocity-only positional cap skyline skipped farther higher caps until a
+   nearer lower/equal cap had been crossed. It reduced computation further,
+   but the dense benchmark trajectory slowed from 38.65 s to 41.33 s. The
+   scalar domination argument does not capture hot `(a,j)` carry and the
+   braking-shape interaction after the dominating cap is crossed, so this is
+   not an exactness-preserving optimization.
+2. Illinois false-position iteration for the coherence depth was tried in
+   place of monotone bisection. Many hot entries have no positive-depth sign
+   bracket because even the minimal hotness-shedding excursion over-sheds the
+   nominal velocity budget; the experiment also failed the dense
+   mixed-authority solve. The robust fixed bisection is retained.
+
+### 8.4 Positional dynamic authority
+
+`(v,a,j)` are continuous across piece boundaries. A state shaped under a
+strong upstream piece can therefore be instantaneously illegal in a weaker
+piece even when its velocity is legal. The implementation treats authority
+as positional state rather than as a per-piece reset:
+
+- Raw per-piece `(amax,jmax,smax)` bounds are folded into a cell table using
+  the minimum over every piece overlapping each cell; a sparse table gives
+  O(1) conservative range-minimum queries. Using only the piece at a cell
+  centre is unsound for sub-cell dense pieces.
+- When a candidate phase crosses a target inside the phase, feasibility is
+  evaluated at the exact crossing time found by bisection, not at the phase
+  end. The crossing state is checked against the raw viability kernel of the
+  piece being entered. Piece exits are audited again before the next piece
+  starts.
+- The bleed-to-zero admission path is simulated forward in space and its
+  authority is tightened by a fixed point over the path it actually covers:
+  simulate with the current authority, take the weakest raw bounds over that
+  measured extent, repeat until the authority stops decreasing. If the fixed
+  point certifies the continuation, it is executable under the true
+  piecewise bounds.
+- Hot-cap distance measurement uses the same span idea. It first measures
+  with the authority of the piece where the arc starts. Only if that arc
+  would cross a piece boundary is the span widened and the arc remeasured
+  with the weakest authority over the widened span. This avoids applying a
+  downstream `jmax≈20` piece retroactively to snap pulses emitted many
+  millimetres upstream under `jmax=1000` — the uniform-range model caused a
+  mixed-authority accel/bleed Zeno. The result is still a conservative inner
+  approximation, not the exact hybrid piecewise-optimal control.
+- Emission control in a piece whose direct successor is stricter is shaped
+  with the stricter triple throughout the upstream piece. This is also
+  deliberately conservative: the exact optimum may exploit the stronger
+  upstream authority and re-enter the downstream viability kernel exactly at
+  the boundary, but the current pulse families do not yet represent that
+  boundary-value control.
+
+A removed alternative is worth recording: backward-propagated scalar
+jerk/accel “allowance” envelopes were tried as control-side effective
+bounds. They are not the correct reachability object. Sign and switching
+structure matter — upstream of a cold terminal the legal braking manifold
+is deliberately hot (`a<0`, `j>0` in the terminal approach) — and the scalar
+recurrence collapses near zero terminal velocity. Exact crossing audits plus
+the positional fixed-point measurements replaced them.
+
+### 8.5 Terminal cold stops and committed braking
+
+A cold terminal state `(vT,0,0)` does not imply that states upstream are
+cold. The reverse-time terminal extremal shows the opposite: near the
+boundary, positive jerk removes negative acceleration, so the forward
+approach normally carries `a<0`, `j>0` until the final snap recovery. The
+`SnapBrakingOracle` contains this reverse-time machinery:
+
+- `reverseColdBoundaryState(vT, distance)` evaluates the hot boundary state
+  on the exact reverse extremal;
+- `ReverseExtremalTracer` evaluates the same extremal incrementally for the
+  backward ceiling;
+- `maxBrake` / `brakeStateAtDistance` provide exact forward maximum-braking
+  states and truncation semantics.
+
+Cold braking is a boundary-value problem, not a memoryless feedback law.
+Once its onset is emitted, re-solving the same parameterization after every
+micro-piece truncation can choose a different depth inside the recovery tail
+(the ratchet that produced terminal hotness and velocity undershoot). The
+emitter therefore fits the cold-braking phase sequence once at onset, stores
+it in `CommittedColdBrake`, and replays that sequence across piece
+boundaries. The final snap recovery is part of the boundary contract even
+when its positional extent is far below the solver distance epsilon;
+omitting it leaves `(a,j)` hot at the terminal.
+
+### 8.6 Emission/truncation ownership and solver-epsilon semantics
+
+The shared emission wrapper owns state advancement for emitted arcs:
+measurement modes integrate local copies, emission mode must not apply the
+same phase a second time. The double-integrated version advanced every
+braking phase by exactly one extra phase and was the source of the large
+negative acceleration/jerk jumps.
+
+The wrapper also preserves the dynamic meaning of tiny truncations:
+
+- phases never integrate into negative path velocity;
+- zero-velocity roots are used exactly, but roundoff-scale tangential double
+  roots are not treated as genuine sign crossings;
+- a phase that overshoots the target distance by at most `kSolverEpsS` is
+  completed dynamically instead of being truncated mid-jerk — truncating
+  there would convert solver noise into a nonphysical hot boundary state;
+- degenerate sub-`1e-14 s` snap legs update the algebraic state but emit no
+  invalid zero-duration arc;
+- every emitted phase is checked pointwise against the envelope and is
+  truncated before the first uncertifiable point.
+
+The positional solver epsilon is a certification/artifact budget, not
+permission to drop dynamically significant control. That distinction is
+essential at terminal cold stops.
+
+### 8.7 Debug instrumentation
+
+TOPRA debug output is channelled and the environment lookups are cached once
+per solve (they used to execute inside bisection loops):
+
+- `TETHER_DEBUG_TOPRA`: solve statistics, stalls, target misses, authority
+  boundary failures, committed-brake truncations;
+- `TETHER_DEBUG_TOPRA_B`: boundary-sweep details;
+- `TETHER_DEBUG_TOPRA_BOUNDS`: raw per-piece `(amax,jmax,smax)` table;
+- `TETHER_DEBUG_TOPRA_CEILDUMP=<s>`: interpolated ceiling samples from `s`;
+- `TETHER_DEBUG_TOPRA_PIECE=<i>` (`-1` for all): select per-piece emission
+  iteration output;
+- `TETHER_DEBUG_TOPRA_PHASE`: piece entry/exit and emitted-phase traces;
+- `TETHER_DEBUG_TOPRA_SCAN`: per-target violation scans;
+- `TETHER_DEBUG_TOPRA_UDEBUG`: urgency-component bisection traces;
+- `TETHER_DEBUG_TOPRA_BRAKE`: braking-arc solver and committed-brake detail;
+- `TETHER_DEBUG_TOPRA_CANDS`, `TETHER_DEBUG_TOPRA_DUMP`: split candidates
+  and final arc dump;
+- `TETHER_DEBUG_TOPRA_TIMING`: candidate thinning, per-piece setup, backward
+  ceiling, preparation and emission phase timings, plus `[TOPRA counts]`
+  operation counters: emission iterations, urgency evaluations, logical target
+  violations, hot-arc distance computations after memoization, coherence
+  solves/evaluations, bleed passes, ceiling brake samples, envelope
+  certification scans and emitted arcs.
+
+### 8.8 Current conservative approximations
+
+The implementation is intentionally sound rather than hybrid-optimal in
+piecewise authority:
+
+1. range measurements use the weakest raw authority over the certified span,
+   so upstream control can be more conservative than the exact piecewise
+   optimum;
+2. direct-successor tightening is stronger than necessary when only a small
+   part of the upstream piece needs the weaker downstream authority;
+3. each backward-ceiling terminal propagates with the dynamic bounds of the
+   piece containing that terminal rather than the exact piecewise hybrid
+   backward control;
+4. sustained ceiling tracking remains a finite-switch approximation of the
+   chattering optimum.
+
+These are quality limitations, not license for uncertified output. Emission
+fails closed and the weighted level-set construction remains the fallback
+when the exact snap-space construction cannot certify itself.
