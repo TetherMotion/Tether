@@ -124,8 +124,10 @@ endif()
 set(TETHER_MOTION_PLANNER_LIBRARY tether_motion_planner)
 set(TETHER_MOTION_PLANNER_TARGETS ${_variants})
 
-# CLI tool for motion livetune analysis
-if(TARGET tether_motion_planner)
+# CLI tool for motion livetune analysis.  Requires the export component —
+# the planner links tether_export PRIVATE for the certified-export APIs
+# the CLI exercises; without it the link fails on -ltether_export.
+if(TARGET tether_motion_planner AND TARGET tether_export)
     add_executable(livetune_cli ${TETHER_ROOT}/src/livetune/livetune_main.cpp)
     target_link_libraries(livetune_cli PRIVATE tether_motion_planner)
     target_compile_definitions(livetune_cli PRIVATE
