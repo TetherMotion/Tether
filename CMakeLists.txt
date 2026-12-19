@@ -1155,6 +1155,24 @@ endif()
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
+# Installed shared libraries reference each other (e.g. tether_io_protocol
+# -> slipspeed / tether_automation / tether_common). Without an $ORIGIN
+# rpath those transitive deps are unresolvable for external consumers of
+# the installed package (find_package(Tether) in a sibling project).
+# BUILD_RPATH is set too: leaf libs (no internal link deps) would
+# otherwise carry no rpath at all, and the install-time RPATH_CHANGE
+# cannot rewrite a missing entry — it errors out and aborts the install.
+foreach(_tgt IN LISTS TETHER_ALL_TARGETS)
+    if(TARGET ${_tgt})
+        get_target_property(_tgt_type ${_tgt} TYPE)
+        if(_tgt_type STREQUAL "SHARED_LIBRARY")
+            set_target_properties(${_tgt} PROPERTIES
+                BUILD_RPATH "$ORIGIN"
+                INSTALL_RPATH "$ORIGIN")
+        endif()
+    endif()
+endforeach()
+
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     install(TARGETS tether-cpuisolate-wrapper RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 endif()
@@ -1210,6 +1228,14 @@ install(FILES
     ${CMAKE_CURRENT_BINARY_DIR}/TetherConfig.cmake
     ${CMAKE_CURRENT_BINARY_DIR}/TetherConfigVersion.cmake
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Tether
+)
+
+# Build-tree export: lets sibling projects find_package(Tether) against
+# this build dir (Tether_DIR=<build-dir>) without installing — used e.g.
+# by TetherHMI's hmi_remote.
+export(EXPORT TetherTargets
+    FILE ${CMAKE_CURRENT_BINARY_DIR}/TetherTargets.cmake
+    NAMESPACE Tether::
 )
 
 # =============================================================================
