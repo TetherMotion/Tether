@@ -319,7 +319,11 @@ TEST(ReNURBSProfileBuilderTest, TimeCurveMonotonic) {
 
 TEST(ReNURBSProfileBuilderTest, CertificationPassesForCompliantProfile) {
     auto path = makeLinearPath2D(100.0);
-    auto profile = makeTrapezoidalProfile(100.0, 50.0, 500.0, 100);
+    // Cosine-bell profile: smooth enough for the spline fit to
+    // interpolate within epsilon. (The trapezoidal profile's sqrt()
+    // endpoint tangent is beyond spline reach — the interpolation
+    // certificate correctly reports it non-compliant.)
+    auto profile = makeSimpleProfile(100.0, 50.0, 50);
     KinematicLimits<2, double> limits;
     limits.path.maxPathVelocity = 50.0;
     limits.path.maxPathAcceleration = 500.0;

@@ -474,19 +474,22 @@ ReNURBSProfile buildReNURBSProfile(
     detail::toGenericSamples<Dim, T>(pts, path, splits, samples, segments);
 
     // E5: a sub-piece whose interior samples are all (near-)zero
-    // velocity gets an exact piecewise-linear t(s) — the sampled time
-    // deltas ARE the dwell duration there, and a spline cannot represent
-    // the 1/v slope without ringing. Endpoint samples are excluded so a
-    // moving piece that merely touches a zero boundary sample is not
-    // misclassified.
+    // velocity gets exact piecewise-linear fits for time AND velocity —
+    // the sampled time deltas ARE the dwell duration (a spline cannot
+    // represent the 1/v slope without ringing), and a smoothing spline
+    // through the zero-velocity samples rings above zero between knots
+    // (observed residual ~7e-2 vs epsilon ~1e-4), while a degree-1 fit
+    // is exact by construction and stays ≥ 0. Endpoint samples are
+    // excluded so a moving piece that merely touches a zero boundary
+    // sample is not misclassified.
     std::size_t timeQi = genericConfig.quantities.size();
+    std::size_t velQi = genericConfig.quantities.size();
     for (std::size_t qi = 0; qi < genericConfig.quantities.size(); ++qi) {
-        if (genericConfig.quantities[qi].name == "time") {
-            timeQi = qi;
-            break;
-        }
+        if (genericConfig.quantities[qi].name == "time") timeQi = qi;
+        if (genericConfig.quantities[qi].name == "velocity") velQi = qi;
     }
-    if (timeQi < genericConfig.quantities.size()) {
+    if (timeQi < genericConfig.quantities.size() ||
+        velQi < genericConfig.quantities.size()) {
         for (auto& si : segments) {
             bool hasInterior = false;
             bool allZero = true;
@@ -502,7 +505,12 @@ ReNURBSProfile buildReNURBSProfile(
                 }
             }
             if (hasInterior && allZero) {
-                si.piecewiseLinearQuantities.push_back(timeQi);
+                if (timeQi < genericConfig.quantities.size()) {
+                    si.piecewiseLinearQuantities.push_back(timeQi);
+                }
+                if (velQi < genericConfig.quantities.size()) {
+                    si.piecewiseLinearQuantities.push_back(velQi);
+                }
             }
         }
     }

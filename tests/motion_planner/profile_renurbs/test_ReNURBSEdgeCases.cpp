@@ -108,7 +108,9 @@ TEST(ReNURBSEdgeCasesTest, E5_ZeroVelocityRegion) {
     ASSERT_TRUE(renurbs.certificate.has_value());
     EXPECT_TRUE(renurbs.certificate->compliant)
         << "violations=" << renurbs.certificate->violations.size()
-        << " budgetExhausted=" << renurbs.certificate->residualBudgetExhausted;
+        << " budgetExhausted=" << renurbs.certificate->residualBudgetExhausted
+        << " interpOK=" << renurbs.certificate->interpolationCompliant
+        << " maxErr=" << renurbs.certificate->maxInterpolationError;
 
     // Two zero-velocity boundaries → three contiguous sub-pieces.
     ASSERT_EQ(renurbs.perSegment.size(), 3u);

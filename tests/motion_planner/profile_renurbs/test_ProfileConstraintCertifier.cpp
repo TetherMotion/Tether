@@ -113,3 +113,67 @@ TEST(ProfileConstraintCertifierTest, JerkCertificationWhenJerkLimited) {
     //  certifier should run without crashing)
     EXPECT_TRUE(cert.compliant || !cert.violations.empty());
 }
+
+TEST(ProfileConstraintCertifierTest, LipschitzBoundTight) {
+    // The Lipschitz branch-and-bound must tighten the max-overshoot
+    // bracket to within the requested certificate width.
+    auto path = makeLinearPath2D(100.0);
+    auto profile = makeSimpleProfile(100.0, 50.0, 50);
+    KinematicLimits<2, double> limits;
+    limits.path.maxPathVelocity = 50.0;
+    limits.path.maxPathAcceleration = 500.0;
+
+    ReNURBSConfig cfg;
+    cfg.enabled = true;
+    cfg.certify = false;
+    auto renurbs = buildReNURBSProfile(profile, path, limits, cfg);
+
+    constexpr double kEps = 1e-5;
+    auto cert = certifyReNURBSProfile(renurbs, profile, path, limits, kEps);
+    EXPECT_TRUE(cert.compliant);
+    EXPECT_LE(cert.lipschitzWidth, kEps)
+        << "achieved width " << cert.lipschitzWidth << " > " << kEps;
+}
+
+TEST(ProfileConstraintCertifierTest, InterpolationCertificate) {
+    // A faithful fit interpolates every sample within its QuantitySpec
+    // epsilon; the certificate reports the worst residual.
+    auto path = makeLinearPath2D(100.0);
+    auto profile = makeSimpleProfile(100.0, 50.0, 50);
+    KinematicLimits<2, double> limits;
+    limits.path.maxPathVelocity = 50.0;
+    limits.path.maxPathAcceleration = 500.0;
+
+    ReNURBSConfig cfg;
+    cfg.enabled = true;
+    cfg.certify = false;
+    auto renurbs = buildReNURBSProfile(profile, path, limits, cfg);
+
+    auto cert = certifyReNURBSProfile(renurbs, profile, path, limits, 1e-5);
+    EXPECT_TRUE(cert.interpolationCompliant);
+    // Tightest per-quantity epsilon is epsilonVelocity = 1e-4.
+    EXPECT_LE(cert.maxInterpolationError, 1.1e-4)
+        << "maxInterpolationError=" << cert.maxInterpolationError;
+
+    // A curve that ignores the samples must fail the interpolation
+    // certificate even when it stays under the limits.
+    ReNURBSProfile bad;
+    ReNURBSSegmentProfile seg;
+    seg.segmentIndex = 0;
+    seg.sStart = 0.0;
+    seg.sEnd = 100.0;
+    std::vector<RVec> cps = {RVec{0.0}, RVec{50.0}, RVec{50.0}, RVec{0.0}};
+    seg.velocity.curve = NurbsCurve(cps, std::vector<double>(4, 1.0),
+                                    {0, 0, 0, 0, 1, 1, 1, 1}, 3);
+    seg.velocity.numControlPoints = 4;
+    std::vector<RVec> constCps = {RVec{0.0}, RVec{0.0}};
+    seg.acceleration.curve = NurbsCurve(constCps, {1.0, 1.0}, {0, 0, 1, 1}, 1);
+    seg.time.curve = NurbsCurve(constCps, {1.0, 1.0}, {0, 0, 1, 1}, 1);
+    bad.perSegment.push_back(std::move(seg));
+
+    auto badCert = certifyReNURBSProfile(bad, profile, path, limits, 1e-5);
+    EXPECT_FALSE(badCert.interpolationCompliant);
+    // Constraint compliance is a separate certificate: the bad curve
+    // stays under the limits, so `compliant` remains true.
+    EXPECT_TRUE(badCert.compliant);
+}

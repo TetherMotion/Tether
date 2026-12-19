@@ -203,10 +203,12 @@ struct SegmentInfo {
      * smoothing spline. For quantities whose sampled shape is genuinely
      * linear but has slopes far beyond spline reach — e.g. t(s) across a
      * zero-velocity dwell, where dt/ds = 1/v diverges and a high-degree
-     * spline would ring or overshoot. Per-sample/per-uniform limits are
-     * NOT enforced for these quantities (the caller asserts they are
-     * unconstrained, e.g. LimitType::None). Empty = every quantity gets
-     * the adaptive spline fit.
+     * spline would ring or overshoot; or v(s) on the dwell itself, where
+     * a smoothing spline rings above the zero samples. The degree-1 fit
+     * interpolates the samples exactly and, because both the curve and
+     * per-sample limits are piecewise-linear through the same nodes,
+     * sample-satisfying limits (q_i ≤ lim_i) are preserved pointwise.
+     * Empty = every quantity gets the adaptive spline fit.
      */
     std::vector<std::size_t> piecewiseLinearQuantities;
 };
@@ -268,6 +270,15 @@ struct GenericCertificate {
     double lipschitzWidth = 0.0;
     bool residualBudgetExhausted = false;
     std::vector<GenericContinuityReport> continuity;
+
+    /**
+     * Largest |B(u_i) − q_i| observed over all samples and quantities
+     * (the interpolation certificate residual).
+     */
+    double maxInterpolationError = 0.0;
+
+    /**True when every sample is interpolated within its QuantitySpec::epsilon. */
+    bool interpolationCompliant = true;
 };
 
 /**The complete generic ReNURBS profile. */

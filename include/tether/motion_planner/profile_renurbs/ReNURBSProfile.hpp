@@ -120,6 +120,12 @@ struct ProfileConstraintCertificate {
     double lipschitzWidth = 0.0;
     bool residualBudgetExhausted = false;
     std::vector<ContinuityReport> continuity;
+
+    /**Largest |B(u_i) − q_i| observed over all samples (interpolation residual). */
+    double maxInterpolationError = 0.0;
+
+    /**True when every sample is interpolated within its QuantitySpec::epsilon. */
+    bool interpolationCompliant = true;
 };
 
 /**The complete ReNURBS profile: per-segment NURBS curves + optional certificate. */

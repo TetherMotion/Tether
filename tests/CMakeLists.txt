@@ -805,6 +805,7 @@ set(MOTION_RENURBS_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/profile_renurbs/test_ProfileConstraintCertifier.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/profile_renurbs/test_ReNURBSEdgeCases.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/profile_renurbs/test_GenericReNURBS.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/profile_renurbs/test_ReNURBSMotionPlanIntegration.cpp"
 )
 tether_add_test_executable(tether_motion_planner_renurbs_tests
     main.cpp

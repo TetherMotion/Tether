@@ -138,6 +138,73 @@ inline SegmentQuantitySamples collectSegmentQuantitySamples(
         }
     }
 
+    // Degenerate piece: no sample falls inside [paramStart, paramEnd]
+    // (narrow blend/dwell path pieces are smaller than the profile
+    // sample spacing). Emit the two boundary-interpolated values so the
+    // quantity gets a meaningful linear curve — a constant-0 curve here
+    // would fabricate a zero (e.g. v = 0 mid-motion) and break C⁰
+    // continuity with the neighbouring pieces.
+    if (seg.q.empty() && allSamples.size() >= 2) {
+        auto interpQuantity = [&](double p) {
+            if (p <= allSamples.front().parameter) {
+                return allSamples.front().quantities[quantityIndex];
+            }
+            if (p >= allSamples.back().parameter) {
+                return allSamples.back().quantities[quantityIndex];
+            }
+            auto it = std::upper_bound(
+                allSamples.begin(), allSamples.end(), p,
+                [](double v, const GenericSample& s) {
+                    return v < s.parameter;
+                });
+            const auto& hi = *it;
+            const auto& lo = *(it - 1);
+            const double denom = hi.parameter - lo.parameter;
+            if (denom <= 0.0) {
+                return hi.quantities[quantityIndex];
+            }
+            const double alpha = (p - lo.parameter) / denom;
+            return lo.quantities[quantityIndex] * (1.0 - alpha) +
+                   hi.quantities[quantityIndex] * alpha;
+        };
+        auto interpLimit = [&](double p) {
+            constexpr double kNoLimit =
+                std::numeric_limits<double>::infinity();
+            auto limAt = [&](const GenericSample& s) {
+                return quantityIndex < s.limits.size()
+                           ? s.limits[quantityIndex]
+                           : kNoLimit;
+            };
+            if (p <= allSamples.front().parameter) {
+                return limAt(allSamples.front());
+            }
+            if (p >= allSamples.back().parameter) {
+                return limAt(allSamples.back());
+            }
+            auto it = std::upper_bound(
+                allSamples.begin(), allSamples.end(), p,
+                [](double v, const GenericSample& s) {
+                    return v < s.parameter;
+                });
+            const auto& hi = *it;
+            const auto& lo = *(it - 1);
+            const double loLim = limAt(lo), hiLim = limAt(hi);
+            const double denom = hi.parameter - lo.parameter;
+            if (denom <= 0.0 || !std::isfinite(loLim) ||
+                !std::isfinite(hiLim)) {
+                return hiLim;
+            }
+            const double alpha = (p - lo.parameter) / denom;
+            return loLim * (1.0 - alpha) + hiLim * alpha;
+        };
+
+        seg.u = {0.0, 1.0};
+        seg.q = {interpQuantity(paramStart), interpQuantity(paramEnd)};
+        if (hasPerSampleLimits) {
+            seg.limit = {interpLimit(paramStart), interpLimit(paramEnd)};
+        }
+    }
+
     return seg;
 }
 
@@ -351,6 +418,8 @@ ProfileConstraintCertificate toVelocityCertificate(
     cert.compliant = generic.compliant;
     cert.lipschitzWidth = generic.lipschitzWidth;
     cert.residualBudgetExhausted = generic.residualBudgetExhausted;
+    cert.maxInterpolationError = generic.maxInterpolationError;
+    cert.interpolationCompliant = generic.interpolationCompliant;
 
     for (const auto& gv : generic.violations) {
         SegmentViolation v;
