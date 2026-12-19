@@ -532,6 +532,7 @@ private:
     // Mailbox processing
     void processMailboxOut();
     void processMailboxIn();
+    void drainPendingMailboxResponses();
     
     // Initialize SII from config
     void initializeSII();

@@ -380,6 +380,14 @@ std::unique_ptr<IMailboxHandler> createCoEHandler(std::shared_ptr<IObjectDiction
 std::unique_ptr<IMailboxHandler> createFoEHandler(const std::string& rootPath);
 
 /**
+ * @brief Create FoE handler bound to a slave core (uses its logger)
+ * @param core Owning slave core (may be nullptr)
+ * @return FoE handler with the standard virtual files
+ *         (firmware.bin/config.bin/eeprom.bin).
+ */
+std::unique_ptr<IMailboxHandler> createFoEHandler(SlaveCore* core);
+
+/**
  * @brief Create EoE (Ethernet over EtherCAT) handler
  * @return EoE handler.
  */

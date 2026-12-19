@@ -641,6 +641,31 @@ void SlaveCore::simulate(uint64_t deltaNs) {
     // Process mailbox
     processMailboxOut();
     processMailboxIn();
+    drainPendingMailboxResponses();
+}
+
+void SlaveCore::drainPendingMailboxResponses() {
+    /* Handlers may queue unsolicited read-side responses (FoE DATA
+       blocks — the master's FoEManager polls SM1 without sending
+       per-block requests).  Push one frame per tick, only while SM1
+       is drained (master consumed the previous response). */
+    if (mailboxInFull_.load()) return;
+    if (syncManagers_.size() < 2 || !syncManagers_[1].isEnabled())
+        return;
+    if (std::bit_cast<uint8_t>(syncManagers_[1].status) &
+        SMStatus::MailboxStatus)
+        return;
+    for (auto& handler : mailboxHandlers_) {
+        if (!handler->hasPendingResponse()) continue;
+        uint8_t buf[256];
+        size_t n = sizeof(buf);
+        if (handler->getPendingResponse(buf, n) &&
+            n <= mailboxIn_.size()) {
+            std::memcpy(mailboxIn_.data(), buf, n);
+            mailboxInFull_.store(true);
+        }
+        return;   /* one response per tick */
+    }
 }
 
 // ============================================================================

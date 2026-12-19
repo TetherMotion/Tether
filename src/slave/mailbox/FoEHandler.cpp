@@ -13,6 +13,7 @@
 #include <functional>
 #include <vector>
 #include <map>
+#include <deque>
 
 namespace EtherCAT {
 namespace slave {
@@ -115,34 +116,89 @@ public:
         transfer_.packetNumber = 0;
         transfer_.fileName.clear();
         transfer_.isRead = false;
+        pendingResponses_.clear();
     }
     
     bool processRequest(const uint8_t* data, size_t length,
                        uint8_t* response, size_t& responseLength) override {
+        /* The mailbox frame arrives WITH the 6-byte MbxHeader —
+           same contract as CoEHandler.  Parse it, dispatch on the
+           FoE payload, then wrap the reply in a MbxHeader. */
+        if (length < 12) return false;
+        const uint16_t mbxLen = uint16_t(data[0]) |
+                                (uint16_t(data[1]) << 8);
+        const uint8_t mbxPrio = data[4];
+        const uint8_t mbxType = data[5] & 0x0F;
+        const uint8_t mbxCnt  = (data[5] >> 4) & 0x0F;
+        if (mbxType != 0x04 /*FoE*/) return false;
+        if (mbxLen < 1 ||
+            size_t(mbxLen) + 6 > length) return false;
+
+        uint8_t pay[240];
+        size_t payLen = sizeof(pay);
+        if (!dispatchFoe(data + 6, size_t(mbxLen), pay, payLen))
+            return false;
+        /* A zero-length FoE reply (e.g. final read-transfer ACK)
+           means "no response" — writing a header-only SM1 frame
+           would leave MailboxStatus set and wedge the next request. */
+        if (payLen == 0) return false;
+        if (responseLength < payLen + 6) {
+            responseLength = payLen + 6;
+            return false;
+        }
+        response[0] = uint8_t(payLen);
+        response[1] = uint8_t(payLen >> 8);
+        response[2] = 0x00; response[3] = 0x10;   /* addr 0x1000 */
+        response[4] = mbxPrio;
+        response[5] = uint8_t((((mbxCnt + 1) & 0x07) << 4) | 0x04);
+        std::memcpy(response + 6, pay, payLen);
+        responseLength = payLen + 6;
+        return true;
+    }
+
+    /* FoE-protocol dispatch — `data`/`length` is the payload after
+       the MbxHeader; `response` receives the raw FoE reply. */
+    bool dispatchFoe(const uint8_t* data, size_t length,
+                     uint8_t* response, size_t& responseLength) {
         if (length < 6) {
             return sendError(FOE_ERR_ILLEGAL, "Invalid request", response, responseLength);
         }
-        
+
         uint8_t opCode = data[0];
-        
+
         switch (opCode) {
             case FOE_OP_READ_REQUEST:
                 return handleReadRequest(data, length, response, responseLength);
-                
+
             case FOE_OP_WRITE_REQUEST:
                 return handleWriteRequest(data, length, response, responseLength);
-                
+
             case FOE_OP_DATA:
                 return handleData(data, length, response, responseLength);
-                
+
             case FOE_OP_ACK:
                 return handleAck(data, length, response, responseLength);
-                
+
             default:
                 return sendError(FOE_ERR_ILLEGAL, "Unknown opcode", response, responseLength);
         }
     }
     
+    bool hasPendingResponse() const override {
+        return !pendingResponses_.empty();
+    }
+
+    bool getPendingResponse(uint8_t* response,
+                            size_t& responseLen) override {
+        if (pendingResponses_.empty()) return false;
+        const auto& msg = pendingResponses_.front();
+        if (msg.size() > responseLen) return false;
+        std::memcpy(response, msg.data(), msg.size());
+        responseLen = msg.size();
+        pendingResponses_.pop_front();
+        return true;
+    }
+
     // Transfer management (not part of IMailboxHandler, but useful)
     bool isTransferActive() const {
         return transfer_.active;
@@ -241,11 +297,64 @@ private:
             transfer_.data = file.data;
         }
         
-        log(SlaveLogLevel::Info, SlaveLogCategory::FoE, 
+        log(SlaveLogLevel::Info, SlaveLogCategory::FoE,
             "Read request for '{}', {} bytes", fileName, transfer_.data.size());
-        
-        // Send first data packet
-        return sendDataPacket(response, responseLength);
+
+        /* FoE RRQ handshake: ACK packet 0 carrying the file size
+           (op, rsv, blockNo u32, size u32 = 10 bytes).  The master
+           then polls the read mailbox for DATA blocks without
+           further requests — queue the first (and, for the 128-byte
+           mailbox SMs used here, only) DATA block as an unsolicited
+           pending response. */
+        if (responseLength < 10) {
+            responseLength = 10;
+            return false;
+        }
+        response[0] = FOE_OP_ACK;
+        response[1] = 0;
+        std::memset(response + 2, 0, 8);
+        const uint32_t sz =
+            static_cast<uint32_t>(transfer_.data.size());
+        response[6] = uint8_t(sz);
+        response[7] = uint8_t(sz >> 8);
+        response[8] = uint8_t(sz >> 16);
+        response[9] = uint8_t(sz >> 24);
+        responseLength = 10;
+        queueReadDataBlock();
+        return true;
+    }
+
+    /* Build one FoE DATA message for the pending read transfer,
+       wrap it in a MbxHeader, and queue it as an unsolicited SM1
+       image.  Payload is capped so the whole frame fits the 128-byte
+       mailbox SM (6 + 6 + payload <= 128). */
+    void queueReadDataBlock() {
+        constexpr size_t kPayCap = 110;
+        const size_t remaining = transfer_.data.size() - transfer_.offset;
+        const size_t pay = std::min(remaining, kPayCap);
+        uint8_t foe[6 + kPayCap];
+        foe[0] = FOE_OP_DATA;
+        foe[1] = 0;
+        const uint32_t blk = transfer_.packetNumber;
+        foe[2] = uint8_t(blk);
+        foe[3] = uint8_t(blk >> 8);
+        foe[4] = uint8_t(blk >> 16);
+        foe[5] = uint8_t(blk >> 24);
+        if (pay)
+            std::memcpy(foe + 6, transfer_.data.data() + transfer_.offset, pay);
+        transfer_.offset += pay;
+        ++transfer_.packetNumber;
+        const size_t foeLen = 6 + pay;
+        uint8_t frame[128];
+        frame[0] = uint8_t(foeLen);
+        frame[1] = uint8_t(foeLen >> 8);
+        frame[2] = 0x00; frame[3] = 0x10;   /* mailbox addr 0x1000 */
+        frame[4] = 0;
+        frame[5] = uint8_t((((mbxCnt_ + 1) & 0x07) << 4) | 0x04);
+        ++mbxCnt_;
+        std::memcpy(frame + 6, foe, foeLen);
+        pendingResponses_.emplace_back(frame,
+            frame + 6 + foeLen);
     }
     
     bool handleWriteRequest(const uint8_t* data, size_t length,
@@ -347,10 +456,12 @@ private:
                            response, responseLength);
         }
         
-        // Extract acknowledged packet number
+        // Extract acknowledged packet number.  queueReadDataBlock()
+        // pre-increments transfer_.packetNumber after sending a block,
+        // so the ACK refers to packetNumber - 1.
         uint32_t ackPacket = data[2] | (data[3] << 8) | (data[4] << 16) | (data[5] << 24);
-        
-        if (ackPacket != transfer_.packetNumber) {
+
+        if (ackPacket + 1 != transfer_.packetNumber) {
             return sendError(FOE_ERR_PACKET_NUMBER, "Wrong ACK number",
                            response, responseLength);
         }
@@ -365,9 +476,14 @@ private:
             return true;
         }
         
-        // Send next data packet
-        transfer_.packetNumber++;
-        return sendDataPacket(response, responseLength);
+        // Queue the next DATA block as an unsolicited SM1 image —
+        // the master's FoEManager ACKs fire-and-forget and never
+        // reads a response, so sendDataPacket()'s reply slot would
+        // strand the block.  packetNumber already holds the next
+        // block number (queueReadDataBlock pre-increments).
+        queueReadDataBlock();
+        responseLength = 0;
+        return true;
     }
     
     size_t totalFileBytes() const {
@@ -503,6 +619,12 @@ private:
     SlaveCore* core_;
     std::map<std::string, VirtualFile> files_;
     FoETransferState transfer_;
+    /* Unsolicited read-side responses — the FoEManager polls the
+       read mailbox without sending per-block ACKs, so DATA blocks
+       are queued here and pushed by the core when SM1 is free.
+       Entries are COMPLETE SM1 images (MbxHeader + FoE payload). */
+    std::deque<std::vector<uint8_t>> pendingResponses_;
+    uint8_t mbxCnt_ = 0;
 };
 
 // Factory function
