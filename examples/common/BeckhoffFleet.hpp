@@ -188,6 +188,8 @@ private:
             core.addMailboxHandler(EtherCAT::slave::createCoEHandler(odsp));
             core.addMailboxHandler(
                 EtherCAT::slave::createFoEHandler(&core));
+            core.addMailboxHandler(
+                EtherCAT::slave::createSoEHandler(&core));
             // Immediate PDO refresh on logical (LRD/LWR/LRW) exchanges;
             // tick() covers position/configured-address exchanges.
             auto* raw = s.get();

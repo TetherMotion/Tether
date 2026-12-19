@@ -406,6 +406,13 @@ std::unique_ptr<IMailboxHandler> createVoEHandler();
 std::unique_ptr<IMailboxHandler> createSoEHandler();
 
 /**
+ * @brief Create SoE handler bound to a slave core (uses its logger)
+ * @param core Owning slave core (may be nullptr)
+ * @return SoE handler with the standard SERCOS IDN set.
+ */
+std::unique_ptr<IMailboxHandler> createSoEHandler(SlaveCore* core);
+
+/**
  * @brief Create AoE (ADS over EtherCAT) handler
  * @return AoE handler.
  */

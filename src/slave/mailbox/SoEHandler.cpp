@@ -99,30 +99,84 @@ public:
     
     bool processRequest(const uint8_t* data, size_t length,
                        uint8_t* response, size_t& responseLength) override {
-        if (length < 6) {  // Header fields reach data[4]; payload starts at data+6
-            return sendError(0, SOE_ERR_COMMAND, response, responseLength);
+        /* The mailbox frame arrives WITH the 6-byte MbxHeader —
+           same contract as CoEHandler/FoEHandler.  Parse it, dispatch
+           on the SoE PDU, then wrap the reply in a MbxHeader. */
+        if (length < 12) return false;
+        const uint16_t mbxLen = uint16_t(data[0]) |
+                                (uint16_t(data[1]) << 8);
+        const uint8_t mbxPrio = data[4];
+        const uint8_t mbxType = data[5] & 0x0F;
+        const uint8_t mbxCnt  = (data[5] >> 4) & 0x0F;
+        if (mbxType != 0x05 /*SoE*/) return false;
+        if (mbxLen < 6 ||
+            size_t(mbxLen) + 6 > length) return false;
+
+        const uint8_t* pdu = data + 6;
+        const size_t pduLen = size_t(mbxLen);
+        if (pduLen < 6) {
+            return sendErrorWrapped(0, SOE_ERR_COMMAND, mbxPrio, mbxCnt,
+                                    response, responseLength);
         }
-        
+
         // Parse SoE header
-        uint8_t opCode = data[0] & 0x07;
-        bool incomplete = (data[0] & 0x08) != 0;
-        bool error = (data[0] & 0x10) != 0;
-        uint8_t driveNo = data[1];
-        uint8_t elements = data[2];
-        uint16_t idn = data[3] | (data[4] << 8);
-        
+        uint8_t opCode = pdu[0] & 0x07;
+        uint8_t driveNo = pdu[1];
+        uint8_t elements = pdu[2];
+        uint16_t idn = pdu[3] | (pdu[4] << 8);
+        uint8_t pay[240];
+        size_t payLen = sizeof(pay);
+        bool ok;
         switch (opCode) {
             case SOE_OP_READ_REQUEST:
-                return handleReadRequest(driveNo, idn, elements, data + 6, length - 6,
-                                        response, responseLength);
-                
+                ok = handleReadRequest(driveNo, idn, elements,
+                                       pdu + 6, pduLen - 6,
+                                       pay, payLen);
+                break;
             case SOE_OP_WRITE_REQUEST:
-                return handleWriteRequest(driveNo, idn, elements, data + 6, length - 6,
-                                         response, responseLength);
-                
+                ok = handleWriteRequest(driveNo, idn, elements,
+                                        pdu + 6, pduLen - 6,
+                                        pay, payLen);
+                break;
             default:
-                return sendError(idn, SOE_ERR_COMMAND, response, responseLength);
+                ok = sendError(idn, SOE_ERR_COMMAND, pay, payLen);
+                break;
         }
+        if (!ok || payLen == 0) return false;
+        if (responseLength < payLen + 6) {
+            responseLength = payLen + 6;
+            return false;
+        }
+        response[0] = uint8_t(payLen);
+        response[1] = uint8_t(payLen >> 8);
+        response[2] = 0x00; response[3] = 0x10;   /* addr 0x1000 */
+        response[4] = mbxPrio;
+        response[5] = uint8_t((((mbxCnt + 1) & 0x07) << 4) | 0x05);
+        std::memcpy(response + 6, pay, payLen);
+        responseLength = payLen + 6;
+        return true;
+    }
+
+    /* Error reply wrapped directly in a MbxHeader (used when the PDU
+       itself is too short to dispatch). */
+    bool sendErrorWrapped(uint16_t idn, uint16_t errorCode,
+                          uint8_t prio, uint8_t cnt,
+                          uint8_t* response, size_t& responseLength) {
+        uint8_t pay[8];
+        size_t payLen = sizeof(pay);
+        if (!sendError(idn, errorCode, pay, payLen)) return false;
+        if (responseLength < payLen + 6) {
+            responseLength = payLen + 6;
+            return false;
+        }
+        response[0] = uint8_t(payLen);
+        response[1] = uint8_t(payLen >> 8);
+        response[2] = 0x00; response[3] = 0x10;
+        response[4] = prio;
+        response[5] = uint8_t((((cnt + 1) & 0x07) << 4) | 0x05);
+        std::memcpy(response + 6, pay, payLen);
+        responseLength = payLen + 6;
+        return true;
     }
     
     // Transfer management (not part of IMailboxHandler interface)
