@@ -75,3 +75,36 @@ TEST(OcppJFraming, ResultAndErrorGolden) {
     EXPECT_EQ(ocpp::parseMessageType(e.data(), e.size()), 4);
     EXPECT_EQ(ocpp::parseMessageType("garbage", 7), -1);
 }
+
+TEST(OcppJFraming, JsonCheckGolden) {
+    const std::string good = R"({"a":1,"b":[true,null,"x\n"],"c":{"d":-1.5e2}})";
+    EXPECT_EQ(ocpp::jsonErrorPos(
+        (const uint8_t*)good.data(), good.size()), -1);
+    const std::string bad1 = R"({"a":1,)";
+    EXPECT_GE(ocpp::jsonErrorPos(
+        (const uint8_t*)bad1.data(), bad1.size()), 0);
+    const std::string bad2 = R"({"a":01})";   /* leading zero illegal */
+    EXPECT_GE(ocpp::jsonErrorPos(
+        (const uint8_t*)bad2.data(), bad2.size()), 0);
+    const std::string bad3 = "{\"a\":\"unterminated";
+    EXPECT_GE(ocpp::jsonErrorPos(
+        (const uint8_t*)bad3.data(), bad3.size()), 0);
+    const std::string trail = R"({"a":1} extra)";
+    EXPECT_GE(ocpp::jsonErrorPos(
+        (const uint8_t*)trail.data(), trail.size()), 0);
+    const std::string scal = "42";
+    EXPECT_EQ(ocpp::jsonErrorPos(
+        (const uint8_t*)scal.data(), scal.size()), -1);
+}
+
+TEST(OcppJFraming, JsonTopKey) {
+    const std::string doc = R"({"chargePointVendor":"T","nested":{"x":1},"meterValue":[{}]})";
+    const uint8_t* d = (const uint8_t*)doc.data();
+    EXPECT_TRUE(ocpp::jsonHasTopKey(d, doc.size(), "chargePointVendor"));
+    EXPECT_TRUE(ocpp::jsonHasTopKey(d, doc.size(), "meterValue"));
+    EXPECT_FALSE(ocpp::jsonHasTopKey(d, doc.size(), "x"));       /* nested */
+    EXPECT_FALSE(ocpp::jsonHasTopKey(d, doc.size(), "missing"));
+    const std::string arr = "[1,2]";
+    EXPECT_FALSE(ocpp::jsonHasTopKey(
+        (const uint8_t*)arr.data(), arr.size(), "a"));
+}
