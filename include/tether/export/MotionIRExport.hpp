@@ -66,7 +66,7 @@
 #include <string>
 #include <vector>
 
-namespace tether::klipper::motion {
+namespace GCodeExport::motion_ir {
 
 // ============================================================================
 // Fast extrusion evaluator (prefix-summed, O(log n) per query)
@@ -247,4 +247,4 @@ GCodeExport::IrChannelSource irLinearCompensatedExtruderSource(
     return source;
 }
 
-} // namespace tether::klipper::motion
+} // namespace GCodeExport::motion_ir

@@ -7,7 +7,7 @@
 #include "export/MotionIRCompiler.hpp"
 #include "export/MotionIRCodec.hpp"
 
-#include "tether/klipper/motion/MotionIRExport.hpp"
+#include "tether/export/MotionIRExport.hpp"
 
 #include "tether/motion_planner/MotionPlan.hpp"
 #include "tether/motion_planner/MotionSegment.hpp"
@@ -33,7 +33,7 @@ using MotionPlanner::Vec;
 using MotionPlanner::analytical::ParetoTimeEnergyOptimalVelocityPlanner;
 using MotionPlanner::analytical::WeightedSwitchingStructure;
 using MotionPlanner::analytical::extrusion::ExtrusionTrajectory;
-using tether::klipper::motion::IrExtrusionEvaluator;
+using GCodeExport::motion_ir::IrExtrusionEvaluator;
 
 namespace {
 
@@ -269,7 +269,7 @@ TEST(MotionIRPlacement, VelocityContinuityAcrossKnots) {
 namespace {
 
 IrDocument compileTestDocument(const IrCompilerOptions& options) {
-    auto channels = tether::klipper::motion::irStandardChannelTable(3, 2);
+    auto channels = GCodeExport::motion_ir::irStandardChannelTable(3, 2);
 
     IrBlockInput block0;
     block0.id = 0;
@@ -566,13 +566,13 @@ TEST(MotionIRRealPlan, CartesianChannelsTrackPlanWithinTolerance) {
     auto plan = builder.build(segments, 80.0);
     ASSERT_GT(plan.totalDuration(), 0.0);
 
-    auto channels = tether::klipper::motion::irStandardChannelTable(3, 1);
+    auto channels = GCodeExport::motion_ir::irStandardChannelTable(3, 1);
     IrBlockInput input;
     input.id = 0;
     input.duration = plan.totalDuration();
     input.channels.resize(4);
     for (std::size_t axis = 0; axis < 3; ++axis)
-        input.channels[axis] = tether::klipper::motion::irCartesianChannelSource(plan, axis);
+        input.channels[axis] = GCodeExport::motion_ir::irCartesianChannelSource(plan, axis);
 
     IrCompilerOptions options = defaultOptions();
     auto doc = irCompileDocument(channels, {input}, options);
@@ -636,8 +636,8 @@ TEST(MotionIRExtrusion, LinearCompensationShapesPositionAndVelocity) {
     IrExtrusionEvaluator<2, double> eval(traj);
     const double pa = 0.05;
 
-    auto raw = tether::klipper::motion::irRawExtruderSource(eval);
-    auto comp = tether::klipper::motion::irLinearCompensatedExtruderSource(eval, pa);
+    auto raw = GCodeExport::motion_ir::irRawExtruderSource(eval);
+    auto comp = GCodeExport::motion_ir::irLinearCompensatedExtruderSource(eval, pa);
 
     const double totalT = traj.totalTime();
     bool sawDeviation = false;
@@ -664,12 +664,12 @@ TEST(MotionIRExtrusion, CompensatedChannelCompilesWithinTolerance) {
     ExtrusionTrajectory<2, double> traj(*fixture.wss, 0.02);
     IrExtrusionEvaluator<2, double> eval(traj);
 
-    auto channels = tether::klipper::motion::irStandardChannelTable(3, 1);
+    auto channels = GCodeExport::motion_ir::irStandardChannelTable(3, 1);
     IrBlockInput input;
     input.id = 0;
     input.duration = traj.totalTime();
     input.channels.resize(4);
-    input.channels[3] = tether::klipper::motion::irLinearCompensatedExtruderSource(eval, 0.05);
+    input.channels[3] = GCodeExport::motion_ir::irLinearCompensatedExtruderSource(eval, 0.05);
 
     IrCompilerOptions options = defaultOptions();
     options.compensatedExtrusion = true;

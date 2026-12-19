@@ -16,7 +16,7 @@
 #include "tether/motion_planner/geometry/PlanningSegmentConverter.hpp"
 #include "tether/motion_planner/analytical/ParetoTimeEnergyOptimalVelocityPlanner.hpp"
 #include "tether/motion_planner/analytical/extrusion/AnalyticalExtrusionTypes.hpp"
-#include "tether/klipper/motion/MotionIRExport.hpp"
+#include "tether/export/MotionIRExport.hpp"
 #include "tether/export/MotionIRCompiler.hpp"
 #include "tether/export/MotionIRCodec.hpp"
 
@@ -507,9 +507,9 @@ GcodeStatistics computeGcodeStatistics(std::string_view gcodeText,
         }
 
         ExtrusionTrajectory<3, double> etraj(*wss, stats.averageExtrusionRatio);
-        tether::klipper::motion::IrExtrusionEvaluator<3, double> eeval(etraj);
-        input.channels[3] = tether::klipper::motion::irRawExtruderSource(eeval);
-        input.channels[4] = tether::klipper::motion::irLinearCompensatedExtruderSource(
+        GCodeExport::motion_ir::IrExtrusionEvaluator<3, double> eeval(etraj);
+        input.channels[3] = GCodeExport::motion_ir::irRawExtruderSource(eeval);
+        input.channels[4] = GCodeExport::motion_ir::irLinearCompensatedExtruderSource(
             eeval, options.pressureAdvance);
 
         const auto t = Clock::now();

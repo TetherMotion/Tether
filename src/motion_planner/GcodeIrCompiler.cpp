@@ -17,7 +17,7 @@
 #include "tether/motion_planner/geometry/PlanningSegmentConverter.hpp"
 #include "tether/motion_planner/analytical/ParetoTimeEnergyOptimalVelocityPlanner.hpp"
 #include "tether/motion_planner/analytical/extrusion/AnalyticalExtrusionTypes.hpp"
-#include "tether/klipper/motion/MotionIRExport.hpp"
+#include "tether/export/MotionIRExport.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -239,7 +239,7 @@ GcodeIrCompileResult compileGcodeToIr(std::string_view gcodeText,
         const double ratio = globalRatio;  // uniform approximation; see header docs
 
         ExtrusionTrajectory<3, double> etraj(*wss, ratio);
-        tether::klipper::motion::IrExtrusionEvaluator<3, double> eeval(etraj);
+        GCodeExport::motion_ir::IrExtrusionEvaluator<3, double> eeval(etraj);
         const double pa = options.pressureAdvance;
         {
             IrChannelSource raw;
