@@ -162,6 +162,13 @@ void SvgCanvas::writePolyline(std::ostream& out,
     out << "/>\n";
 }
 
+void SvgCanvas::writePath(std::ostream& out, const std::string& d,
+                            const std::string& stroke, double width) const {
+    if (d.empty()) return;
+    out << "<path d=\"" << d << "\" fill=\"none\" stroke=\"" << stroke
+        << "\" stroke-width=\"" << fmt(width) << "\"/>\n";
+}
+
 void SvgCanvas::writeText(std::ostream& out, double x, double y,
                             const std::string& text, int size,
                             const std::string& fill,

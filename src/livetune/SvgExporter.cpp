@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <limits>
 #include <sstream>
@@ -121,6 +122,11 @@ void SvgExporter::writePolyline(std::ostream& out,
                                 const std::string& stroke, double width,
                                 bool fill, const std::string& fillColor) const {
     canvas_.writePolyline(out, points, stroke, width, fill, fillColor);
+}
+
+void SvgExporter::writePath(std::ostream& out, const std::string& d,
+                            const std::string& stroke, double width) const {
+    canvas_.writePath(out, d, stroke, width);
 }
 
 void SvgExporter::writeText(std::ostream& out, double x, double y,
@@ -917,6 +923,72 @@ std::vector<std::string> SvgExporter::exportAllKdePlots(
 // ReNURBS Profile Rendering
 //=============================================================================
 
+namespace {
+
+/**2D point in data units for Bézier control polygons. */
+using PlotPt = std::pair<double, double>;
+
+PlotPt lerpPt(const PlotPt& a, const PlotPt& b, double t) {
+    return {(1.0 - t) * a.first + t * b.first,
+            (1.0 - t) * a.second + t * b.second};
+}
+
+/**Evaluate a degree-p Bézier curve (control points cps) at t via de Casteljau. */
+PlotPt evalBezier(const std::vector<PlotPt>& cps, double t) {
+    std::vector<PlotPt> tmp = cps;
+    for (std::size_t r = tmp.size() - 1; r > 0; --r)
+        for (std::size_t i = 0; i < r; ++i)
+            tmp[i] = lerpPt(tmp[i], tmp[i + 1], t);
+    return tmp[0];
+}
+
+/**Split a degree-p Bézier at t into left/right degree-p pieces (de Casteljau). */
+void splitBezier(const std::vector<PlotPt>& cps, double t,
+                 std::vector<PlotPt>& left, std::vector<PlotPt>& right) {
+    const int n = static_cast<int>(cps.size()) - 1;
+    std::vector<std::vector<PlotPt>> levels;
+    levels.reserve(static_cast<std::size_t>(n) + 1);
+    levels.push_back(cps);
+    for (int r = 1; r <= n; ++r) {
+        std::vector<PlotPt> lvl;
+        lvl.reserve(static_cast<std::size_t>(n - r) + 1);
+        for (int i = 0; i <= n - r; ++i)
+            lvl.push_back(lerpPt(levels.back()[i], levels.back()[i + 1], t));
+        levels.push_back(std::move(lvl));
+    }
+    left.resize(static_cast<std::size_t>(n) + 1);
+    right.resize(static_cast<std::size_t>(n) + 1);
+    for (int i = 0; i <= n; ++i) {
+        left[static_cast<std::size_t>(i)] = levels[static_cast<std::size_t>(i)][0];
+        right[static_cast<std::size_t>(i)] = levels[static_cast<std::size_t>(n - i)][static_cast<std::size_t>(i)];
+    }
+}
+
+/**Evaluate a cubic Bézier (4 control points) at t. */
+PlotPt evalCubic(const PlotPt c[4], double t) {
+    const double u = 1.0 - t;
+    const double w0 = u * u * u, w1 = 3 * u * u * t, w2 = 3 * u * t * t, w3 = t * t * t;
+    return {w0 * c[0].first + w1 * c[1].first + w2 * c[2].first + w3 * c[3].first,
+            w0 * c[0].second + w1 * c[1].second + w2 * c[2].second + w3 * c[3].second};
+}
+
+/**Cubic Bézier matching position + first derivative at both ends (Hermite). */
+void hermiteCubic(const std::vector<PlotPt>& pts, PlotPt c[4]) {
+    const int p = static_cast<int>(pts.size()) - 1;
+    c[0] = pts.front();
+    c[3] = pts.back();
+    c[1] = {pts[0].first + p * (pts[1].first - pts[0].first) / 3.0,
+            pts[0].second + p * (pts[1].second - pts[0].second) / 3.0};
+    c[2] = {pts[static_cast<std::size_t>(p)].first
+                - p * (pts[static_cast<std::size_t>(p)].first
+                       - pts[static_cast<std::size_t>(p - 1)].first) / 3.0,
+            pts[static_cast<std::size_t>(p)].second
+                - p * (pts[static_cast<std::size_t>(p)].second
+                       - pts[static_cast<std::size_t>(p - 1)].second) / 3.0};
+}
+
+} // anonymous namespace
+
 void SvgExporter::renderReNURBSQuantity(
     std::ostream& out, int svgW, int svgH,
     const tether::motion::profile_renurbs::ReNURBSProfile& renurbs,
@@ -926,9 +998,8 @@ void SvgExporter::renderReNURBSQuantity(
 
     using namespace tether::motion::profile_renurbs;
 
-    // Collect points from all segments
-    std::vector<std::pair<double,double>> points;
-    std::vector<std::pair<double,double>> segmentBoundaries;
+    std::vector<RenurbsPlotCurve> curves;
+    std::vector<double> segmentEndX;
 
     for (const auto& seg : renurbs.perSegment) {
         const auto& curveOpt =
@@ -937,55 +1008,199 @@ void SvgExporter::renderReNURBSQuantity(
             (quantity == SegmentViolation::Quantity::Jerk)       ? seg.jerk.curve :
                                                                      seg.time.curve;
         if (!curveOpt.has_value()) continue;
-        const auto& curve = curveOpt.value();
-
-        double sStart = seg.sStart;
-        double sEnd = seg.sEnd;
-        double segLen = sEnd - sStart;
+        double segLen = seg.sEnd - seg.sStart;
         if (segLen <= 0) continue;
-
-        double uMin = curve.knotMin();
-        double uMax = curve.knotMax();
-        int nEval = 100;
-        for (int k = 0; k <= nEval; ++k) {
-            double u = static_cast<double>(k) / nEval;
-            double uu = uMin + u * (uMax - uMin);
-            double s = sStart + u * segLen;
-            double val = curve.evaluate(uu)[0];
-            points.emplace_back(s, val);
-        }
-        segmentBoundaries.emplace_back(sEnd, 0);
+        curves.push_back({&curveOpt.value(), seg.sStart, seg.sEnd});
+        segmentEndX.push_back(seg.sEnd);
     }
 
-    if (points.empty()) return;
+    renderQuantityPlot(out, svgW, svgH, curves, segmentEndX,
+                       "Arc Length (mm)", title, yLabel);
+}
 
-    AxisBounds bounds = computeBounds(points);
-    // Ensure y includes 0 for reference
+std::string SvgExporter::buildQuantityPathD(
+    const std::vector<RenurbsPlotCurve>& curves,
+    const AxisBounds& bounds, int svgW, int svgH) const {
+
+    const double margin = static_cast<double>(config_.margin);
+    const double w = static_cast<double>(svgW);
+    const double h = static_cast<double>(svgH);
+    const double tolPx = 0.3;   // sub-pixel cubic approximation tolerance
+    const int maxDepth = 12;    // subdivision cap per Bézier span
+
+    std::string d;
+    bool started = false;
+    PlotPt penPx{0.0, 0.0};
+
+    auto px = [&](const PlotPt& p) {
+        return transform(p.first, p.second, bounds, w, h, margin);
+    };
+    auto moveTo = [&](const PlotPt& p) {
+        auto [sx, sy] = px(p);
+        d += "M" + fmt(sx) + "," + fmt(sy);
+        penPx = {sx, sy};
+        started = true;
+    };
+    auto lineTo = [&](const PlotPt& p) {
+        auto [sx, sy] = px(p);
+        d += "L" + fmt(sx) + "," + fmt(sy);
+        penPx = {sx, sy};
+    };
+    auto curveTo = [&](const PlotPt& c1, const PlotPt& c2, const PlotPt& c3) {
+        auto [x1, y1] = px(c1);
+        auto [x2, y2] = px(c2);
+        auto [x3, y3] = px(c3);
+        d += "C" + fmt(x1) + "," + fmt(y1) + " "
+           + fmt(x2) + "," + fmt(y2) + " "
+           + fmt(x3) + "," + fmt(y3);
+        penPx = {x3, y3};
+    };
+
+    // Emit a degree-p span (2D control points) as exact SVG commands.
+    // Degree > 3 cannot be represented exactly by a cubic; recursively
+    // split and emit cubic Hermite approximations until sub-pixel.
+    std::function<void(const std::vector<PlotPt>&, int)> emitSpan =
+        [&](const std::vector<PlotPt>& pts, int depth) {
+        const int p = static_cast<int>(pts.size()) - 1;
+        if (p <= 0) return;
+        if (p == 1) {
+            lineTo(pts[1]);
+            return;
+        }
+        if (p == 2) {
+            // Exact degree elevation 2 → 3.
+            PlotPt c[4] = {
+                pts[0],
+                {(pts[0].first + 2.0 * pts[1].first) / 3.0,
+                 (pts[0].second + 2.0 * pts[1].second) / 3.0},
+                {(pts[2].first + 2.0 * pts[1].first) / 3.0,
+                 (pts[2].second + 2.0 * pts[1].second) / 3.0},
+                pts[2]};
+            curveTo(c[1], c[2], c[3]);
+            return;
+        }
+        if (p == 3) {
+            curveTo(pts[1], pts[2], pts[3]);
+            return;
+        }
+        // p > 3: cubic Hermite approximation, refined by subdivision.
+        PlotPt cubic[4];
+        hermiteCubic(pts, cubic);
+        double maxErr = 0.0;
+        for (double t : {0.25, 0.5, 0.75}) {
+            PlotPt truth = evalBezier(pts, t);
+            PlotPt approx = evalCubic(cubic, t);
+            auto [tx, ty] = px(truth);
+            auto [ax, ay] = px(approx);
+            maxErr = std::max(maxErr, std::hypot(tx - ax, ty - ay));
+        }
+        if (maxErr <= tolPx || depth >= maxDepth) {
+            curveTo(cubic[1], cubic[2], cubic[3]);
+            return;
+        }
+        std::vector<PlotPt> left, right;
+        splitBezier(pts, 0.5, left, right);
+        emitSpan(left, depth + 1);
+        emitSpan(right, depth + 1);
+    };
+
+    for (const auto& plot : curves) {
+        if (plot.curve == nullptr) continue;
+        const double uMin = plot.curve->knotMin();
+        const double uMax = plot.curve->knotMax();
+        const double uRange = uMax - uMin;
+        if (uRange <= 0.0) continue;
+        const double xRange = plot.x1 - plot.x0;
+
+        auto xAt = [&](double u) {
+            return plot.x0 + (u - uMin) / uRange * xRange;
+        };
+
+        for (const auto& span : plot.curve->bezierDecompose()) {
+            const int p = span.degree();
+            const double a = span.knotMin();
+            const double b = span.knotMax();
+            if (p < 1 || b <= a) continue;
+
+            // 2D control points: x is linear in the curve parameter,
+            // y is the scalar quantity value.
+            const double xa = xAt(a), xb = xAt(b);
+            const auto& cps = span.controlPoints();
+            std::vector<PlotPt> pts;
+            pts.reserve(cps.size());
+            for (std::size_t i = 0; i < cps.size(); ++i) {
+                const double xi = xa + static_cast<double>(i)
+                    / static_cast<double>(p) * (xb - xa);
+                pts.emplace_back(xi, cps[i][0]);
+            }
+
+            // Pen continuity: Bézier spans join C0, but adjacent
+            // segments/curves may have small gaps — bridge with L.
+            auto [sx, sy] = px(pts.front());
+            if (!started) {
+                moveTo(pts.front());
+            } else {
+                const double gap = std::hypot(sx - penPx.first, sy - penPx.second);
+                if (gap > 0.01) lineTo(pts.front());
+            }
+            emitSpan(pts, 0);
+        }
+    }
+
+    return d;
+}
+
+void SvgExporter::renderQuantityPlot(
+    std::ostream& out, int svgW, int svgH,
+    const std::vector<RenurbsPlotCurve>& curves,
+    const std::vector<double>& segmentEndX,
+    const std::string& xLabel,
+    const std::string& title,
+    const std::string& yLabel) const {
+
+    if (curves.empty()) return;
+
+    // Bounds from a light uniform sampling (rendering itself is exact).
+    std::vector<std::pair<double,double>> boundsPts;
+    for (const auto& plot : curves) {
+        if (plot.curve == nullptr) continue;
+        const double uMin = plot.curve->knotMin();
+        const double uMax = plot.curve->knotMax();
+        const double uRange = uMax - uMin;
+        if (uRange <= 0.0) continue;
+        const double xRange = plot.x1 - plot.x0;
+        for (int k = 0; k <= 32; ++k) {
+            const double u = uMin + uRange * static_cast<double>(k) / 32.0;
+            const double x = plot.x0 + (u - uMin) / uRange * xRange;
+            boundsPts.emplace_back(x, plot.curve->evaluate(u)[0]);
+        }
+    }
+    if (boundsPts.empty()) return;
+
+    AxisBounds bounds = computeBounds(boundsPts);
     if (bounds.minY > 0) bounds.minY = 0;
     if (bounds.maxY < 0) bounds.maxY = 0;
 
-    auto transformPts = [&](const std::vector<std::pair<double,double>>& pts) {
-        std::vector<std::pair<double,double>> result;
-        for (const auto& [x, y] : pts) {
-            result.push_back(transform(x, y, bounds, svgW, svgH, config_.margin));
-        }
-        return result;
-    };
-
     renderGrid(out, bounds, svgW, svgH, config_.margin);
-    renderAxes(out, bounds, svgW, svgH, config_.margin, "Arc Length (mm)", yLabel);
+    renderAxes(out, bounds, svgW, svgH, config_.margin, xLabel, yLabel);
     renderTitle(out, title, svgW, config_.margin);
 
-    // Draw segment boundaries as dashed vertical lines
-    for (const auto& [sx, sy] : segmentBoundaries) {
-        if (sx >= bounds.maxX) continue; // skip the last boundary
-        auto [px1, py1] = transform(sx, bounds.minY, bounds, svgW, svgH, config_.margin);
-        auto [px2, py2] = transform(sx, bounds.maxY, bounds, svgW, svgH, config_.margin);
+    // Dashed vertical lines at segment boundaries.
+    for (const double sx : segmentEndX) {
+        if (sx >= bounds.maxX) continue;
+        auto [px1, py1] = transform(sx, bounds.minY, bounds,
+                                    static_cast<double>(svgW),
+                                    static_cast<double>(svgH),
+                                    config_.margin);
+        auto [px2, py2] = transform(sx, bounds.maxY, bounds,
+                                    static_cast<double>(svgW),
+                                    static_cast<double>(svgH),
+                                    config_.margin);
         writeDashedLine(out, px1, py1, px2, py2, "#888888", 1);
     }
 
-    // Draw the NURBS curve as a polyline
-    writePolyline(out, transformPts(points), config_.desiredColor, config_.lineWidth);
+    const std::string d = buildQuantityPathD(curves, bounds, svgW, svgH);
+    writePath(out, d, config_.desiredColor, config_.lineWidth);
 }
 
 bool SvgExporter::exportReNURBSProfile(
@@ -1049,59 +1264,20 @@ void SvgExporter::renderGenericQuantity(
 
     using namespace tether::motion::profile_renurbs;
 
-    std::vector<std::pair<double,double>> points;
-    std::vector<std::pair<double,double>> segmentBoundaries;
+    std::vector<RenurbsPlotCurve> curves;
+    std::vector<double> segmentEndX;
 
     for (const auto& seg : renurbs.perSegment) {
         if (quantityIndex >= seg.quantities.size()) continue;
         const auto& curveOpt = seg.quantities[quantityIndex].curve;
         if (!curveOpt.has_value()) continue;
-        const auto& curve = curveOpt.value();
-
-        double pStart = seg.paramStart;
-        double pEnd = seg.paramEnd;
-        double segLen = pEnd - pStart;
-        if (segLen <= 0) continue;
-
-        double uMin = curve.knotMin();
-        double uMax = curve.knotMax();
-        int nEval = 100;
-        for (int k = 0; k <= nEval; ++k) {
-            double u = static_cast<double>(k) / nEval;
-            double uu = uMin + u * (uMax - uMin);
-            double p = pStart + u * segLen;
-            double val = curve.evaluate(uu)[0];
-            points.emplace_back(p, val);
-        }
-        segmentBoundaries.emplace_back(pEnd, 0);
+        if (seg.paramEnd - seg.paramStart <= 0) continue;
+        curves.push_back({&curveOpt.value(), seg.paramStart, seg.paramEnd});
+        segmentEndX.push_back(seg.paramEnd);
     }
 
-    if (points.empty()) return;
-
-    AxisBounds bounds = computeBounds(points);
-    if (bounds.minY > 0) bounds.minY = 0;
-    if (bounds.maxY < 0) bounds.maxY = 0;
-
-    auto transformPts = [&](const std::vector<std::pair<double,double>>& pts) {
-        std::vector<std::pair<double,double>> result;
-        for (const auto& [x, y] : pts) {
-            result.push_back(transform(x, y, bounds, svgW, svgH, config_.margin));
-        }
-        return result;
-    };
-
-    renderGrid(out, bounds, svgW, svgH, config_.margin);
-    renderAxes(out, bounds, svgW, svgH, config_.margin, "Parameter", yLabel);
-    renderTitle(out, title, svgW, config_.margin);
-
-    for (const auto& [sx, sy] : segmentBoundaries) {
-        if (sx >= bounds.maxX) continue;
-        auto [px1, py1] = transform(sx, bounds.minY, bounds, svgW, svgH, config_.margin);
-        auto [px2, py2] = transform(sx, bounds.maxY, bounds, svgW, svgH, config_.margin);
-        writeDashedLine(out, px1, py1, px2, py2, "#888888", 1);
-    }
-
-    writePolyline(out, transformPts(points), config_.desiredColor, config_.lineWidth);
+    renderQuantityPlot(out, svgW, svgH, curves, segmentEndX,
+                       "Parameter", title, yLabel);
 }
 
 bool SvgExporter::exportGenericReNURBSProfile(

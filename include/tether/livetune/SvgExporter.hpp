@@ -333,6 +333,8 @@ private:
                        const std::string& stroke, double width,
                        bool fill = false,
                        const std::string& fillColor = "none") const;
+    void writePath(std::ostream& out, const std::string& d,
+                   const std::string& stroke, double width) const;
     void writeText(std::ostream& out, double x, double y,
                    const std::string& text, int size,
                    const std::string& fill,
@@ -413,7 +415,9 @@ private:
 
     /**
      * Render a single ReNURBS quantity curve (v, a, j, or t) as an SVG
-     * polyline by evaluating the NURBS on a fine grid.
+     * <path> of cubic Bézier segments built from bezierDecompose() —
+     * exact for degree ≤ 3, adaptively subdivided cubics for higher
+     * degrees (SVG paths only support cubics).
      */
     void renderReNURBSQuantity(std::ostream& out, int svgW, int svgH,
                                const tether::motion::profile_renurbs::ReNURBSProfile& renurbs,
@@ -427,6 +431,34 @@ private:
                                std::size_t quantityIndex,
                                const std::string& title,
                                const std::string& yLabel) const;
+
+    /**One quantity curve to plot: y = curve(u), x linear in u over [x0,x1]. */
+    struct RenurbsPlotCurve {
+        const tether::motion::NurbsCurve* curve = nullptr;
+        double x0 = 0.0, x1 = 0.0;
+    };
+
+    /**
+     * Shared renderer for ReNURBS quantity plots: axes/grid/title,
+     * dashed segment boundaries, and a single <path> of cubic Bézier
+     * segments built exactly from bezierDecompose() spans.
+     */
+    void renderQuantityPlot(std::ostream& out, int svgW, int svgH,
+                            const std::vector<RenurbsPlotCurve>& curves,
+                            const std::vector<double>& segmentEndX,
+                            const std::string& xLabel,
+                            const std::string& title,
+                            const std::string& yLabel) const;
+
+    /**
+     * Build the SVG path-data string for a set of quantity curves.
+     * Degree ≤ 3 Bézier spans map to exact SVG cubics (degree 2 is
+     * elevated); higher degrees are adaptively subdivided into cubic
+     * Hermite segments until the pixel-space error is sub-pixel.
+     */
+    std::string buildQuantityPathD(const std::vector<RenurbsPlotCurve>& curves,
+                                   const AxisBounds& bounds,
+                                   int svgW, int svgH) const;
 
     //--- KDE renderers ---
 

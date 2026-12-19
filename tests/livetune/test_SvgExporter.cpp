@@ -372,3 +372,114 @@ TEST(SvgExporter, EmptyInput) {
     // Should not crash on empty input
     EXPECT_TRUE(exporter.exportPlot(path, SvgPlotType::TrajectoryXY, empty, empty));
 }
+
+//=============================================================================
+// ReNURBS profile rendering (exact cubic-Bézier paths, no polyline re-sampling)
+//=============================================================================
+
+namespace {
+
+/// Extract the first <path d="..."> data string from an SVG file.
+std::string firstPathData(const std::string& path) {
+    std::ifstream f(path);
+    std::string content((std::istreambuf_iterator<char>(f)),
+                        std::istreambuf_iterator<char>());
+    const std::string needle = "<path d=\"";
+    auto pos = content.find(needle);
+    if (pos == std::string::npos) return {};
+    auto start = pos + needle.size();
+    auto end = content.find('"', start);
+    if (end == std::string::npos) return {};
+    return content.substr(start, end - start);
+}
+
+} // anonymous namespace
+
+TEST(SvgExporter, ReNURBSProfileRendersBezierPath) {
+    using namespace tether::motion::profile_renurbs;
+    using tether::motion::NurbsCurve;
+    using tether::motion::RVec;
+
+    ReNURBSProfile renurbs;
+    {
+        ReNURBSSegmentProfile seg;
+        seg.sStart = 0.0;
+        seg.sEnd = 100.0;
+        // Degree-3 velocity → exact SVG cubic.
+        seg.velocity.curve = NurbsCurve(
+            {RVec{0.0}, RVec{80.0}, RVec{80.0}, RVec{0.0}},
+            {1.0, 1.0, 1.0, 1.0},
+            {0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0}, 3);
+        // Degree-1 time → straight line segments.
+        seg.time.curve = NurbsCurve(
+            {RVec{0.0}, RVec{12.0}}, {1.0, 1.0}, {0.0, 0.0, 1.0, 1.0}, 1);
+        renurbs.perSegment.push_back(std::move(seg));
+    }
+    {
+        // Degree-5 velocity → adaptive cubic subdivision.
+        ReNURBSSegmentProfile seg;
+        seg.sStart = 100.0;
+        seg.sEnd = 200.0;
+        seg.velocity.curve = NurbsCurve(
+            {RVec{0.0}, RVec{30.0}, RVec{90.0}, RVec{60.0},
+             RVec{90.0}, RVec{0.0}},
+            std::vector<double>(6, 1.0),
+            {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0},
+            5);
+        seg.time.curve = NurbsCurve(
+            {RVec{12.0}, RVec{25.0}}, {1.0, 1.0}, {0.0, 0.0, 1.0, 1.0}, 1);
+        renurbs.perSegment.push_back(std::move(seg));
+    }
+
+    SvgExporter exporter;
+    std::string path = makeTempDir() + "/renurbs.svg";
+    ASSERT_TRUE(exporter.exportReNURBSProfile(path, renurbs));
+    EXPECT_TRUE(fileExistsAndNonEmpty(path));
+
+    // Quantities must render as <path> cubic-Bézier commands, not
+    // re-sampled <polyline> points.
+    std::ifstream f(path);
+    std::string content((std::istreambuf_iterator<char>(f)),
+                        std::istreambuf_iterator<char>());
+    EXPECT_EQ(content.find("<polyline"), std::string::npos);
+
+    const std::string d = firstPathData(path);
+    ASSERT_FALSE(d.empty());
+    EXPECT_NE(d.find('M'), std::string::npos);
+    EXPECT_NE(d.find('C'), std::string::npos);
+}
+
+TEST(SvgExporter, GenericReNURBSProfileRendersBezierPath) {
+    using namespace tether::motion::profile_renurbs;
+    using tether::motion::NurbsCurve;
+    using tether::motion::RVec;
+
+    GenericReNURBSProfile renurbs;
+    renurbs.quantityNames = {"q0", "q1"};
+
+    GenericSegmentProfile seg;
+    seg.paramStart = 0.0;
+    seg.paramEnd = 50.0;
+    seg.quantities.resize(2);
+    seg.quantities[0].curve = NurbsCurve(
+        {RVec{0.0}, RVec{40.0}, RVec{40.0}, RVec{0.0}},
+        {1.0, 1.0, 1.0, 1.0},
+        {0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0}, 3);
+    seg.quantities[1].curve = NurbsCurve(
+        {RVec{0.0}, RVec{10.0}}, {1.0, 1.0}, {0.0, 0.0, 1.0, 1.0}, 1);
+    renurbs.perSegment.push_back(std::move(seg));
+
+    SvgExporter exporter;
+    std::string path = makeTempDir() + "/generic_renurbs.svg";
+    ASSERT_TRUE(exporter.exportGenericReNURBSProfile(path, renurbs));
+    EXPECT_TRUE(fileExistsAndNonEmpty(path));
+
+    std::ifstream f(path);
+    std::string content((std::istreambuf_iterator<char>(f)),
+                        std::istreambuf_iterator<char>());
+    EXPECT_EQ(content.find("<polyline"), std::string::npos);
+
+    const std::string d = firstPathData(path);
+    ASSERT_FALSE(d.empty());
+    EXPECT_NE(d.find('C'), std::string::npos);
+}

@@ -60,6 +60,9 @@ public:
                        const std::string& stroke, double width,
                        bool fill = false,
                        const std::string& fillColor = "none") const;
+    /**Write a <path> element from a raw path-data string (M/L/C commands). */
+    void writePath(std::ostream& out, const std::string& d,
+                   const std::string& stroke, double width) const;
     void writeText(std::ostream& out, double x, double y,
                    const std::string& text, int size,
                    const std::string& fill,

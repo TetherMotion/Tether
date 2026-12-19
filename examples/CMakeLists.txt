@@ -166,6 +166,13 @@ target_compile_features(gcode_compare PRIVATE cxx_std_20)
 add_tether_example(wss_velocity_plot
     LIBRARIES tether_gcode tether_motion_planner tether_motion_geometry tether_common)
 
+# --- ReNURBS Profile Plot Example ---
+# Parses a G-code file, builds a MotionPlan with the ReNURBS profile
+# enabled, and exports the analytical v(s)/a(s)/j(s)/t(s) NURBS curves
+# as an SVG plot (exact cubic-Bézier paths).
+add_tether_example(renurbs_profile_plot
+    LIBRARIES tether_gcode tether_motion_planner tether_motion_geometry tether_common)
+
 # ---AS715N Sine Motion Native Example ---
 # Demonstrates EtherCAT master with CiA 402 drive control
 if(TETHER_DRIVE_AS715N)

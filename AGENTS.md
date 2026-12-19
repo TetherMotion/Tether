@@ -158,6 +158,11 @@ cmake --build build --target tether_motion_planner_integration_tests \
 cmake --build build --target tether_motion_planner_renurbs_tests -j8
 ./build/bin/tests/tether_motion_planner_renurbs_tests
 # Real-G-code fixture test is opt-in: TETHER_RENURBS_GCODE=/path/to/file.gcode
+
+# ReNURBS SVG export example (G-code → MotionPlanBuilder → SvgExporter,
+# exact cubic-Bézier <path> rendering — no polyline re-sampling)
+cmake --build build --target renurbs_profile_plot -j8
+./build/bin/renurbs_profile_plot <file.gcode> -o out_prefix
 ```
 
 Note: `AnalyticalExtrusionGcodeTest.RealGcode_KissenPunctperi` reads
