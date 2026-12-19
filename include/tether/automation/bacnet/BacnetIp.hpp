@@ -20,7 +20,11 @@ inline constexpr uint8_t NPDU_CTRL_REPLY = 0x04; /* expecting reply, prio 0 */
 inline constexpr uint8_t APDU_CONF_REQ = 0x00;
 inline constexpr uint8_t APDU_UNCONF_REQ = 0x10; /* type 1 << 4 */
 inline constexpr uint8_t SVC_I_AM = 0;
+inline constexpr uint8_t SVC_I_HAVE = 1;
+inline constexpr uint8_t SVC_COV_NOTIFY = 2;
+inline constexpr uint8_t SVC_SUBSCRIBE_COV = 5;
 inline constexpr uint8_t SVC_WHO_IS = 8;
+inline constexpr uint8_t SVC_WHO_HAS = 7;
 inline constexpr uint8_t SVC_READ_PROP = 12;
 inline constexpr uint8_t SVC_WRITE_PROP = 15;
 inline constexpr uint32_t OBJ_INST_MAX = 4194303u; /* 0x3FFFFF */
@@ -42,7 +46,15 @@ inline uint32_t rd32(const uint8_t* p) {
 struct TagCursor {
     const uint8_t* p;
     size_t n, i;
-    bool tag(bool* ctx, uint32_t* num, const uint8_t** d, uint32_t* len) {
+    /* tag kinds for constructed/opening-close markers */
+    enum TagKind : uint8_t { TAG_NORMAL = 0, TAG_OPEN = 1,
+                             TAG_CLOSE = 2 };
+    /** tag() extended: `kind` receives TAG_NORMAL for primitive
+        tags, TAG_OPEN for a constructed opening marker (length 6)
+        and TAG_CLOSE for the matching closing marker (length 7).
+        tag() delegates with kind ignored. */
+    bool tagx(bool* ctx, uint32_t* num, const uint8_t** d,
+              uint32_t* len, uint8_t* kind) {
         if (i >= n) return false;
         uint8_t o = p[i++];
         *ctx = (o & 0x08) != 0;
@@ -52,11 +64,9 @@ struct TagCursor {
             *num = p[i++];
         }
         uint32_t l = o & 0x07;
-        if (l == 6 || l == 7) { /* opening/closing: no payload */
-            *d = p + i;
-            *len = 0;
-            return true;
-        }
+        *kind = TAG_NORMAL;
+        if (l == 6) { *kind = TAG_OPEN;  *d = p + i; *len = 0; return true; }
+        if (l == 7) { *kind = TAG_CLOSE; *d = p + i; *len = 0; return true; }
         if (l == 5) {
             if (i >= n) return false;
             l = p[i++];
@@ -75,6 +85,10 @@ struct TagCursor {
         *len = l;
         i += l;
         return true;
+    }
+    bool tag(bool* ctx, uint32_t* num, const uint8_t** d, uint32_t* len) {
+        uint8_t k;
+        return tagx(ctx, num, d, len, &k);
     }
     bool done() const { return i >= n; }
 };
