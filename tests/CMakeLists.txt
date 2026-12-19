@@ -824,6 +824,7 @@ target_include_directories(tether_motion_planner_renurbs_tests PRIVATE
 target_link_libraries(tether_motion_planner_renurbs_tests PRIVATE
     tether_common
     tether_motion_planner
+    tether_gcode
     GTest::gtest
     GTest::gtest_main
     GTest::gmock

@@ -9,50 +9,16 @@
 #include "tether/motion_planner/VelocityProfile.hpp"
 #include "tether/motion_planner/PathAdapter.hpp"
 #include "tether/motion_planner/geometry/NurbsCurve.hpp"
+#include "ReNURBSTestHelpers.hpp"
 
 #include <cmath>
 
 using namespace tether::motion::profile_renurbs;
 using namespace MotionPlanner;
+using namespace renurbs_test;
 using tether::motion::NurbsCurve;
 using tether::motion::RVec;
 using tether::motion::PiecewiseNurbsPath;
-
-namespace {
-
-PathAdapter<2, double> makeLinearPath2D(double length) {
-    auto line = NurbsCurve::fromLine(RVec{0.0, 0.0}, RVec{length, 0.0});
-    PiecewiseNurbsPath path({line});
-    return PathAdapter<2, double>(std::move(path), {SourceReference{}});
-}
-
-SampledVelocityProfile makeSimpleProfile(double pathLength, double vMax,
-                                          std::size_t n = 50) {
-    SampledVelocityProfile profile;
-    double ds = pathLength / (n - 1);
-    double t = 0.0;
-    for (std::size_t i = 0; i < n; ++i) {
-        double s = i * ds;
-        VelocityProfilePoint pt;
-        pt.arcLength = s;
-        pt.velocityLimit = vMax;
-        pt.accelerationLimit = 500.0;
-        pt.velocity = vMax * (1.0 - std::cos(M_PI * s / pathLength)) / 2.0;
-        pt.acceleration = vMax * M_PI / (2 * pathLength) *
-                          std::sin(M_PI * s / pathLength);
-        pt.jerk = 0;
-        if (i > 0) {
-            double prevV = profile.points().back().velocity;
-            double avgV = (prevV + pt.velocity) / 2;
-            if (avgV > 1e-12) t += ds / avgV;
-        }
-        pt.time = t;
-        profile.addPoint(pt);
-    }
-    return profile;
-}
-
-} // anonymous namespace
 
 TEST(ProfileConstraintCertifierTest, CertifiesCompliantProfile) {
     auto path = makeLinearPath2D(100.0);

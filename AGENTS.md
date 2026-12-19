@@ -153,6 +153,11 @@ cmake --build build --target tether_motion_planner_integration_tests \
 ./build/bin/tests/tether_motion_planner_analytical_extrusion_tests
 ./build/bin/tests/tether_motion_geometry_tests              # 139 tests
 ./build/bin/tests/tether_gcode_interpolation_tests          # 201 tests
+
+# ReNURBS profile suite (`ctest -R motion_renurbs` selects it)
+cmake --build build --target tether_motion_planner_renurbs_tests -j8
+./build/bin/tests/tether_motion_planner_renurbs_tests
+# Real-G-code fixture test is opt-in: TETHER_RENURBS_GCODE=/path/to/file.gcode
 ```
 
 Note: `AnalyticalExtrusionGcodeTest.RealGcode_KissenPunctperi` reads

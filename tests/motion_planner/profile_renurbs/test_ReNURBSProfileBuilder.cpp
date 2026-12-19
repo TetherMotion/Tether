@@ -10,119 +10,19 @@
 #include "tether/motion_planner/PathAdapter.hpp"
 #include "tether/motion_planner/MotionSegment.hpp"
 #include "tether/motion_planner/geometry/NurbsCurve.hpp"
+#include "ReNURBSTestHelpers.hpp"
 
 #include <cmath>
 #include <random>
 
 using namespace tether::motion::profile_renurbs;
 using namespace MotionPlanner;
+using namespace renurbs_test;
 using tether::motion::NurbsCurve;
 using tether::motion::RVec;
 using tether::motion::PiecewiseNurbsPath;
 
-namespace {
 
-/// Build a simple single-segment linear path adapter.
-PathAdapter<2, double> makeLinearPath2D(double length) {
-    RVec a{0.0, 0.0};
-    RVec b{length, 0.0};
-    auto line = NurbsCurve::fromLine(a, b);
-    PiecewiseNurbsPath path({line});
-    return PathAdapter<2, double>(std::move(path), {SourceReference{}});
-}
-
-/// Build a multi-segment path (two lines).
-PathAdapter<2, double> makeTwoSegmentPath2D(double len1, double len2) {
-    RVec a{0.0, 0.0};
-    RVec b{len1, 0.0};
-    RVec c{len1, len2};
-    auto line1 = NurbsCurve::fromLine(a, b);
-    auto line2 = NurbsCurve::fromLine(b, c);
-    PiecewiseNurbsPath path({line1, line2});
-    return PathAdapter<2, double>(std::move(path),
-        {SourceReference{}, SourceReference{}});
-}
-
-/// Build a trapezoidal velocity profile (accel, cruise, decel) over a path.
-SampledVelocityProfile makeTrapezoidalProfile(
-    double pathLength, double vMax, double aMax, std::size_t n = 100) {
-    SampledVelocityProfile profile;
-    double ds = pathLength / (n - 1);
-    double t = 0.0;
-    double v = 0.0;
-    // Accel distance: vMax^2 / (2*aMax)
-    double accelDist = (vMax * vMax) / (2.0 * aMax);
-    double decelDist = accelDist;
-    double cruiseDist = pathLength - 2 * accelDist;
-    if (cruiseDist < 0) {
-        // Triangle profile
-        accelDist = pathLength / 2;
-        decelDist = pathLength / 2;
-        cruiseDist = 0;
-    }
-    for (std::size_t i = 0; i < n; ++i) {
-        double s = i * ds;
-        VelocityProfilePoint pt;
-        pt.arcLength = s;
-        pt.velocityLimit = vMax;
-        pt.accelerationLimit = aMax;
-        if (s < accelDist) {
-            pt.velocity = std::sqrt(2 * aMax * s);
-            pt.acceleration = aMax;
-            pt.jerk = 0;
-        } else if (s < accelDist + cruiseDist) {
-            pt.velocity = vMax;
-            pt.acceleration = 0;
-            pt.jerk = 0;
-        } else {
-            double sDecel = s - accelDist - cruiseDist;
-            pt.velocity = std::sqrt(std::max(0.0, vMax * vMax - 2 * aMax * sDecel));
-            pt.acceleration = -aMax;
-            pt.jerk = 0;
-        }
-        if (i > 0) {
-            double prevV = profile.points().back().velocity;
-            double avgV = (prevV + pt.velocity) / 2;
-            if (avgV > 1e-12) t += ds / avgV;
-        }
-        pt.time = t;
-        profile.addPoint(pt);
-    }
-    return profile;
-}
-
-/// Build an S-curve-like profile (smooth jerk transitions).
-SampledVelocityProfile makeSCurveProfile(
-    double pathLength, double vMax, double aMax, double jMax,
-    std::size_t n = 100) {
-    SampledVelocityProfile profile;
-    double ds = pathLength / (n - 1);
-    double t = 0.0;
-    for (std::size_t i = 0; i < n; ++i) {
-        double s = i * ds;
-        double u = s / pathLength;
-        VelocityProfilePoint pt;
-        pt.arcLength = s;
-        pt.velocityLimit = vMax;
-        pt.accelerationLimit = aMax;
-        // Smooth bell-shaped velocity profile
-        pt.velocity = vMax * (1.0 - std::cos(M_PI * u)) / 2.0;
-        pt.acceleration = vMax * M_PI * M_PI / (2 * pathLength) *
-                          std::cos(M_PI * u);
-        pt.jerk = -vMax * M_PI * M_PI * M_PI / (2 * pathLength * pathLength) *
-                  std::sin(M_PI * u);
-        if (i > 0) {
-            double prevV = profile.points().back().velocity;
-            double avgV = (prevV + pt.velocity) / 2;
-            if (avgV > 1e-12) t += ds / avgV;
-        }
-        pt.time = t;
-        profile.addPoint(pt);
-    }
-    return profile;
-}
-
-} // anonymous namespace
 
 // ============================================================================
 // Basic construction

@@ -9,106 +9,21 @@
 #include "tether/motion_planner/VelocityProfile.hpp"
 #include "tether/motion_planner/PathAdapter.hpp"
 #include "tether/motion_planner/geometry/NurbsCurve.hpp"
+#include "tether/motion_planner/geometry/PlanningSegmentConverter.hpp"
+#include "tether/gcode/PlanningSegmentBuilder.hpp"
+#include "ReNURBSTestHelpers.hpp"
 
 #include <cmath>
 #include <random>
 
 using namespace tether::motion::profile_renurbs;
 using namespace MotionPlanner;
+using namespace renurbs_test;
 using tether::motion::NurbsCurve;
 using tether::motion::RVec;
 using tether::motion::PiecewiseNurbsPath;
 
-namespace {
 
-PathAdapter<2, double> makeLinearPath2D(double length) {
-    auto line = NurbsCurve::fromLine(RVec{0.0, 0.0}, RVec{length, 0.0});
-    PiecewiseNurbsPath path({line});
-    return PathAdapter<2, double>(std::move(path), {SourceReference{}});
-}
-
-PathAdapter<2, double> makeMultiSegmentPath(std::size_t nSegs, double segLen) {
-    std::vector<NurbsCurve> curves;
-    std::vector<SourceReference> refs;
-    RVec prev{0.0, 0.0};
-    for (std::size_t i = 0; i < nSegs; ++i) {
-        RVec next{prev[0] + segLen, 0.0};
-        curves.push_back(NurbsCurve::fromLine(prev, next));
-        refs.push_back(SourceReference{});
-        prev = next;
-    }
-    PiecewiseNurbsPath path(std::move(curves));
-    return PathAdapter<2, double>(std::move(path), std::move(refs));
-}
-
-SampledVelocityProfile makeProfileWithZeroVelocityMiddle(
-    double pathLength, double vMax, std::size_t n = 100) {
-    SampledVelocityProfile profile;
-    double ds = pathLength / (n - 1);
-    double t = 0.0;
-    for (std::size_t i = 0; i < n; ++i) {
-        double s = i * ds;
-        VelocityProfilePoint pt;
-        pt.arcLength = s;
-        pt.velocityLimit = vMax;
-        pt.accelerationLimit = 500.0;
-        double u = s / pathLength;
-        // Velocity goes up, drops to 0 in the middle, goes up again
-        if (u < 0.4) {
-            pt.velocity = vMax * u / 0.4;
-        } else if (u < 0.6) {
-            pt.velocity = 0.0; // zero velocity region
-        } else {
-            pt.velocity = vMax * (u - 0.6) / 0.4;
-        }
-        pt.acceleration = 0;
-        pt.jerk = 0;
-        if (i > 0) {
-            double prevV = profile.points().back().velocity;
-            double avgV = (prevV + pt.velocity) / 2;
-            if (avgV > 1e-12) t += ds / avgV;
-            else t += ds / 1e-6; // near-zero velocity → small time step
-        }
-        pt.time = t;
-        profile.addPoint(pt);
-    }
-    return profile;
-}
-
-SampledVelocityProfile makeBangBangProfile(
-    double pathLength, double vMax, double aMax, std::size_t n = 100) {
-    SampledVelocityProfile profile;
-    double ds = pathLength / (n - 1);
-    double t = 0.0;
-    double accelDist = pathLength / 2;
-    for (std::size_t i = 0; i < n; ++i) {
-        double s = i * ds;
-        VelocityProfilePoint pt;
-        pt.arcLength = s;
-        pt.velocityLimit = vMax;
-        pt.accelerationLimit = aMax;
-        if (s < accelDist) {
-            pt.velocity = std::sqrt(2 * aMax * s);
-            pt.acceleration = aMax;
-            pt.jerk = 0;
-        } else {
-            double sDecel = s - accelDist;
-            pt.velocity = std::sqrt(std::max(0.0, vMax * vMax - 2 * aMax * sDecel));
-            pt.acceleration = -aMax;
-            pt.jerk = 0;
-        }
-        if (i > 0) {
-            double prevV = profile.points().back().velocity;
-            double avgV = (prevV + pt.velocity) / 2;
-            if (avgV > 1e-12) t += ds / avgV;
-        }
-        pt.time = t;
-        profile.addPoint(pt);
-    }
-    return profile;
-}
-
-} // anonymous namespace
 
 // ============================================================================
 // Edge cases E1–E15
@@ -515,6 +430,67 @@ TEST(ReNURBSEdgeCasesTest, Regression_RealWorldMultiSegmentPath) {
     // Should build without crash
     EXPECT_GE(renurbs.perSegment.size(), 1u);
     // Each segment should have CP count ≤ 32
+    for (const auto& seg : renurbs.perSegment) {
+        EXPECT_LE(seg.velocity.numControlPoints, 32u);
+    }
+}
+
+TEST(ReNURBSEdgeCasesTest, Regression_RealGcodeFixture) {
+    // Plan §7.5: exercise the real production path
+    // (PlanningSegmentBuilder → piecewise NURBS → PathAdapter → ReNURBS)
+    // on an actual sliced G-code file. The fixture is not stored in the
+    // repo — set TETHER_RENURBS_GCODE=/path/to/file.gcode to enable.
+    auto gcode = loadGcodeFixture();
+    if (!gcode) {
+        GTEST_SKIP() << "TETHER_RENURBS_GCODE not set or unreadable";
+    }
+
+    auto parsed = GCode::PlanningSegmentBuilder::fromText(*gcode);
+    ASSERT_TRUE(parsed.error.ok()) << "G-code parse failed";
+    ASSERT_FALSE(parsed.segments.empty());
+
+    auto nurbs = tether::motion::piecewiseNurbsFromSegments(parsed.segments);
+    ASSERT_GT(nurbs.path.numPieces(), 0u);
+    const double totalLen = nurbs.path.totalLength();
+    ASSERT_GT(totalLen, 0.0);
+
+    PathAdapter<3, double> path(nurbs.path);
+
+    // Synthetic trapezoidal profile over the real path length.
+    SampledVelocityProfile profile;
+    const std::size_t n = 400;
+    const double ds = totalLen / (n - 1);
+    const double vMax = 60.0, aMax = 3000.0;
+    double t = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const double s = i * ds;
+        const double u = s / totalLen;
+        VelocityProfilePoint pt;
+        pt.arcLength = s;
+        pt.velocityLimit = vMax;
+        pt.accelerationLimit = aMax;
+        pt.velocity = vMax * std::sin(M_PI * u);
+        pt.acceleration = vMax * M_PI / totalLen * std::cos(M_PI * u);
+        pt.jerk = -vMax * M_PI * M_PI / (totalLen * totalLen) * std::sin(M_PI * u);
+        if (i > 0) {
+            const double prevV = profile.points().back().velocity;
+            const double avgV = (prevV + pt.velocity) / 2;
+            if (avgV > 1e-12) t += ds / avgV;
+        }
+        pt.time = t;
+        profile.addPoint(pt);
+    }
+
+    KinematicLimits<3, double> limits;
+    limits.path.maxPathVelocity = vMax;
+    limits.path.maxPathAcceleration = aMax;
+    ReNURBSConfig cfg;
+    cfg.enabled = true;
+    cfg.certify = false;
+    cfg.maxControlPointsPerSegment = 32;
+
+    auto renurbs = buildReNURBSProfile<3>(profile, path, limits, cfg);
+    EXPECT_GE(renurbs.perSegment.size(), 1u);
     for (const auto& seg : renurbs.perSegment) {
         EXPECT_LE(seg.velocity.numControlPoints, 32u);
     }
