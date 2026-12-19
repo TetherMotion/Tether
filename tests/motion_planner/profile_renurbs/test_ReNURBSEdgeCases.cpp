@@ -13,6 +13,7 @@
 #include "tether/gcode/PlanningSegmentBuilder.hpp"
 #include "ReNURBSTestHelpers.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <random>
 
@@ -89,31 +90,100 @@ TEST(ReNURBSEdgeCasesTest, E4_ShortSegmentDegreeReduction) {
 }
 
 TEST(ReNURBSEdgeCasesTest, E5_ZeroVelocityRegion) {
-    // A profile with a zero-velocity region (discontinuous velocity).
-    // The spline will overshoot near the discontinuity; this is a known
-    // limitation that will be addressed by discontinuity splitting (P3).
-    // For now, we verify that the velocity is non-negative (safety-critical)
-    // and that the curve is built without crashing.
+    // Profile with a zero-velocity plateau over u∈[0.4,0.6]. t(s) is
+    // singular there (dt/ds = 1/v), so the builder must split the region
+    // out and fit its time curve piecewise-linearly from the sample
+    // time deltas (plan E5).
     auto path = makeLinearPath2D(100.0);
     auto profile = makeProfileWithZeroVelocityMiddle(100.0, 50.0, 100);
     KinematicLimits<2, double> limits;
     ReNURBSConfig cfg;
     cfg.enabled = true;
-    cfg.certify = false;
+    cfg.certify = true;
+    cfg.certifyThrowOnFailure = false;
     auto renurbs = buildReNURBSProfile(profile, path, limits, cfg);
-    ASSERT_EQ(renurbs.perSegment.size(), 1u);
-    const auto& seg = renurbs.perSegment[0];
-    ASSERT_TRUE(seg.velocity.curve.has_value());
-    const auto& curve = *seg.velocity.curve;
-    double uMin = curve.knotMin();
-    double uMax = curve.knotMax();
 
-    // The velocity should be non-negative everywhere (lower bound = 0)
-    for (int k = 0; k <= 200; ++k) {
-        double u = static_cast<double>(k) / 200.0;
-        double uu = uMin + u * (uMax - uMin);
-        double val = curve.evaluate(uu)[0];
-        EXPECT_GE(val, -1e-3) << "Negative velocity at u=" << u;
+    // The dwell must not break certification: the piecewise-linear time
+    // fit is exact by construction (no residual-budget exhaustion).
+    ASSERT_TRUE(renurbs.certificate.has_value());
+    EXPECT_TRUE(renurbs.certificate->compliant)
+        << "violations=" << renurbs.certificate->violations.size()
+        << " budgetExhausted=" << renurbs.certificate->residualBudgetExhausted;
+
+    // Two zero-velocity boundaries → three contiguous sub-pieces.
+    ASSERT_EQ(renurbs.perSegment.size(), 3u);
+    EXPECT_NEAR(renurbs.perSegment.front().sStart, 0.0, 1e-9);
+    EXPECT_NEAR(renurbs.perSegment.back().sEnd, 100.0, 1e-9);
+    for (std::size_t i = 0; i + 1 < renurbs.perSegment.size(); ++i) {
+        EXPECT_NEAR(renurbs.perSegment[i].sEnd,
+                    renurbs.perSegment[i + 1].sStart, 1e-9);
+    }
+    // The middle sub-piece covers the zero-velocity plateau (~s 40–60).
+    EXPECT_LT(renurbs.perSegment[1].sStart, 45.0);
+    EXPECT_GT(renurbs.perSegment[1].sEnd, 55.0);
+
+    // The plateau piece's time curve is the piecewise-linear fit: it
+    // reproduces every sample time (the dwell duration) essentially
+    // exactly, and stays C⁰ (degree 1).
+    const auto& mid = renurbs.perSegment[1];
+    ASSERT_TRUE(mid.time.curve.has_value());
+    EXPECT_EQ(mid.time.achievedContinuity, ContinuityClass::C0);
+    EXPECT_TRUE(mid.time.withinEpsilon);
+    {
+        const auto& curve = *mid.time.curve;
+        const double segLen = mid.sEnd - mid.sStart;
+        for (const auto& pt : profile.points()) {
+            if (pt.arcLength <= mid.sStart || pt.arcLength >= mid.sEnd) {
+                continue;
+            }
+            double u = (pt.arcLength - mid.sStart) / segLen;
+            double uu = curve.knotMin() +
+                u * (curve.knotMax() - curve.knotMin());
+            EXPECT_NEAR(curve.evaluate(uu)[0], pt.time,
+                        1e-6 * std::max(1.0, std::abs(pt.time)))
+                << "linear t(s) interpolation failed at s=" << pt.arcLength;
+        }
+    }
+
+    // t(s) is monotonic non-decreasing across the whole profile when
+    // evaluated piecewise (no spline ringing through the dwell).
+    {
+        double prevT = -1.0;
+        for (const auto& pt : profile.points()) {
+            // find the piece containing pt.arcLength
+            for (const auto& seg : renurbs.perSegment) {
+                if (pt.arcLength < seg.sStart - 1e-9 ||
+                    pt.arcLength > seg.sEnd + 1e-9) continue;
+                ASSERT_TRUE(seg.time.curve.has_value());
+                const auto& curve = *seg.time.curve;
+                double u = (pt.arcLength - seg.sStart) /
+                           (seg.sEnd - seg.sStart);
+                u = std::clamp(u, 0.0, 1.0);
+                double uu = curve.knotMin() +
+                    u * (curve.knotMax() - curve.knotMin());
+                double tval = curve.evaluate(uu)[0];
+                EXPECT_GE(tval, prevT - 1e-6 * std::max(1.0, std::abs(tval)))
+                    << "t(s) decreased at s=" << pt.arcLength;
+                prevT = tval;
+                break;
+            }
+        }
+    }
+
+    // Velocity stays non-negative everywhere (lower bound = 0), including
+    // across the v=vMax→0 step at the plateau edge.
+    for (const auto& seg : renurbs.perSegment) {
+        ASSERT_TRUE(seg.velocity.curve.has_value());
+        const auto& curve = *seg.velocity.curve;
+        double uMin = curve.knotMin();
+        double uMax = curve.knotMax();
+        for (int k = 0; k <= 200; ++k) {
+            double u = static_cast<double>(k) / 200.0;
+            double uu = uMin + u * (uMax - uMin);
+            double val = curve.evaluate(uu)[0];
+            EXPECT_GE(val, -1e-3)
+                << "Negative velocity at u=" << u << " seg=" << seg.sStart;
+        }
     }
 }
 
@@ -121,8 +191,10 @@ TEST(ReNURBSEdgeCasesTest, E6_DiscontinuousAccelBasicToppra) {
     // Bang-bang profile: acceleration jumps +aMax → −aMax at the midpoint.
     // splitAtDiscontinuities (default on) must split the path segment
     // there so each sub-piece is smooth (C⁰ join at the switch).
+    // vMax=250 keeps v > 0 past the midpoint so the E5 zero-velocity
+    // splitter does not add a plateau sub-piece on top of the E6 one.
     auto path = makeLinearPath2D(100.0);
-    auto profile = makeBangBangProfile(100.0, 50.0, 500.0, 100);
+    auto profile = makeBangBangProfile(100.0, 250.0, 500.0, 100);
     KinematicLimits<2, double> limits;
     ReNURBSConfig cfg;
     cfg.enabled = true;
@@ -190,8 +262,9 @@ TEST(ReNURBSEdgeCasesTest, E6_SplitDisabledKeepsSingleSegment) {
 TEST(ReNURBSEdgeCasesTest, E6_SmoothAccelOptionRelaxesInsteadOfSplitting) {
     // smoothAccelBasicToppra (E6 option B): no sub-piece split for the
     // acceleration jump; samples near the switch are relaxed instead.
+    // vMax=250 avoids the E5 zero-velocity plateau (see E6 above).
     auto path = makeLinearPath2D(100.0);
-    auto profile = makeBangBangProfile(100.0, 50.0, 500.0, 100);
+    auto profile = makeBangBangProfile(100.0, 250.0, 500.0, 100);
     KinematicLimits<2, double> limits;
     ReNURBSConfig cfg;
     cfg.enabled = true;

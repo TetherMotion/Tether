@@ -195,6 +195,20 @@ struct SegmentInfo {
 
     /**Source reference (G-code traceability, or empty). */
     MotionPlanner::SourceReference sourceRef;
+
+    /**
+     * Indices into GenericReNURBSConfig::quantities that must be fit
+     * piecewise-linearly through the samples (exact interpolation of the
+     * sample values as a degree-1 B-spline) instead of the adaptive
+     * smoothing spline. For quantities whose sampled shape is genuinely
+     * linear but has slopes far beyond spline reach — e.g. t(s) across a
+     * zero-velocity dwell, where dt/ds = 1/v diverges and a high-degree
+     * spline would ring or overshoot. Per-sample/per-uniform limits are
+     * NOT enforced for these quantities (the caller asserts they are
+     * unconstrained, e.g. LimitType::None). Empty = every quantity gets
+     * the adaptive spline fit.
+     */
+    std::vector<std::size_t> piecewiseLinearQuantities;
 };
 
 /**

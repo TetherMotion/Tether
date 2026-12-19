@@ -250,6 +250,78 @@ std::vector<std::vector<double>> detectDiscontinuitySplits(
 }
 
 /**
+ * @brief E5: detect zero-velocity region split parameters.
+ *
+ * t(s) is singular where v = 0 (dt/ds = 1/v → ∞), so a dwell or stall
+ * must be isolated into its own sub-piece whose time curve is fit
+ * piecewise-linearly (see SegmentInfo::piecewiseLinearQuantities).
+ *
+ * A "region" is a maximal run of consecutive in-segment samples with
+ * velocity <= vTol. Each boundary of the run that has a moving
+ * neighbour inside the segment produces one split parameter at the
+ * last left-side sample's arc length (same convention as
+ * detectDiscontinuitySplits). Runs touching a segment end only split
+ * on their interior side — the segment boundary already separates
+ * there.
+ *
+ * @return per-path-segment sorted split parameters (arc length).
+ */
+template<std::size_t Dim, typename T>
+std::vector<std::vector<double>> detectZeroVelocitySplits(
+    const std::vector<MotionPlanner::VelocityProfilePoint>& pts,
+    const MotionPlanner::PathAdapter<Dim, T>& path,
+    double vTol) {
+
+    std::vector<std::vector<double>> result(path.numSegments());
+    if (pts.size() < 2 || vTol < 0.0) return result;
+
+    for (std::size_t seg = 0; seg < path.numSegments(); ++seg) {
+        const auto& sg = path.segments()[seg];
+        const double sStart = sg.cumulativeArcLength;
+        const double sEnd = sStart + sg.arcLength;
+        if (sEnd - sStart <= 0.0) continue;
+
+        std::vector<std::size_t> idx;
+        for (std::size_t i = 0; i < pts.size(); ++i) {
+            if (pts[i].arcLength >= sStart - 1e-9 &&
+                pts[i].arcLength <= sEnd + 1e-9) {
+                idx.push_back(i);
+            }
+        }
+        if (idx.size() < 2) continue;
+
+        for (std::size_t k = 0; k < idx.size();) {
+            if (pts[idx[k]].velocity > vTol) { ++k; continue; }
+            std::size_t kEnd = k;
+            while (kEnd + 1 < idx.size() &&
+                   pts[idx[kEnd + 1]].velocity <= vTol) {
+                ++kEnd;
+            }
+            // Run = idx[k..kEnd]. A single-sample run touching a segment
+            // end is just the normal rest endpoint (decelerate-to-stop)
+            // — not a dwell region — so it produces no splits. Longer
+            // runs, and any strictly interior run, do split.
+            const bool touchesStart = (k == 0);
+            const bool touchesEnd = (kEnd + 1 == idx.size());
+            if (kEnd - k + 1 == 1 && (touchesStart || touchesEnd)) {
+                k = kEnd + 1;
+                continue;
+            }
+            // Split at the last left-side sample of each boundary that
+            // has an in-segment neighbour.
+            if (k > 0) {
+                result[seg].push_back(pts[idx[k - 1]].arcLength);
+            }
+            if (kEnd + 1 < idx.size()) {
+                result[seg].push_back(pts[idx[kEnd]].arcLength);
+            }
+            k = kEnd + 1;
+        }
+    }
+    return result;
+}
+
+/**
  * @brief E6 option B (ReNURBSConfig::smoothAccelBasicToppra).
  *
  * Relax the acceleration samples around each detected discontinuity
@@ -367,12 +439,32 @@ ReNURBSProfile buildReNURBSProfile(
     if (config.smoothAccelBasicToppra) {
         detail::smoothAccelerationDiscontinuities<Dim, T>(pts, path);
     }
-    const auto splits = config.splitAtDiscontinuities
+    auto splits = config.splitAtDiscontinuities
         ? detail::detectDiscontinuitySplits<Dim, T>(
               pts, path,
               /*splitAccel=*/!config.smoothAccelBasicToppra,
               /*splitJerk=*/true)
         : std::vector<std::vector<double>>(path.numSegments());
+
+    // E5: zero-velocity regions make t(s) singular (dt/ds = 1/v). Split
+    // them out under the same flag, then mark the resulting sub-pieces
+    // for a piecewise-linear time fit below.
+    const double vZeroTol = std::max(1e-9, config.epsilonVelocity);
+    if (config.splitAtDiscontinuities) {
+        auto zeroSplits = detail::detectZeroVelocitySplits<Dim, T>(
+            pts, path, vZeroTol);
+        for (std::size_t seg = 0; seg < splits.size(); ++seg) {
+            auto& dst = splits[seg];
+            const auto& src = zeroSplits[seg];
+            dst.insert(dst.end(), src.begin(), src.end());
+            std::sort(dst.begin(), dst.end());
+            dst.erase(std::unique(dst.begin(), dst.end(),
+                [](double a, double b) {
+                    return std::abs(a - b) <= 1e-9;
+                }),
+                dst.end());
+        }
+    }
 
     // Convert to generic format
     auto genericConfig = detail::toGenericConfig<Dim, T>(config, limits);
@@ -380,6 +472,40 @@ ReNURBSProfile buildReNURBSProfile(
     std::vector<GenericSample> samples;
     std::vector<SegmentInfo> segments;
     detail::toGenericSamples<Dim, T>(pts, path, splits, samples, segments);
+
+    // E5: a sub-piece whose interior samples are all (near-)zero
+    // velocity gets an exact piecewise-linear t(s) — the sampled time
+    // deltas ARE the dwell duration there, and a spline cannot represent
+    // the 1/v slope without ringing. Endpoint samples are excluded so a
+    // moving piece that merely touches a zero boundary sample is not
+    // misclassified.
+    std::size_t timeQi = genericConfig.quantities.size();
+    for (std::size_t qi = 0; qi < genericConfig.quantities.size(); ++qi) {
+        if (genericConfig.quantities[qi].name == "time") {
+            timeQi = qi;
+            break;
+        }
+    }
+    if (timeQi < genericConfig.quantities.size()) {
+        for (auto& si : segments) {
+            bool hasInterior = false;
+            bool allZero = true;
+            for (const auto& pt : pts) {
+                if (pt.arcLength <= si.paramStart + 1e-12 ||
+                    pt.arcLength >= si.paramEnd - 1e-12) {
+                    continue;
+                }
+                hasInterior = true;
+                if (pt.velocity > vZeroTol) {
+                    allZero = false;
+                    break;
+                }
+            }
+            if (hasInterior && allZero) {
+                si.piecewiseLinearQuantities.push_back(timeQi);
+            }
+        }
+    }
 
     // Build using the generic builder
     auto genericProfile = buildGenericReNURBSProfile(samples, segments, genericConfig);

@@ -185,7 +185,11 @@ struct ReNURBSConfig {
     bool smoothAccelBasicToppra = false;
 
     // Optional features
-    bool allowRationalExactFit = false;
+    // (E15 rational exact fit was descoped: emitting a degree-2 rational
+    // NURBS for v(s) = √(a_c/κ(s)) requires path curvature κ(s), which
+    // the sampled VelocityProfile does not carry; detecting the √-shape
+    // needs a path-aware pass. The adaptive spline already interpolates
+    // such spans within ε, so nothing is lost functionally.)
     bool certify = true;
     double certificationEpsilon = 1e-5;
     bool certifyThrowOnFailure = true;

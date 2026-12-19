@@ -220,6 +220,71 @@ inline GenericQuantityCurve makeConstantCurve(double val) {
     return q;
 }
 
+/**
+ * @brief Make a degree-1 B-spline interpolating the segment samples
+ *        exactly (control points = sample values, interior knots =
+ *        interior sample parameters). Used for quantities flagged via
+ *        SegmentInfo::piecewiseLinearQuantities.
+ *
+ * Exact by construction — no refinement, no control-point cap — so it
+ * cannot trip residualBudgetExhausted in the certifier.
+ */
+inline GenericQuantityCurve makePiecewiseLinearCurve(
+    const SegmentQuantitySamples& seg) {
+
+    GenericQuantityCurve q;
+
+    // Collect strictly-increasing (u, q) pairs; duplicate parameters
+    // (boundary interpolation) keep the first value.
+    std::vector<double> u, v;
+    u.reserve(seg.u.size());
+    v.reserve(seg.q.size());
+    for (std::size_t i = 0; i < seg.u.size() && i < seg.q.size(); ++i) {
+        const double uu = std::clamp(seg.u[i], 0.0, 1.0);
+        if (!u.empty() && uu <= u.back()) continue;
+        u.push_back(uu);
+        v.push_back(seg.q[i]);
+    }
+    if (u.size() < 2) {
+        return makeConstantCurve(v.empty() ? 0.0 : v.back());
+    }
+    // Ensure the curve spans the full [0,1] domain.
+    if (u.front() > 0.0) {
+        u.insert(u.begin(), 0.0);
+        v.insert(v.begin(), v.front());
+    }
+    if (u.back() < 1.0) {
+        u.push_back(1.0);
+        v.push_back(v.back());
+    }
+    if (u.size() < 2) {
+        return makeConstantCurve(v.front());
+    }
+
+    // Degree-1 B-spline: n+2 knots = {0,0} + interior sample params + {1,1}.
+    std::vector<RVec> cps;
+    cps.reserve(u.size());
+    for (double val : v) cps.push_back(RVec{val});
+    std::vector<double> weights(u.size(), 1.0);
+    std::vector<double> knots = {0.0, 0.0};
+    for (std::size_t i = 1; i + 1 < u.size(); ++i) knots.push_back(u[i]);
+    knots.push_back(1.0);
+    knots.push_back(1.0);
+
+    try {
+        q.curve = NurbsCurve(std::move(cps), std::move(weights),
+                             std::move(knots), 1);
+    } catch (const std::exception&) {
+        q.curve = std::nullopt;
+        return q;
+    }
+    q.maxResidual = 0.0;
+    q.withinEpsilon = true;
+    q.achievedContinuity = ContinuityClass::C0;
+    q.numControlPoints = u.size();
+    return q;
+}
+
 } // namespace detail
 
 // ===========================================================================
@@ -396,6 +461,16 @@ GenericReNURBSProfile buildGenericReNURBSProfile(
                 seg.quantities.push_back(
                     detail::makeConstantCurve(
                         segSamples.q.empty() ? 0.0 : segSamples.q[0]));
+                continue;
+            }
+
+            // E5-style quantities flagged for exact piecewise-linear
+            // interpolation (e.g. t(s) across a zero-velocity dwell).
+            if (std::find(si.piecewiseLinearQuantities.begin(),
+                          si.piecewiseLinearQuantities.end(), qi)
+                != si.piecewiseLinearQuantities.end()) {
+                seg.quantities.push_back(
+                    detail::makePiecewiseLinearCurve(segSamples));
                 continue;
             }
 
