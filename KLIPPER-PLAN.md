@@ -14,6 +14,34 @@ Do not close an item unless it has production integration, targeted regression
 tests, and, where applicable, fixture evidence recorded in
 `docs/KlipperParityMatrix.md`.
 
+## Handoff status (P1 landed, verification incomplete)
+
+P1 was committed and pushed as `fd772efb` ("klipper host2: restore upstream
+`[printer]` config semantics (KLIPPER-PLAN P1)"). Verified at commit time:
+`tether_klipper_core_tests` 716/716, `tether_klipper_motion_tests` 505/505,
+`tether_klipper_features_tests` 778 pass / 5 skipped (pre-existing
+Docker/vcan skips). A **full clean run of `tether_klipper_host2_tests`
+(501 tests) was never completed** — it was interrupted mid-run. Observed
+before interruption:
+
+- `KinematicsHost2.PolarHomeHomesXyAndZTogether` failed once inside the
+  suite (`homed_axes` was `""` instead of `"xyz"`) but **passed on an
+  isolated rerun** — treat as flaky/timing until proven otherwise.
+- `LevelingE2E.QuadGantryLevelAdjustsFourZSteppers` failed **twice** with
+  `!! No trigger on stepper_z after full movement!!` during the
+  `QUAD_GANTRY_LEVEL` probe descend (once inside the suite, once isolated,
+  ~167 s runtime). Uninvestigated — could be a real P1 regression
+  (four-Z-rail homing/probe path) or an emu-trigger timing flake. First
+  thing to check on takeover: rerun it isolated, then against the parent
+  commit `b6363e9c` if it reproduces.
+- All other host2 tests observed up to the interruption point passed,
+  including the new `HostInstance.LegacyToolheadSectionFailsAtStartup`
+  regression test.
+
+Working tree leftovers (unrelated to P1, do not commit blindly):
+untracked runtime artifacts `printer_vars.cfg`, `save_variables.cfg`;
+`dependencies/glyb` submodule shows modified.
+
 ---
 
 ## P1 — Restore upstream `[printer]` config semantics and object inventory — COMPLETE
