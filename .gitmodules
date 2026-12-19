@@ -25,12 +25,6 @@
 [submodule "dependencies/blake3"]
 	path = dependencies/blake3
 	url = https://github.com/BLAKE3-team/BLAKE3.git
-[submodule "dependencies/VolcanoPlot"]
-	path = dependencies/VolcanoPlot
-	url = https://github.com/ulikoehler/VolcanoPlot.git
-[submodule "dependencies/glyb"]
-	path = dependencies/glyb
-	url = https://github.com/ulikoehler/glyb.git
 [submodule "dependencies/jinja2cpp"]
 	path = dependencies/jinja2cpp
 	url = https://github.com/TetherMotion/Jinja2Cpp.git
