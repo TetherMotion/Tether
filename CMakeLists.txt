@@ -1238,6 +1238,14 @@ export(EXPORT TetherTargets
     NAMESPACE Tether::
 )
 
+# TetherModule.cmake — helpers for external module projects. Installed
+# next to TetherConfig.cmake and copied into the build tree root so
+# ${Tether_DIR}/TetherModule.cmake resolves identically for both layouts.
+file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/cmake/TetherModule.cmake
+     DESTINATION ${CMAKE_CURRENT_BINARY_DIR})
+install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/cmake/TetherModule.cmake
+        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Tether)
+
 # =============================================================================
 # Summary
 # =============================================================================
