@@ -430,7 +430,6 @@ public:
         if (mbxType != MBOX_TYPE_COE) {
             return false;  // Not CoE
         }
-        
         // The declared mailbox service length must cover the 2-byte CoE
         // header and fit within the actual request buffer — otherwise the
         // subtraction below underflows or the handlers read past the buffer.
@@ -460,9 +459,12 @@ public:
                 result = processSDORequest(coeData + 2, mbxLength - 2,
                                            response + 8, payloadLen);
                 if (result) {
-                    // Add CoE header to response
-                    response[6] = ((COE_SDO_RES & 0x0F) << 4);
-                    response[7] = 0;
+                    // CoE header (LE u16): bits 0-8 = mailbox number,
+                    // bits 12-15 = service — matches coe_make_raw() on
+                    // the master side.  Writing the service nibble into
+                    // byte 6 puts it in the number field instead.
+                    response[6] = 0;
+                    response[7] = ((COE_SDO_RES & 0x0F) << 4);
                     
                     // Update mailbox length
                     uint16_t respLen = payloadLen + 2;  // +2 for CoE header
@@ -477,8 +479,8 @@ public:
                 result = processSDOInfo(coeData + 2, mbxLength - 2,
                                         response + 8, payloadLen);
                 if (result) {
-                    response[6] = ((COE_SDO_INFO & 0x0F) << 4);
-                    response[7] = 0;
+                    response[6] = 0;
+                    response[7] = ((COE_SDO_INFO & 0x0F) << 4);
                     
                     uint16_t respLen = payloadLen + 2;
                     response[0] = respLen & 0xFF;
