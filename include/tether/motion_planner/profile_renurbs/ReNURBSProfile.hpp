@@ -60,9 +60,14 @@ struct ReNURBSQuantityCurves {
     std::size_t numControlPoints = 0;
 };
 
-/**All four NURBS curves for one motion segment. */
+/**All four NURBS curves for one motion segment (or sub-piece). */
 struct ReNURBSSegmentProfile {
-    /**Segment index in the PathAdapter. */
+    /**
+     * Ordinal of this entry in ReNURBSProfile::perSegment. When
+     * ReNURBSConfig::splitAtDiscontinuities split a path segment at an
+     * a(s)/j(s) discontinuity, several entries cover parts of the same
+     * PathAdapter segment — locate them on the path via sStart/sEnd.
+     */
     std::size_t segmentIndex = 0;
 
     /**Arc length range [sStart, sEnd] covered by this segment. */
@@ -119,7 +124,8 @@ struct ProfileConstraintCertificate {
 
 /**The complete ReNURBS profile: per-segment NURBS curves + optional certificate. */
 struct ReNURBSProfile {
-    /**Per-segment curves (one entry per PathAdapter segment). */
+    /**Per-segment curves — one entry per fitted sub-piece (normally one
+     * per PathAdapter segment; more when splitAtDiscontinuities fired). */
     std::vector<ReNURBSSegmentProfile> perSegment;
 
     /**Optional constraint certificate (populated if config.certify == true). */
@@ -163,8 +169,19 @@ struct ReNURBSConfig {
     std::size_t maxControlPointsPerSegment = 64;
     std::size_t refinementGridMultiplier = 10;
 
-    // Discontinuity handling
+    // Discontinuity handling (E6/E7): TOPP-RA profiles can contain genuine
+    // jumps in a(s) (basic TOPP-RA arc switching) and j(s) (jerk-limited
+    // phase transitions). A single spline cannot be C¹ across those jumps
+    // without violating sample interpolation, so detected discontinuities
+    // split the path segment into C⁰-joined sub-pieces.
     bool splitAtDiscontinuities = true;
+    /**E6 option B: instead of splitting at acceleration discontinuities,
+     * relax the acceleration samples (binomial smoothing over a ±2-sample
+     * window) so the spline sees a steep ramp rather than a step. The fit
+     * then interpolates the smoothed samples — it no longer reproduces
+     * the true piecewise-constant acceleration near the switch. Jerk
+     * discontinuities are still split when splitAtDiscontinuities is on.
+     * Opt-in; off by default. */
     bool smoothAccelBasicToppra = false;
 
     // Optional features

@@ -38,6 +38,7 @@ TEST(ReNURBSProfileBuilderTest, BuildsFromTrapezoidalProfile) {
     ReNURBSConfig cfg;
     cfg.enabled = true;
     cfg.certify = false; // disable for basic test
+    cfg.splitAtDiscontinuities = false; // trapezoidal a(s) jumps → E6 splits
     auto renurbs = buildReNURBSProfile(profile, path, limits, cfg);
 
     ASSERT_EQ(renurbs.perSegment.size(), 1u);
@@ -75,6 +76,7 @@ TEST(ReNURBSProfileBuilderTest, PerSegmentCountMatchesPathPieces) {
     ReNURBSConfig cfg;
     cfg.enabled = true;
     cfg.certify = false;
+    cfg.splitAtDiscontinuities = false; // keep the 1:1 path-piece mapping
     auto renurbs = buildReNURBSProfile(profile, path, limits, cfg);
     EXPECT_EQ(renurbs.perSegment.size(), 2u);
 }
@@ -160,18 +162,19 @@ TEST(ReNURBSProfileBuilderTest, VelocityNeverExceedsLimit) {
     cfg.safetyMarginVelocity = 0.01;
     auto renurbs = buildReNURBSProfile(profile, path, limits, cfg);
 
-    const auto& seg = renurbs.perSegment[0];
-    ASSERT_TRUE(seg.velocity.curve.has_value());
-    const auto& curve = *seg.velocity.curve;
-    double uMin = curve.knotMin();
-    double uMax = curve.knotMax();
+    for (const auto& seg : renurbs.perSegment) {
+        ASSERT_TRUE(seg.velocity.curve.has_value());
+        const auto& curve = *seg.velocity.curve;
+        double uMin = curve.knotMin();
+        double uMax = curve.knotMax();
 
-    for (int k = 0; k <= 500; ++k) {
-        double u = static_cast<double>(k) / 500.0;
-        double uu = uMin + u * (uMax - uMin);
-        double val = curve.evaluate(uu)[0];
-        EXPECT_LE(val, 50.0 - cfg.safetyMarginVelocity + 1e-6)
-            << "Velocity exceeds limit at u=" << u;
+        for (int k = 0; k <= 500; ++k) {
+            double u = static_cast<double>(k) / 500.0;
+            double uu = uMin + u * (uMax - uMin);
+            double val = curve.evaluate(uu)[0];
+            EXPECT_LE(val, 50.0 - cfg.safetyMarginVelocity + 1e-6)
+                << "Velocity exceeds limit at u=" << u;
+        }
     }
 }
 
@@ -185,17 +188,18 @@ TEST(ReNURBSProfileBuilderTest, VelocityNonNegative) {
     cfg.certify = false;
     auto renurbs = buildReNURBSProfile(profile, path, limits, cfg);
 
-    const auto& seg = renurbs.perSegment[0];
-    ASSERT_TRUE(seg.velocity.curve.has_value());
-    const auto& curve = *seg.velocity.curve;
-    double uMin = curve.knotMin();
-    double uMax = curve.knotMax();
+    for (const auto& seg : renurbs.perSegment) {
+        ASSERT_TRUE(seg.velocity.curve.has_value());
+        const auto& curve = *seg.velocity.curve;
+        double uMin = curve.knotMin();
+        double uMax = curve.knotMax();
 
-    for (int k = 0; k <= 500; ++k) {
-        double u = static_cast<double>(k) / 500.0;
-        double uu = uMin + u * (uMax - uMin);
-        double val = curve.evaluate(uu)[0];
-        EXPECT_GE(val, -1e-6) << "Velocity negative at u=" << u;
+        for (int k = 0; k <= 500; ++k) {
+            double u = static_cast<double>(k) / 500.0;
+            double uu = uMin + u * (uMax - uMin);
+            double val = curve.evaluate(uu)[0];
+            EXPECT_GE(val, -1e-6) << "Velocity negative at u=" << u;
+        }
     }
 }
 
@@ -250,13 +254,18 @@ TEST(ReNURBSProfileBuilderTest, ZeroVelocityStartEnd) {
     ReNURBSConfig cfg;
     cfg.enabled = true;
     cfg.certify = false;
+    cfg.splitAtDiscontinuities = false; // endpoint test, not E6
     auto renurbs = buildReNURBSProfile(profile, path, limits, cfg);
 
-    const auto& seg = renurbs.perSegment[0];
-    ASSERT_TRUE(seg.velocity.curve.has_value());
-    const auto& curve = *seg.velocity.curve;
-    double vStart = curve.evaluate(curve.knotMin())[0];
-    double vEnd = curve.evaluate(curve.knotMax())[0];
+    ASSERT_FALSE(renurbs.perSegment.empty());
+    const auto& firstSeg = renurbs.perSegment.front();
+    const auto& lastSeg = renurbs.perSegment.back();
+    ASSERT_TRUE(firstSeg.velocity.curve.has_value());
+    ASSERT_TRUE(lastSeg.velocity.curve.has_value());
+    const auto& firstCurve = *firstSeg.velocity.curve;
+    const auto& lastCurve = *lastSeg.velocity.curve;
+    double vStart = firstCurve.evaluate(firstCurve.knotMin())[0];
+    double vEnd = lastCurve.evaluate(lastCurve.knotMax())[0];
     EXPECT_NEAR(vStart, 0.0, 1e-6);
     EXPECT_NEAR(vEnd, 0.0, 1e-6);
 }
@@ -269,6 +278,7 @@ TEST(ReNURBSProfileBuilderTest, SourceRefPropagated) {
     ReNURBSConfig cfg;
     cfg.enabled = true;
     cfg.certify = false;
+    cfg.splitAtDiscontinuities = false; // keep the 1:1 path-piece mapping
     auto renurbs = buildReNURBSProfile(profile, path, limits, cfg);
     ASSERT_EQ(renurbs.perSegment.size(), 2u);
     // Source refs should match the path segments
@@ -318,6 +328,7 @@ TEST(ReNURBSProfileBuilderTest, CertificationPassesForCompliantProfile) {
     cfg.enabled = true;
     cfg.certify = true;
     cfg.certifyThrowOnFailure = false;
+    cfg.splitAtDiscontinuities = false; // keep the single-piece fit
     auto renurbs = buildReNURBSProfile(profile, path, limits, cfg);
 
     ASSERT_TRUE(renurbs.certificate.has_value());

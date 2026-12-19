@@ -67,6 +67,7 @@ TEST(ReNURBSEdgeCasesTest, E3_ZeroLengthSegment) {
     ReNURBSConfig cfg;
     cfg.enabled = true;
     cfg.certify = false;
+    cfg.splitAtDiscontinuities = false; // isolate the zero-length case
     auto renurbs = buildReNURBSProfile(profile, path, limits, cfg);
     // Should have 3 segments (or fewer if some are too short)
     EXPECT_LE(renurbs.perSegment.size(), 3u);
@@ -117,7 +118,9 @@ TEST(ReNURBSEdgeCasesTest, E5_ZeroVelocityRegion) {
 }
 
 TEST(ReNURBSEdgeCasesTest, E6_DiscontinuousAccelBasicToppra) {
-    // Bang-bang profile has discontinuous acceleration at the midpoint
+    // Bang-bang profile: acceleration jumps +aMax → −aMax at the midpoint.
+    // splitAtDiscontinuities (default on) must split the path segment
+    // there so each sub-piece is smooth (C⁰ join at the switch).
     auto path = makeLinearPath2D(100.0);
     auto profile = makeBangBangProfile(100.0, 50.0, 500.0, 100);
     KinematicLimits<2, double> limits;
@@ -125,9 +128,124 @@ TEST(ReNURBSEdgeCasesTest, E6_DiscontinuousAccelBasicToppra) {
     cfg.enabled = true;
     cfg.certify = false;
     auto renurbs = buildReNURBSProfile(profile, path, limits, cfg);
+
+    // Exactly one detected discontinuity → two C⁰ sub-pieces covering
+    // the whole path contiguously.
+    ASSERT_EQ(renurbs.perSegment.size(), 2u);
+    EXPECT_NEAR(renurbs.perSegment.front().sStart, 0.0, 1e-9);
+    EXPECT_NEAR(renurbs.perSegment.back().sEnd, 100.0, 1e-9);
+    EXPECT_NEAR(renurbs.perSegment[0].sEnd, renurbs.perSegment[1].sStart, 1e-9);
+    EXPECT_NEAR(renurbs.perSegment[0].sEnd, 50.0, 2.0);
+
+    for (const auto& seg : renurbs.perSegment) {
+        EXPECT_TRUE(seg.acceleration.curve.has_value());
+        EXPECT_TRUE(seg.velocity.curve.has_value());
+        // Boundary join is C⁰ by construction.
+        EXPECT_EQ(seg.boundaryContinuityAcceleration, ContinuityClass::C0);
+    }
+
+    // C⁰ join: both sub-pieces evaluate to the same (left-limit) value
+    // at the shared boundary — the +aMax side of the bang-bang switch.
+    {
+        const auto& leftCurve = *renurbs.perSegment[0].acceleration.curve;
+        const auto& rightCurve = *renurbs.perSegment[1].acceleration.curve;
+        const double leftEnd =
+            leftCurve.evaluate(leftCurve.knotMax())[0];
+        const double rightStart =
+            rightCurve.evaluate(rightCurve.knotMin())[0];
+        EXPECT_NEAR(leftEnd, rightStart, cfg.epsilonAcceleration * 100);
+        EXPECT_NEAR(leftEnd, 500.0, 1.0);
+    }
+
+    // Interpolation still holds on both sides of the split.
+    for (const auto& seg : renurbs.perSegment) {
+        const auto& curve = *seg.acceleration.curve;
+        const double segLen = seg.sEnd - seg.sStart;
+        for (const auto& pt : profile.points()) {
+            if (pt.arcLength < seg.sStart || pt.arcLength > seg.sEnd) continue;
+            double u = (pt.arcLength - seg.sStart) / segLen;
+            double uu = curve.knotMin() + u * (curve.knotMax() - curve.knotMin());
+            EXPECT_NEAR(curve.evaluate(uu)[0], pt.acceleration,
+                        cfg.epsilonAcceleration * 100)
+                << "accel interpolation failed at s=" << pt.arcLength;
+        }
+    }
+}
+
+TEST(ReNURBSEdgeCasesTest, E6_SplitDisabledKeepsSingleSegment) {
+    // Same bang-bang profile with splitting off: one segment, the spline
+    // smooths through the jump (documented C⁰-at-best behavior).
+    auto path = makeLinearPath2D(100.0);
+    auto profile = makeBangBangProfile(100.0, 50.0, 500.0, 100);
+    KinematicLimits<2, double> limits;
+    ReNURBSConfig cfg;
+    cfg.enabled = true;
+    cfg.certify = false;
+    cfg.splitAtDiscontinuities = false;
+    auto renurbs = buildReNURBSProfile(profile, path, limits, cfg);
     ASSERT_EQ(renurbs.perSegment.size(), 1u);
-    // The acceleration curve should exist (may be C⁰, not C¹)
     EXPECT_TRUE(renurbs.perSegment[0].acceleration.curve.has_value());
+}
+
+TEST(ReNURBSEdgeCasesTest, E6_SmoothAccelOptionRelaxesInsteadOfSplitting) {
+    // smoothAccelBasicToppra (E6 option B): no sub-piece split for the
+    // acceleration jump; samples near the switch are relaxed instead.
+    auto path = makeLinearPath2D(100.0);
+    auto profile = makeBangBangProfile(100.0, 50.0, 500.0, 100);
+    KinematicLimits<2, double> limits;
+    ReNURBSConfig cfg;
+    cfg.enabled = true;
+    cfg.certify = false;
+    cfg.smoothAccelBasicToppra = true;
+    auto renurbs = buildReNURBSProfile(profile, path, limits, cfg);
+    ASSERT_EQ(renurbs.perSegment.size(), 1u);
+    EXPECT_TRUE(renurbs.perSegment[0].acceleration.curve.has_value());
+}
+
+TEST(ReNURBSEdgeCasesTest, E7_DiscontinuousJerk) {
+    // Jerk-limited profile: j(s) piecewise constant with jumps
+    // (+jMax → −jMax → 0). The jerk quantity must be split at the jumps.
+    auto path = makeLinearPath2D(100.0);
+    SampledVelocityProfile profile;
+    const std::size_t n = 100;
+    const double ds = 100.0 / (n - 1);
+    const double jMax = 4000.0;
+    double t = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const double s = i * ds;
+        const double u = s / 100.0;
+        VelocityProfilePoint pt;
+        pt.arcLength = s;
+        pt.velocityLimit = 50.0;
+        pt.accelerationLimit = 500.0;
+        pt.velocity = 40.0 * std::sin(M_PI * u);
+        pt.acceleration = 0.0;
+        pt.jerk = (u < 0.4) ? jMax : (u < 0.7 ? -jMax : 0.0);
+        if (i > 0) {
+            const double prevV = profile.points().back().velocity;
+            const double avgV = (prevV + pt.velocity) / 2;
+            if (avgV > 1e-12) t += ds / avgV;
+        }
+        pt.time = t;
+        profile.addPoint(pt);
+    }
+
+    KinematicLimits<2, double> limits;
+    ReNURBSConfig cfg;
+    cfg.enabled = true;
+    cfg.certify = false;
+    auto renurbs = buildReNURBSProfile(profile, path, limits, cfg);
+
+    // Two jerk jumps (at u≈0.4 and u≈0.7) → three C⁰ sub-pieces.
+    ASSERT_EQ(renurbs.perSegment.size(), 3u);
+    EXPECT_NEAR(renurbs.perSegment.front().sStart, 0.0, 1e-9);
+    EXPECT_NEAR(renurbs.perSegment.back().sEnd, 100.0, 1e-9);
+    for (std::size_t i = 0; i + 1 < renurbs.perSegment.size(); ++i) {
+        EXPECT_NEAR(renurbs.perSegment[i].sEnd,
+                    renurbs.perSegment[i + 1].sStart, 1e-9);
+        EXPECT_TRUE(renurbs.perSegment[i].jerk.curve.has_value());
+    }
+    EXPECT_TRUE(renurbs.perSegment.back().jerk.curve.has_value());
 }
 
 TEST(ReNURBSEdgeCasesTest, E12_MaxCpExhausted) {
