@@ -116,15 +116,8 @@ Welcome to the Tether library documentation. Tether is a modular C++ library for
 
 .. toctree::
    :maxdepth: 2
-   :caption: Klipper
+   :caption: User Interface
 
-   KlipperArchitecture
-   KlipperProtocol
-   KlipperTerminology
-   KlipperGcodeCommands
-   KlipperPrinterObjects
-   KlipperMoonrakerApi
-   KlipperParityMatrix
    TerminalUI
 
 .. toctree::

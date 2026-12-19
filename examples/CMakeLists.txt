@@ -145,12 +145,6 @@ add_tether_example(gcode_ir_compile
 add_tether_example(gcode_statistics
     LIBRARIES tether_motion_planner tether_export tether_motion_geometry tether_gcode tether_common)
 
-# --- G-code motion export example ---
-# Parses G-code, plans it, and exports a certified count-optimized G-code
-# program (lines or lines+arcs) within a geometric tolerance.
-add_tether_example(gcode_motion_export
-    LIBRARIES tether_motion_planner tether_export tether_motion_geometry tether_gcode tether_common)
-
 # --- G-code geometry/velocity comparison example ---
 # Compares two G-code files independently of their segmentation: ordered
 # traversal matching for the toolpath distance plus a feed-rate comparison at
@@ -573,77 +567,6 @@ add_tether_example(servo_trajectory_vectors
     LIBRARIES tether_motion_planner tether_common)
 
 message(STATUS "Examples configured")
-
-# --- Klipper protocol examples ---
-if(TETHER_BUILD_KLIPPER)
-    add_tether_example(klipper_loopback_demo
-        SOURCE klipper_loopback_demo.cpp
-        LIBRARIES Tether::Klipper tether_common tether_motion_planner tether_gcode tether_export)
-    if(TETHER_DRIVE_AS715N)
-        # Klipper <-> EtherCAT bridge using the posdrive protocol (direct
-        # position + velocity feedforward) on AS715N drives in CSP mode.
-        # Needs util for openpty().
-        add_tether_example(klipper_posdrive_bridge
-            SOURCE klipper_posdrive_bridge.cpp
-            LIBRARIES Tether::Klipper tether_ethercat_master tether_cia_profiles
-                tether_device_drivers tether_ethercat_common tether_hal
-                tether_common tether_examples_common util)
-    endif()
-    add_tether_example(klipper_motion_blocks
-        SOURCE klipper_motion_blocks.cpp
-        LIBRARIES Tether::Klipper tether_common)
-    add_tether_example(klipper_posdrive_sim
-        SOURCE klipper_posdrive_sim.cpp
-        LIBRARIES Tether::Klipper tether_common)
-    add_tether_example(klipper_clock_sync
-        SOURCE klipper_clock_sync.cpp
-        LIBRARIES Tether::Klipper tether_common)
-    add_tether_example(klipper_gpio_pwm
-        SOURCE klipper_gpio_pwm.cpp
-        LIBRARIES Tether::Klipper tether_common)
-    add_tether_example(klipper_klippy_instance
-        SOURCE klipper_klippy_instance.cpp
-        LIBRARIES Tether::Klipper tether_common)
-    add_tether_example(klipper_delta_kinematics
-        SOURCE klipper_delta_kinematics.cpp
-        LIBRARIES tether_kinematics Tether::Klipper tether_common)
-    add_tether_example(klipper_thermal_control
-        SOURCE klipper_thermal_control.cpp
-        LIBRARIES Tether::Klipper tether_common)
-    add_tether_example(klipper_multi_mcu
-        SOURCE klipper_multi_mcu.cpp
-        LIBRARIES Tether::Klipper tether_common)
-    add_tether_example(klipper_gcode_commands
-        SOURCE klipper_gcode_commands.cpp
-        LIBRARIES Tether::Klipper tether_common)
-    add_tether_example(klipper_bed_leveling
-        SOURCE klipper_bed_leveling.cpp
-        LIBRARIES Tether::Klipper tether_common)
-    add_tether_example(klipper_moonraker_api
-        SOURCE klipper_moonraker_api.cpp
-        LIBRARIES Tether::Klipper tether_common)
-    add_tether_example(klipper_printer_objects
-        SOURCE klipper_printer_objects.cpp
-        LIBRARIES Tether::Klipper tether_common)
-    add_tether_example(klipper_config_macros
-        SOURCE klipper_config_macros.cpp
-        LIBRARIES Tether::Klipper tether_common)
-
-    # HTTP example requires the optional HTTP component
-    if(TETHER_ENABLE_KLIPPER_HTTP AND TARGET Tether::KlipperHttp)
-        add_tether_example(klipper_http
-            SOURCE klipper_http.cpp
-            LIBRARIES Tether::KlipperHttp Tether::Klipper tether_common tether_simulation)
-
-        # matrix_teststand_host: KlippyInstance host for the matrix_teststand
-        # firmware (Klipper MCU over a PTY) + Mainsail/Fluidd web UI.
-        add_tether_example(matrix_teststand_host
-            SOURCE matrix_teststand_host.cpp WebUiHelpers.cpp
-            LIBRARIES Tether::KlipperHttp Tether::Klipper tether_common)
-    else()
-        message(STATUS "TETHER_ENABLE_KLIPPER_HTTP is OFF; skipping klipper_http example")
-    endif()
-endif()
 
 # --- Tether IO simulator server ---
 # Serves the simulated CiA 402 fleet + writable demo params over TCP/SLIP

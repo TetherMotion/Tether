@@ -77,7 +77,6 @@ foreach(_tgt IN LISTS _variants)
             # CiA 402 register/type-definition headers stay accessible from the
             # master core so users can tightly integrate without tether_cia_profiles.
             $<BUILD_INTERFACE:${TETHER_ROOT}/include/tether/profiles/cia402>
-            $<BUILD_INTERFACE:${TETHER_ROOT}/include/tether/reset>
             $<INSTALL_INTERFACE:include>
             $<INSTALL_INTERFACE:include/tether>
         PRIVATE

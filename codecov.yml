@@ -58,11 +58,6 @@ component_management:
       paths:
         - src/modbus/**
         - include/tether/modbus/**
-    - component_id: tether_klipper
-      name: tether_klipper
-      paths:
-        - src/klipper/**
-        - include/tether/klipper/**
     - component_id: tether_gcode
       name: tether_gcode
       paths:

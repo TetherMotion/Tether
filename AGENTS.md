@@ -3,9 +3,11 @@
 ## Project Overview
 
 Tether is a C++23 EtherCAT master and motion control framework for 3D printers
-and CNC machines. It includes a Klipper-compatible firmware emulation layer
-(`tether_klipper`) that implements the Klipper wire protocol, G-code execution,
-and Moonraker-compatible UDS API.
+and CNC machines. The Klipper-compatible protocol stack (`tether_klipper`,
+klippy host, Moonraker/HTTP API, klipper examples/tests) lives in the sibling
+repo **TetherKlipper** (`../TetherKlipper`), which consumes this repo via
+`find_package(Tether)` — see `cmake/TetherModule.cmake` for the module
+bootstrap pattern.
 
 ## Toolchain / `<format>`, `<print>`, and `<expected>` support
 
@@ -73,56 +75,16 @@ propagated to outer targets.
 > with `TMPDIR=/home/uli/.cache/tmp-build` (any dir on `/`).
 
 ```bash
-# Configure (with Klipper support)
-cmake -B build -DTETHER_ENABLE_KLIPPER=1
+# Configure
+cmake -B build
 
 # Configure with pressure advance (compile-time default ON, runtime opt-in)
 # To compile out PA entirely: -DTETHER_ENABLE_PRESSURE_ADVANCE=OFF
-cmake -B build -DTETHER_ENABLE_KLIPPER=1 -DTETHER_ENABLE_PRESSURE_ADVANCE=ON
+cmake -B build -DTETHER_ENABLE_PRESSURE_ADVANCE=ON
 
 # Build all
 cmake --build build -j8
-
-# Build all klipper test binaries (four per-domain binaries; the target
-# name is a backwards-compatible aggregate)
-cmake --build build --target tether_klipper_tests -j8
-
-# Build klipper HTTP server (requires Drogon)
-cmake --build build --target tether_klipper_http_shared -j8
-
-# Build klipper HTTP tests
-cmake --build build --target tether_klipper_http_tests -j8
-
-# Run klipper tests (excluding slow thermal simulation)
-for t in core host2 motion features; do
-    ./build/bin/tests/tether_klipper_${t}_tests \
-        --gtest_filter='-ThermalIntegrationTest.*' || exit 1
-done
-
-# Run klipper HTTP tests
-./build/bin/tests/tether_klipper_http_tests
-
-# Run all klipper tests (including thermal, takes ~6 min)
-for t in core host2 motion features; do
-    ./build/bin/tests/tether_klipper_${t}_tests || exit 1
-done
 ```
-
-The klipper suite is split into four binaries so a header edit only rebuilds
-and relinks the affected quarter (the compile step is additionally cached by
-ccache, enabled by default via `-DTETHER_USE_CCACHE=ON`):
-
-| Binary | Contents |
-|--------|----------|
-| `tether_klipper_core_tests` | protocol/dict/config/transport/parsers, plus any test file not matched by another group |
-| `tether_klipper_host2_tests` | all `test_klipper_host2_*` MCU-emulation end-to-end tests |
-| `tether_klipper_motion_tests` | steppersync/stepcompress/trapq/toolhead/extruder/thermal/tmc/calibration |
-| `tether_klipper_features_tests` | e2e/tier/feature, reliability, uds/service, display/led, misc integration |
-
-Grouping lives in `tests/CMakeLists.txt` (`_klipper_test_groups`); a new test
-file that matches no group lands in the `core` binary automatically. Tests are
-still discovered individually by `ctest`, so `ctest -R <Suite>` works across
-all four binaries.
 
 ## Cross compilation (Raspberry Pi)
 
@@ -178,18 +140,9 @@ ESC211Controller build (`cmake --preset rpi5` from the repo root).
 > list the targets explicitly) before attributing a failure to code.
 
 ```bash
-# Build + run a specific test binary (pick the group the suite lives in —
-# see the table above; `tether_klipper_tests` builds all four)
-cmake --build build --target tether_klipper_tests -j8
-
-# Run specific test suite
-./build/bin/tests/tether_klipper_features_tests --gtest_filter='KlippyUdsTest.*'
-
-# Run fuzz tests
-./build/bin/tests/tether_klipper_core_tests --gtest_filter='*Fuzz*:*Property*'
-
-# Run with verbose output
-./build/bin/tests/tether_klipper_host2_tests --gtest_print_time=0
+# Build + run a specific test binary
+cmake --build build --target <test_binary> -j8
+./build/bin/tests/<test_binary> --gtest_filter='SomeSuite.*'
 
 # Motion-planner binaries (Pareto velocity planner is header-heavy —
 # every consumer must be rebuilt after editing its headers)
@@ -486,61 +439,10 @@ corner velocities + dwell points) →
 
 ## Architecture
 
-See `docs/KlipperArchitecture.md` for the module dependency diagram,
-threading model, and performance characteristics.
-
-### Key Layers (top to bottom)
-
-1. **KlippyInstance** — Top-level orchestrator (header-only)
-2. **KlippyServer** — Business logic: endpoints, state, data stores (transport-agnostic)
-3. **KlippyUdsServer** — Thin UDS transport (delegates to KlippyServer)
-4. **KlippyHttpServer** — Thin HTTP/WebSocket transport for Mainsail/Fluidd (delegates to KlippyServer)
-5. **KlippyHost** — MCU communication client
-6. **MotionTranslator** — MotionPlan to queue_step translation
-7. **KlipperDevice** — Device-side protocol handler (implements `IKlipperDevice`)
-8. **Transport** — Byte-stream abstraction (loopback, pipe, TCP)
-
-### Native HTTP/WebSocket Server (tether_klipper_http)
-
-The `tether_klipper_http` component implements the full Moonraker HTTP + WebSocket
-API directly in C++, eliminating the need for a separate Moonraker process between
-Tether and Mainsail/Fluidd frontends.
-
-**Key design:**
-- Uses Drogon as the HTTP/WebSocket framework and Glaze for JSON serialization
-- Delegates all 120+ endpoint handlers to the shared `KlippyServer` via `callEndpoint()`
-- `GlazeAdapter` converts between `JsonValue` (KlippyServer) and `glz::generic` (Glaze JSON)
-- `JsonRpcDispatcher` maps dotted JSON-RPC method names (e.g. `server.info`) to
-  slash-style UDS method names (e.g. `server/info`)
-- `WsSessionManager` tracks WebSocket client sessions and subscriptions
-- `NotificationBridge` implements `NotificationSink` to fan out events to WS clients
-- `KlippyWsController` is a Drogon WebSocketController for the `/websocket` endpoint
-
-**Build:** Requires Drogon **and** jsoncpp, both installed system-wide
-(e.g. `apt install libdrogon-dev libjsoncpp-dev`). Enabled automatically
-when both are found, or explicitly with `-DTETHER_ENABLE_KLIPPER_HTTP=ON`.
-If either is missing, the klipper HTTP server and Drogon-based examples are
-silently disabled — they are NOT vendored/fetched by the build system.
-Stub CMake find modules for Drogon's optional DB dependencies (pg, SQLite3,
-MySQL, etc.) are provided in `cmake/drogon_compat/`.
-
-### Interface Boundaries
-
-- `IKlipperDevice` — Abstract device interface (breaks klippy->device coupling)
-- `IByteStreamTransport` — Abstract transport interface
-- `MotionBlockSink` — Abstract motion block consumer
-
-### Transport-Agnostic Server Architecture
-
-`KlippyServer` holds all business logic (endpoint handlers, state management,
-data stores). Transport layers are thin wrappers:
-
-- `KlippyUdsServer` — UDS transport (socket lifecycle, frame parsing, UDS subscriptions)
-- `KlippyHttpServer` — HTTP/WebSocket transport (Drogon routes, JSON-RPC, WS sessions)
-
-Both transports share a single `KlippyServer` instance. See
-`examples/klipper_http.cpp` for a complete example running both
-transports and serving Mainsail/Fluidd static assets directly.
+The Klipper protocol stack (klippy host, wire protocol, Moonraker/HTTP API)
+was extracted to the sibling **TetherKlipper** repo — see its `AGENTS.md`.
+This repo provides the motion kernel, EtherCAT/CANopen/Modbus/FSoE fieldbus
+stacks, g-code pipeline, and export components it builds on.
 
 ### Terminal UI framework (tether_terminal_ui + Tether::UI models)
 
@@ -855,32 +757,26 @@ sampling".
 - C++23 (`-std=c++23`)
 - Use `std::format` instead of string concatenation or `std::to_string`
 - Use `std::ranges` algorithms where applicable
-- Error handling: `std::expected<T, KlipperError>` for recoverable errors
-- Logging: `KLIPPER_LOG_ERROR`, `KLIPPER_LOG_WARN`, `KLIPPER_LOG_INFO` macros
+- Error handling: `std::expected<T, E>` for recoverable errors
 - Tests: Google Test (gtest), use `ASSERT_*` for setup, `EXPECT_*` for checks
 - Header guards: `#pragma once`
-- Namespaces: `tether::klipper::{layer}` (e.g., `device`, `klippy`, `motion`)
+- Namespaces: `tether::{layer}` (e.g., `ethercat`, `motion_planner`, `export`)
 
 ## Test File Organization
 
-Tests are in `tests/klipper/` and use `file(GLOB)` to collect `*.cpp` files.
-New test files are automatically picked up by CMake on re-configure.
+Tests live under `tests/<component>/` mirroring `src/<component>/`; CMake
+collects them per component. New test files are picked up on re-configure.
 
 ### Test Categories
 
-- `test_klipper_*.cpp` — Unit and integration tests
-- `test_klipper_error_paths.cpp` — Error-path and failure injection tests
-- `test_klipper_fuzz.cpp` — Fuzz/property-based tests (VLQ, MessageBlock, JSON)
-- `test_helpers.hpp` — Shared test utilities (temp dirs, socket paths)
-- `http/test_glaze_adapter.cpp` — HTTP server unit tests (GlazeAdapter, ResponseBuilder, JsonRpcDispatcher, WsSessionManager)
+- `test_*.cpp` — Unit and integration tests per component
+- `tests/examples/` — Tests for `examples/` helpers (e.g. `gcode_compare_core`)
+- Fuzz/property tests use the `*Fuzz*`/`*Property*` gtest name filters
 
 ## Known Issues
 
 - `LinuxCanHal.VcanLoopbackTest` is skipped when `vcan0` is not available
   (requires: `sudo modprobe vcan && sudo ip link add dev vcan0 type vcan`)
-- `ThermalIntegrationTest` tests take ~6 minutes total (real-time simulation)
-- `test_klipper_tier_features.cpp` is the largest test file (1092 lines) and
-  could be split for better parallelization
 
 ## Pressure advance and feedforward-coupled velocity planning
 
@@ -954,27 +850,10 @@ only). Full docs: `docs/extrusion/PressureAdvance.md`. Tests:
 `CoupledFeedforwardConstraintTests.cpp` (16 tests in the integration
 binary, incl. curved-geometry soundness and nonlinear laws).
 
-Klipper-layer integration (`KlippyInstance` + `MotionDispatcher`):
-`max_extrude_only_velocity`/`max_extrude_only_accel` wire as real E-axis
-per-axis limits (upstream applies them to extrusion-only moves only and
-leaves printing moves unconstrained; Tether treats them as the hardware
-limits they physically are). `MotionDispatcher::setPressureAdvanceConfig`
-centralizes the coupling sync — while PA is active it sets
-`velocityFeedforward[3]` + the gate AND switches the profiler to
-ParetoTimeEnergy (SCurve is path-level only and would silently ignore
-coupling); disabling PA restores the caller-configured profiler. Applies
-at construction AND runtime SET_PRESSURE_ADVANCE — each move builds its
-MotionPlanBuilder from the live config, so sync takes effect next move.
-Inspect via `activeProfilerType()`/`activeLimits()`. Cross-WLF LUT
-provisioning: `MotionTranslator::setPressureAdvanceConfig` lazily builds
-the {Q,T}→P table from the configured rheology when the caller supplied
-none (flow axis 0.5–60 mm³/s geometric, temp 170–260°C) so application
-and law share one instance; the klipper config keys cross_wlf_* +
-nozzle_diameter feed it. PA-gated tests:
-`KlipperDispatcherCoupling.*` in test_klipper_extrusion_compensation.cpp
-(compile only when TETHER_ENABLE_PRESSURE_ADVANCE=ON — note this build
-has it OFF, so they need a PA-enabled build or standalone compile to
-actually run).
+Host-side integration (`KlippyInstance` + `MotionDispatcher` PA coupling,
+Cross-WLF LUT provisioning via klipper config keys) lives in **TetherKlipper**
+— see its AGENTS.md. The planner-side machinery (`AxisLimits::
+velocityFeedforward`, `FeedforwardLaw`, `PhysicalDemandCertifier`) is here.
 
 ## Non-Newtonian Extrusion Compensation
 
@@ -983,6 +862,8 @@ Tether extends Klipper's pressure advance with non-Newtonian rheology models
 heater controller uses a **three-state thermal model** (heater block → sensor →
 melt zone) with a Luenberger observer that corrects the state estimate from
 the real thermistor reading. See `docs/extrusion/` for full documentation.
+The klippy-side application (`MotionTranslator` PA offset, `Thermal` heater
+hook, `ExtrusionFlowTracker`) lives in **TetherKlipper**.
 
 ### Build & test
 
@@ -990,18 +871,12 @@ the real thermistor reading. See `docs/extrusion/` for full documentation.
 # Build control-level extrusion tests
 cmake --build build --target tether_control_extrusion_tests -j8
 ./build/bin/tests/tether_control_extrusion_tests
-
-# Build klipper-level extrusion compensation tests (requires TETHER_ENABLE_KLIPPER=1)
-cmake --build build --target tether_klipper_features_tests -j8
-./build/bin/tests/tether_klipper_features_tests --gtest_filter='*ExtrusionCompensation*:*ExtrusionFlowTracker*:*ExtrusionInstance*'
 ```
 
 ### Key source files
 
 - `include/tether/control/extrusion/` — Rheology models, PA models, thermal observer, flow-adaptive heater, deconvolution controllers
-- `include/tether/klipper/motion/ExtrusionFlowTracker.hpp` — Shared flow tap
-- `include/tether/klipper/motion/MotionTranslator.hpp` — PA offset application (3 models)
-- `include/tether/klipper/objects/Thermal.hpp` — Heater flow-compensation hook
+- `include/tether/motion_planner/analytical/extrusion/` — Analytical PA planners
 
 ## LTI and LPV Deconvolution Controllers
 
@@ -1017,16 +892,9 @@ See `docs/extrusion/DeconvolutionControllers.md` and
 
 ### Klipper integration
 
-The deconvolution controllers are fully integrated into the Klipper layer:
-
-- **Config**: `[extruder]` keys `deconvolution_controller`, `deconvolution_enabled`,
-  `deconvolution_lambda`, `lti_pad_to_power_of_two`, `overlap_add_block_size`,
-  `overlap_add_overlap_ratio`, `arx_na`, `arx_nb`, `state_space_state_dim`,
-  `state_space_input_dim`, `state_space_output_dim`
-- **G-code**: `SET_DECONVOLUTION_CONTROLLER ENABLE=1 CONTROLLER=lti_freq LAMBDA=0.001`
-- **Status object**: `deconvolution` exposes `controller`, `enabled`, `lambda`
-- **Accessors**: `KlippyInstance::ltiDeconvolver()`, `overlapAddDeconvolver()`,
-  `arxInverseFilter()`, `stateSpaceEstimator()`, `applyDeconvolutionSettings()`
+The klippy-side integration (extruder config keys, `SET_DECONVOLUTION_CONTROLLER`
+G-code, `deconvolution` status object, `KlippyInstance` accessors) lives in
+**TetherKlipper** — see its AGENTS.md.
 
 ## EtherCAT Slave Supervision and Automatic Recovery
 
@@ -1380,20 +1248,14 @@ into lines or lines+arcs with an analytical Bernstein certificate
   completeness); input containing curved pieces reports `false` with the
   piecewise-linear-only explanation. Lines-only strict mode is exact.
 
-## Building with Klipper in this tree
+## Building TetherKlipper against this tree
 
-`TETHER_BUILD_KLIPPER=ON` needs two host dependencies that are not vendored:
+TetherKlipper (`../TetherKlipper`) consumes this repo via
+`find_package(Tether)` — it auto-detects `../Tether/build` (see
+`cmake/TetherModule.cmake` and TetherKlipper's `CMakePresets.json`).
 
-- `rapidjson` headers (`TETHER_RAPIDJSON_INCLUDE_DIR`), used by the pinned
-  Jinja2Cpp binding. `apt-get download rapidjson-dev` + `dpkg-deb -x` into a
-  local prefix works without root.
-- The Jinja2Cpp submodule must be at the revision the parent repo pins
-  (`git ls-tree HEAD dependencies/jinja2cpp`), because
-  `src/klipper/host/TemplateEngine.cpp` uses `jinja2::NoneValue`, which newer
-  fork revisions dropped. `TETHER_JINJA2CPP_ROOT` is a cache variable, so a
-  `git worktree` of the pinned commit can be used without disturbing a dirty
-  submodule checkout.
-
-`src/klipper/host/GcodeCommand.cpp` needs `<charconv>` on GCC 13+.
-`tests/klipper/test_gcode_export_move_parity.cpp` pins the export execution
-model against `Move::calcJunction`.
+Tether exports its CMake targets into the build tree
+(`build/TetherTargets.cmake`), so no `cmake --install` is needed for
+sibling development. Installed packages under `~/.local/tether` (or
+`-DTether_DIR=`) work identically; shared libs carry `$ORIGIN` RUNPATH so
+transitive component deps resolve without `LD_LIBRARY_PATH`.

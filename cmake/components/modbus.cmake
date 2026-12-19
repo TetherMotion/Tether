@@ -10,7 +10,7 @@
 #   - typed:    ScalarCodec, TypedRef, WordOrder
 #   - robust:   assurance strategies (à-la-carte feature flags)
 #   - sim:      SimBus/SimSlave/SimInvoker
-#   - bridge:   Tether IO / Klipper adapters (optional)
+#   - bridge:   Tether IO adapters (optional)
 #
 # Feature flags (independent, à-la-carte — see MODBUS-PLAN.md §27):
 #   TETHER_MODBUS_ASCII, TETHER_MODBUS_UDP
@@ -31,7 +31,8 @@ foreach(src ${TETHER_MODBUS_SOURCES})
     endif()
 endforeach()
 
-# Create variant targets
+# Variant targets (collected for install/export by the top-level CMake).
+set(TETHER_MODBUS_TARGETS "")
 set(_variants "")
 if(TETHER_BUILD_SHARED_LIBS)
     add_library(tether_modbus_shared SHARED ${TETHER_MODBUS_SOURCES_FILTERED})
@@ -41,6 +42,7 @@ if(TETHER_BUILD_STATIC_LIBS)
     add_library(tether_modbus_static STATIC ${TETHER_MODBUS_SOURCES_FILTERED})
     list(APPEND _variants tether_modbus_static)
 endif()
+set(TETHER_MODBUS_TARGETS ${_variants})
 
 foreach(_tgt IN LISTS _variants)
     target_include_directories(${_tgt}
@@ -76,17 +78,6 @@ foreach(_tgt IN LISTS _variants)
             target_link_libraries(${_tgt} PUBLIC tether_io_protocol_shared)
             target_compile_definitions(${_tgt} PUBLIC TETHER_MODBUS_IO_BRIDGE=1)
         endif()
-    endif()
-
-    # Optional Klipper objects: klipper headers are interface-only for
-    # the objects we implement (PrinterObject/GcodeLine).
-    if(TARGET tether_klipper_shared OR TARGET tether_klipper_static)
-        if(TARGET tether_klipper_static)
-            target_link_libraries(${_tgt} PUBLIC tether_klipper_static)
-        else()
-            target_link_libraries(${_tgt} PUBLIC tether_klipper_shared)
-        endif()
-        target_compile_definitions(${_tgt} PUBLIC TETHER_MODBUS_KLIPPER=1)
     endif()
 
     foreach(_flag
