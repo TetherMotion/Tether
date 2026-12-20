@@ -66,11 +66,11 @@ Minimum roles below are the `MachineCommandGate` defaults.
 | JogStop                 | Operator          | OperationEnabled                | —                             | velocity → 0, completes                           |
 | StepMove                | Operator          | OperationEnabled                | delta (i32, tag 3)            | relative move. **OPEN: travel-limit validation**  |
 | MoveToPosition          | Operator          | OperationEnabled                | position (i32, tag 2)         | absolute move. **OPEN: travel-limit validation**  |
-| GroupMove               | Operator          | OperationEnabled                | —                             | **not implemented** in simulated dispatcher — returns Failed |
+| GroupMove               | Operator          | OperationEnabled                | position (i32, tag 2) or delta (i32, tag 3) | coordinated move on all targets; **OPEN: travel-limit validation** |
 | HomePrepare             | Operator          | SwitchOnDisabled…OperationEnabled | —                             | homing prerequisite step                          |
 | HomeStart               | Operator          | SwitchedOn, OperationEnabled    | —                             | runs homing; `homingState` → attained             |
 | HomeCancel              | Operator          | OperationEnabled                | —                             | aborts homing, resets `homingState`               |
-| CancelOperation         | Operator          | OperationEnabled                | —                             | **not implemented** in simulated dispatcher       |
+| CancelOperation         | Operator          | OperationEnabled                | —                             | halts targets, cancels other Running operations in tracker |
 | AcknowledgeAlarm        | Operator          | any                             | alarm id (u64, tag 6)         | ack via `AlarmService`                            |
 | ConfigurationStage      | ControlsEngineer  | SwitchOnDisabled…SwitchedOn     | via `machine.config.*`        | stages txn                                        |
 | ConfigurationValidate   | ControlsEngineer  | SwitchOnDisabled…SwitchedOn     | —                             | validates staged txn                              |
@@ -117,8 +117,9 @@ limited, but do **not** require an authority lease:
 1. Per-axis velocity/position bounds — the simulated dispatcher accepts raw
    i32 values; real axes need rated limits before `JogStart`/`StepMove`/
    `MoveToPosition` ship to hardware.
-2. `GroupMove` and `CancelOperation` are advertised only where the sim
-   dispatcher returns Failed — implement or remove from the matrix.
+2. ~~`GroupMove` and `CancelOperation`~~ — implemented in the simulated
+   dispatcher (group move applies position/delta to all targets;
+   CancelOperation halts targets and cancels sibling Running operations).
 3. Lease duration policy (current max 30 s) and takeover rules
    (Technician+/administrator override) — confirm per environment.
 4. Whether `AcknowledgeAlarm` may also drive `AcknowledgeAlarm` via the

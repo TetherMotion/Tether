@@ -168,7 +168,7 @@ TestResult MachineTester::runMultiAxisTest(const MultiAxisTestConfig& config) {
             desired = generateRoundedSquare(config);
             break;
         case MultiAxisTestType::DiagonalBox:
-            // TODO: Implement
+            desired = generateDiagonalBox(config);
             break;
     }
     

@@ -460,16 +460,13 @@ private:
 // ============================================================================
 // Broadcast/Network-Wide Reset Functions
 // ============================================================================
-// TODO: Network-wide functions need to be redesigned for per-slave CoEManager architecture
-// These functions require access to Master class which creates circular dependency
-// Temporarily disabled - will be implemented in a separate module
+// Implemented in src/reset/EtherCATResetNetwork.cpp on top of SlaveGroup
+// (single-packet AL_CONTROL broadcast) and per-slave SlaveResetController.
 
-/*
-std::vector<ResetResult> resetAllSlaves(EtherCAT::Master& master, ResetLevel level, uint32_t timeout_ms = 10000);
-uint16_t broadcastErrorAcknowledge(EtherCAT::Master& master);
-uint16_t broadcastStateTransition(EtherCAT::Master& master, ALState target_state);
-bool networkEmergencyStop(EtherCAT::Master& master);
-bool reinitializeNetwork(EtherCAT::Master& master, bool to_op = true);
-*/
+std::vector<ResetResult> resetAllSlaves(Master& master, ResetLevel level, uint32_t timeout_ms = 10000);
+uint16_t broadcastErrorAcknowledge(Master& master);
+uint16_t broadcastStateTransition(Master& master, ALState target_state);
+bool networkEmergencyStop(Master& master);
+bool reinitializeNetwork(Master& master, bool to_op = true);
 
 } // namespace EtherCAT

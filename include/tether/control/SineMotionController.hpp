@@ -362,15 +362,30 @@ public:
      * @brief Configure elliptical motion
      * @param majorAxis Semi-major axis amplitude
      * @param minorAxis Semi-minor axis amplitude
-     * @param rotation Ellipse rotation [rad] (currently unused — TODO)
+     * @param rotation Ellipse rotation [rad]
+     *
+     * The rotated ellipse x' = R(rotation)·(major·sin t, minor·cos t)
+     * is still a pair of same-frequency sinusoids, so each axis maps to a
+     * new amplitude and phase offset:
+     *   axis0: A0·sin(t + φ0),  A0 = hypot(major·cos r, minor·sin r)
+     *   axis1: A1·sin(t + φ1),  A1 = hypot(major·sin r, minor·cos r)
+     * with φ0 = atan2(-minor·sin r, major·cos r),
+     *      φ1 = atan2( minor·cos r, major·sin r).
      */
     void configureElliptical(double majorAxis, double minorAxis, double rotation = 0.0) {
         static_assert(NumAxes >= 2, "Need at least 2 axes for elliptical motion");
-        // TODO: Apply rotation matrix
-        m_controllers[0]->setAmplitude(majorAxis);
-        m_controllers[0]->setPhaseOffset(0.0);
-        m_controllers[1]->setAmplitude(minorAxis);
-        m_controllers[1]->setPhaseOffset(M_PI / 2.0);
+        const double c = std::cos(rotation);
+        const double s = std::sin(rotation);
+
+        const double a0 = majorAxis * c;
+        const double b0 = -minorAxis * s;
+        const double a1 = majorAxis * s;
+        const double b1 = minorAxis * c;
+
+        m_controllers[0]->setAmplitude(std::hypot(a0, b0));
+        m_controllers[0]->setPhaseOffset(std::atan2(b0, a0));
+        m_controllers[1]->setAmplitude(std::hypot(a1, b1));
+        m_controllers[1]->setPhaseOffset(std::atan2(b1, a1));
     }
     
     /**

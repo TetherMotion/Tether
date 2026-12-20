@@ -416,8 +416,8 @@ std::unique_ptr<AnalyticTrajectory> makeRoundedSquare(const MultiAxisTestConfig&
 }
 
 /**
- * DiagonalBox (analytic-only; MachineTester leaves it as TODO).
- * Chamfered square: 4 straight sides + 4 straight diagonal corner cuts,
+ * DiagonalBox: chamfered square with 4 straight sides + 4 straight
+ * diagonal corner cuts,
  * constant feed-rate arc-length parametrization. cornerRadius is the chamfer
  * leg length along each edge.
  */

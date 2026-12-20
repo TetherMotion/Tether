@@ -514,9 +514,6 @@ private:
     
     // State machine
     bool canTransition(SlaveState from, SlaveState to);
-    void doStateTransition(SlaveState newState);
-    void onEnterState(SlaveState state);
-    void onExitState(SlaveState state);
     void setErrorLocked(ALStatusCode code); /**< setError without locking stateMutex_ */
     void clearErrorLocked(); /**< clearError without locking stateMutex_ */
     

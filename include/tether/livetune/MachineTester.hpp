@@ -328,6 +328,7 @@ private:
     std::vector<PositionSample> generateLissajous(const MultiAxisTestConfig& config);
     std::vector<PositionSample> generateSquare(const MultiAxisTestConfig& config);
     std::vector<PositionSample> generateRoundedSquare(const MultiAxisTestConfig& config);
+    std::vector<PositionSample> generateDiagonalBox(const MultiAxisTestConfig& config);
     
     // Analysis helpers
     void analyzeStepResponse(TestResult& result, 

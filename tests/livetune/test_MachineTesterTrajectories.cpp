@@ -314,6 +314,24 @@ TEST_F(TrajectoryGenerationTest, DiagonalBox) {
     auto cfg = makeMultiAxisConfig(MultiAxisTestType::DiagonalBox);
     auto result = tester_.runMultiAxisTest(cfg);
     EXPECT_FALSE(result.testName.empty());
+    ASSERT_FALSE(result.desiredSamples.empty());
+
+    // Chamfered square stays inside the [center +/- radiusU] box and the
+    // w axis remains at the configured center.
+    for (const auto& sample : result.desiredSamples) {
+        EXPECT_LE(std::abs(sample.position[cfg.uAxis] - cfg.center[0]),
+                  cfg.radiusU + 1e-6);
+        EXPECT_LE(std::abs(sample.position[cfg.vAxis] - cfg.center[1]),
+                  cfg.radiusU + 1e-6);
+        EXPECT_NEAR(sample.position[cfg.wAxis], cfg.center[2], 1e-9);
+    }
+    // Path starts on the top edge just past the first chamfer cut
+    // (post-corner waypoint of corner (+h,+h)).
+    const double chamfer = std::min(cfg.cornerRadius, 0.49 * cfg.radiusU);
+    EXPECT_NEAR(result.desiredSamples.front().position[cfg.uAxis],
+                cfg.center[0] + cfg.radiusU - chamfer, 1e-6);
+    EXPECT_NEAR(result.desiredSamples.front().position[cfg.vAxis],
+                cfg.center[1] + cfg.radiusU, 1e-6);
 }
 
 // ============================================================================

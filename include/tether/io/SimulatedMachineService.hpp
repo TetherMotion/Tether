@@ -342,19 +342,28 @@ public:
                 result.message = "Configuration rolled back";
                 return result;
             case Action::GroupMove:
+                return groupMove(request, operations, operationId, params);
             case Action::CancelOperation:
-                operations.finish(operationId, OperationState::Failed,
-                                  "Action is not implemented by the simulated dispatcher");
-                result.accepted = true;
-                result.message = "Unsupported simulated action";
-                return result;
+                return cancelOps(request, operations, operationId, identity);
         }
         operations.finish(operationId, OperationState::Failed, "Unknown action");
         result.message = "Unknown action";
         return result;
     }
 
-    bool cancelOperation(std::string_view) override { return true; }
+    bool cancelOperation(std::string_view operationId) override {
+        // Abort continuous (jog) operations by halting their recorded targets.
+        const auto it = opTargets_.find(std::string(operationId));
+        if (it == opTargets_.end()) return false;
+        CommandRequest halt;
+        halt.targets = it->second;
+        forEachTarget(halt, [](cia402::DriveSnapshotV1& drive) {
+            drive.targetVelocity = 0;
+            drive.actualVelocity = 0;
+        });
+        opTargets_.erase(it);
+        return true;
+    }
 
 private:
     template <typename Mutator>
@@ -408,6 +417,7 @@ private:
 
     DispatchResult jogStart(const CommandRequest& request, OperationTracker& operations,
                             const std::string& operationId, int32_t velocity) {
+        opTargets_[operationId] = request.targets;
         forEachTarget(request, [velocity](cia402::DriveSnapshotV1& drive) {
             drive.targetVelocity = velocity;
             drive.actualVelocity = velocity;
@@ -418,6 +428,7 @@ private:
 
     DispatchResult jogStop(const CommandRequest& request, OperationTracker& operations,
                            const std::string& operationId) {
+        opTargets_.erase(operationId);
         forEachTarget(request, [](cia402::DriveSnapshotV1& drive) {
             drive.targetVelocity = 0;
             drive.actualVelocity = 0;
@@ -460,9 +471,68 @@ private:
         return {true, operationId, "Homing attained"};
     }
 
+    /**
+     * Coordinated move across all targets. Accepts the same parameter
+     * encoding as MoveToPosition (tag 2, absolute) or StepMove
+     * (tag 3, relative delta); position wins when both are present.
+     */
+    DispatchResult groupMove(const CommandRequest& request,
+                             OperationTracker& operations,
+                             const std::string& operationId,
+                             const std::optional<SimulatedCommandParameters>& params) {
+        const bool hasPosition = params && params->position.has_value();
+        const bool hasDelta = params && params->delta.has_value();
+        if (!hasPosition && !hasDelta) {
+            operations.finish(operationId, OperationState::Failed,
+                              "GroupMove requires parameter tag 2 (i32 position) "
+                              "or tag 3 (i32 delta)");
+            return {true, operationId, "Missing group move parameters"};
+        }
+        forEachTarget(request, [&](cia402::DriveSnapshotV1& drive) {
+            if (hasPosition) {
+                drive.targetPosition = *params->position;
+            } else {
+                drive.targetPosition += *params->delta;
+            }
+            drive.demandPosition = drive.targetPosition;
+            drive.actualPosition = drive.targetPosition;
+            drive.followingError = 0;
+        });
+        operations.finish(operationId, OperationState::Completed,
+                          "Group move complete");
+        return {true, operationId, "Group move complete"};
+    }
+
+    /**
+     * Halt in-flight motion on all targets and mark every other
+     * non-terminal operation in the tracker as cancelled.
+     */
+    DispatchResult cancelOps(const CommandRequest& request,
+                             OperationTracker& operations,
+                             const std::string& operationId,
+                             const SessionIdentity& identity) {
+        forEachTarget(request, [](cia402::DriveSnapshotV1& drive) {
+            drive.targetVelocity = 0;
+            drive.actualVelocity = 0;
+        });
+        size_t cancelled = 0;
+        for (const auto& record : operations.list()) {
+            if (record.operationId != operationId &&
+                record.state == OperationState::Running &&
+                operations.tryCancel(record.operationId, identity)) {
+                ++cancelled;
+            }
+        }
+        operations.finish(operationId, OperationState::Completed,
+                          "Operation cancelled (" + std::to_string(cancelled) +
+                              " halted)");
+        return {true, operationId, "Operation cancelled"};
+    }
+
     cia402::SimulatedCiA402Fleet& fleet_;
     SimulatedStateSource& stateSource_;
     AlarmService& alarms_;
+    std::unordered_map<std::string, std::vector<std::string>> opTargets_;
 };
 
 /**

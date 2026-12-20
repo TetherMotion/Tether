@@ -516,4 +516,107 @@ std::vector<PositionSample> MachineTester::generateRoundedSquare(const MultiAxis
     return samples;
 }
 
+std::vector<PositionSample> MachineTester::generateDiagonalBox(const MultiAxisTestConfig& config) {
+    // Chamfered square: 4 straight sides + 4 straight diagonal corner cuts,
+    // constant feed-rate arc-length parametrization. cornerRadius is the
+    // chamfer leg length along each edge. Mirrors makeDiagonalBox() in
+    // AnalyticTrajectories.cpp.
+    std::vector<PositionSample> samples;
+    
+    if (config.cornerRadius <= 0.0) {
+        return samples;
+    }
+    
+    const double dt = 0.001;
+    const double feedVel = config.feedRate / 60.0;
+    const double h = config.radiusU;
+    const double chamfer = std::min(config.cornerRadius, 0.49 * h);
+    const double side = 2.0 * h;
+    const double straightLen = side - 2.0 * chamfer;
+    if (feedVel <= 0.0 || straightLen <= 0.0) {
+        return samples;
+    }
+    const double chamferLen = chamfer * std::sqrt(2.0);
+    const double perimeter = 4.0 * (straightLen + chamferLen);
+    const double duration = perimeter * config.revolutions / feedVel;
+    if (duration <= 0.0) {
+        return samples;
+    }
+    const size_t numSamples = static_cast<size_t>(duration / dt);
+    
+    samples.reserve(numSamples);
+    
+    // Corner order and edge unit vectors matching generateSquare.
+    const std::array<std::array<double, 2>, 4> corners = {{
+        {h, h},
+        {-h, h},
+        {-h, -h},
+        {h, -h}
+    }};
+    std::array<std::array<double, 2>, 4> edges{};
+    for (int i = 0; i < 4; ++i) {
+        const int n = (i + 1) % 4;
+        const double dx = corners[n][0] - corners[i][0];
+        const double dy = corners[n][1] - corners[i][1];
+        const double len = std::hypot(dx, dy);
+        edges[i] = {dx / len, dy / len};
+    }
+    
+    // Waypoints + cumulative arc lengths.
+    // For corner i: post = Ci + c*e[i] (leave along edge i),
+    //               pre  = Ci - c*e[i-1] (arrive from edge i-1).
+    // Sequence: post0, pre1, post1, pre2, post2, pre3, post3, pre0, (close)
+    std::array<std::array<double, 2>, 9> pts{};
+    std::array<double, 9> cum{};
+    int idx = 0;
+    auto pushPt = [&](int cornerIdx, bool post) {
+        const int eIdx = post ? cornerIdx : (cornerIdx + 3) % 4;
+        const double sgn = post ? 1.0 : -1.0;
+        pts[idx][0] = corners[cornerIdx][0] + sgn * chamfer * edges[eIdx][0];
+        pts[idx][1] = corners[cornerIdx][1] + sgn * chamfer * edges[eIdx][1];
+        ++idx;
+    };
+    for (int i = 0; i < 4; ++i) {
+        pushPt(i, true);
+        pushPt((i + 1) % 4, false);
+    }
+    pts[8] = pts[0];
+    cum[0] = 0.0;
+    for (int i = 1; i <= 8; ++i) {
+        cum[i] = cum[i - 1] +
+                 std::hypot(pts[i][0] - pts[i - 1][0],
+                           pts[i][1] - pts[i - 1][1]);
+    }
+    
+    for (size_t i = 0; i < numSamples; ++i) {
+        const double t = i * dt;
+        double dist = std::fmod(feedVel * t, perimeter);
+        if (dist < 0.0) dist += perimeter;
+        
+        int seg = 0;
+        for (int s = 1; s < 8; ++s) {
+            if (cum[s] <= dist) seg = s; else break;
+        }
+        const double segLen = cum[seg + 1] - cum[seg];
+        const double f = segLen > 0.0 ? (dist - cum[seg]) / segLen : 0.0;
+        const double px = pts[seg][0] + f * (pts[seg + 1][0] - pts[seg][0]);
+        const double py = pts[seg][1] + f * (pts[seg + 1][1] - pts[seg][1]);
+        
+        PositionSample sample;
+        sample.timestamp = t;
+        sample.position[config.uAxis] = config.center[0] + px;
+        sample.position[config.vAxis] = config.center[1] + py;
+        sample.position[config.wAxis] = config.center[2];
+        
+        if (segLen > 0.0) {
+            sample.velocity[config.uAxis] = feedVel * (pts[seg + 1][0] - pts[seg][0]) / segLen;
+            sample.velocity[config.vAxis] = feedVel * (pts[seg + 1][1] - pts[seg][1]) / segLen;
+        }
+        sample.velocityValid = true;
+        samples.push_back(sample);
+    }
+    
+    return samples;
+}
+
 } // namespace LiveTune

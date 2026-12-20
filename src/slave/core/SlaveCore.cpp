@@ -440,22 +440,6 @@ bool SlaveCore::canTransition(SlaveState from, SlaveState to) {
     return StateManager::canTransition(from, to);
 }
 
-void SlaveCore::doStateTransition(SlaveState newState) {
-    // Delegate via requestStateChange-like path; this is called internally
-    // so we use the state manager's internal transition.
-    // Note: doStateTransition is private and called from requestStateChange,
-    // which is now delegated to stateMgr_. This stub is kept for ABI compat.
-    (void)newState;
-}
-
-void SlaveCore::onEnterState(SlaveState state) {
-    (void)state;  // Delegated to StateManager
-}
-
-void SlaveCore::onExitState(SlaveState state) {
-    (void)state;  // Delegated to StateManager
-}
-
 // ============================================================================
 // FMMU Access
 // ============================================================================
