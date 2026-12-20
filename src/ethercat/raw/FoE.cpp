@@ -509,7 +509,33 @@ FoEResult FoEManager::executeRequest(const RequestEntry& entry) {
                                     startMs, transport_);
                 return result;
             }
-            if (lastBlock) break;
+            if (lastBlock) {
+                /* FoE slaves finalize a download on an explicit
+                   empty DATA block — a short payload alone is not a
+                   reliable terminator on small (128-byte) mailbox
+                   SMs where every block is "short". */
+                const size_t termLen = buildDataMessage(
+                    static_cast<uint8_t>(FoEOpcode::DATA), blockNo,
+                    nullptr, 0, msg, sizeof(msg));
+                size_t termRespLen = 0;
+                bool termFail = false;
+                if (termLen == 0 ||
+                    !foeTransact(transport_, entry.config.slave_index,
+                                 entry.config, msg, termLen, resp,
+                                 sizeof(resp), &termRespLen,
+                                 &termFail) ||
+                    parseResponseOpcode(resp, termRespLen) !=
+                        static_cast<uint8_t>(FoEOpcode::ACK)) {
+                    cleanup();
+                    result = makeResult(false,
+                                        termFail ? FoEError::MAILBOX_ERROR
+                                                 : FoEError::TIMEOUT,
+                                        totalSent, blocks, startMs,
+                                        transport_);
+                    return result;
+                }
+                break;
+            }
         }
 
         cleanup();

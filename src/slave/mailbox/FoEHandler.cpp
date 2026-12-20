@@ -435,10 +435,13 @@ private:
         }
         transfer_.data.insert(transfer_.data.end(), fileData, fileData + dataLen);
         
-        // Check if transfer complete (short packet)
-        size_t maxDataSize = 512 - 6;  // Typical mailbox size - header
-        if (dataLen < maxDataSize) {
-            // Transfer complete
+        // A write transfer ends on an explicit empty DATA block (the
+        // master's close/terminator).  Payload length alone cannot
+        // signal completion: mailbox SMs are typically 128 bytes, so
+        // every legal DATA block is far below the nominal 512-byte
+        // FoE buffer and a "short packet" heuristic would finalize
+        // the transfer on the first chunk.
+        if (dataLen == 0) {
             if (!completeWriteTransfer()) {
                 return sendError(FOE_ERR_DISK_FULL, "Filesystem full",
                                response, responseLength);
