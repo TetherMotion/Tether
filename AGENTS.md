@@ -196,6 +196,21 @@ MySQL, etc.) are provided in `cmake/drogon_compat/`.
 - `IByteStreamTransport` — Abstract transport interface
 - `MotionBlockSink` — Abstract motion block consumer
 
+### Arc move execution (G2/G3)
+
+Arcs are executed as **native circular moves** by default: `GCodeExecutor`
+dispatches them through the `moveArc` callback into `MotionDispatcher::moveArc`,
+which plans a single exact circular segment (rational-quadratic NURBS via
+`NurbsCurve::fromArc`) through the standard planner pipeline. Setting
+`mode: segments` in the printer config's `[gcode_arcs]` section opts into
+klipper-exact host-side segmentation (`resolution` mm per segment, default
+1.0) for compatibility testing. The segmented fallback is also used when no
+`moveArc` callback is wired or a non-identity coordinate transform is active.
+Arc-length inversion performance in `NurbsCurve` depends on incremental
+integration/warm-start caches (queries are monotone during time-sampled
+evaluation) and on quadrature splitting at knot spans — do not reintegrate
+from the domain start per query; multi-span curves become unusably slow.
+
 ### Transport-Agnostic Server Architecture
 
 `KlippyServer` holds all business logic (endpoint handlers, state management,

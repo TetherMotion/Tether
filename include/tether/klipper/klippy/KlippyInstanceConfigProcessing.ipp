@@ -374,6 +374,35 @@
                 }
             }
 
+            // [gcode_arcs] — arc move execution mode.
+            //
+            // Tether executes G2/G3 as native circular moves by default
+            // (exact circular path geometry through the motion planner).
+            // Setting `mode: segments` opts into the klipper-compatibility
+            // behavior: arcs are decomposed into linear segments of at most
+            // `resolution` mm, exactly like klipper's [gcode_arcs] module.
+            if (name == "gcode_arcs") {
+                if (section.has("mode")) {
+                    const std::string mode = section.get("mode", "native");
+                    gcode_.setArcCompatibilityMode(mode == "segments" ||
+                                                   mode == "segmented" ||
+                                                   mode == "klipper");
+                }
+                if (section.has("resolution")) {
+                    try {
+                        gcode_.setArcSegmentResolution(
+                            section.getDouble("resolution"));
+                    } catch (...) {}
+                }
+                // Convenience: `compatibility_mode: true` also opts in.
+                if (section.has("compatibility_mode")) {
+                    const std::string v = section.get("compatibility_mode", "false");
+                    if (v == "true" || v == "1" || v == "yes") {
+                        gcode_.setArcCompatibilityMode(true);
+                    }
+                }
+            }
+
             // [stepper_x], [stepper_y], [stepper_z], [stepper_z1], etc.
             if (name.substr(0, 8) == "stepper_") {
                 std::string axis = name.substr(8);

@@ -439,7 +439,10 @@ struct MotionSegment {
                                 SourceReference sourceRef = {}) {
         auto seg = arcCW(start, end, center, feedrate, plane, std::move(sourceRef));
         seg.type = MotionSegmentType::ArcCCW;
-        seg.arcSweep = -seg.arcSweep;  // Reverse direction
+        // Recompute with the correct direction. (Negating the CW sweep does
+        // NOT yield the CCW sweep — the two are complementary angles, not
+        // sign-flips of each other.)
+        seg.computeArcParameters();
         return seg;
     }
 
@@ -640,6 +643,12 @@ private:
      * @brief Compute arc parameters (radius, sweep)
      */
     void computeArcParameters() {
+        // Idempotent: reset the active-axis bookkeeping this function
+        // maintains, so calling it twice (e.g. after a type change) does
+        // not double-count.
+        activeAxes.fill(false);
+        numActiveAxes = 0;
+
         // Get indices based on plane
         size_t i1, i2;
         switch (arcPlane) {
@@ -647,18 +656,18 @@ private:
             case ArcPlane::XZ: i1 = 0; i2 = 2; break;
             case ArcPlane::YZ: i1 = 1; i2 = 2; break;
         }
-        
+
         // Compute radius from start to center
         double dx1 = startPosition[i1] - arcCenter[i1];
         double dy1 = startPosition[i2] - arcCenter[i2];
         arcRadius = std::sqrt(dx1*dx1 + dy1*dy1);
-        
+
         // Compute angles
         double startAngle = std::atan2(dy1, dx1);
         double dx2 = endPosition[i1] - arcCenter[i1];
         double dy2 = endPosition[i2] - arcCenter[i2];
         double endAngle = std::atan2(dy2, dx2);
-        
+
         // Compute sweep (CW = negative)
         arcSweep = endAngle - startAngle;
         if (type == MotionSegmentType::ArcCW) {
@@ -666,7 +675,18 @@ private:
         } else {
             if (arcSweep < 0) arcSweep += 2.0 * MathConstants::PI;
         }
-        
+
+        // Full circle: when start == end in the plane (and the radius is
+        // non-zero), the raw angular difference is zero — but by G-code
+        // convention this commands a full revolution, not a degenerate
+        // zero-length arc.
+        if (std::abs(arcSweep) <= MathConstants::EPSILON &&
+            arcRadius > MathConstants::EPSILON) {
+            arcSweep = (type == MotionSegmentType::ArcCW)
+                           ? -2.0 * MathConstants::PI
+                           :  2.0 * MathConstants::PI;
+        }
+
         // Arc length = |sweep| * radius
         segmentLength = std::abs(arcSweep) * arcRadius;
 

@@ -200,6 +200,67 @@ public:
         MotionPlanner::Vec<4> endVec{target[0], target[1], target[2], target[3]};
         segments.append(MotionPlanner::MotionSegment::linear(startVec, endVec, feedMmMin));
 
+        return dispatchSegments(segments, target, feedMmMin);
+    }
+
+    /**
+     * @brief Execute a native arc move (G2/G3 semantics) to (x, y, z, e).
+     *
+     * Unlike the legacy G-code-level segmentation (which chops arcs into
+     * linear moves), this passes a single arc segment through the motion
+     * planner: the path geometry is an exact circle, velocity profiling is
+     * curvature-aware, and discretization only happens at the queue_step
+     * sampling stage. The out-of-plane axes (including E) interpolate
+     * linearly along the arc sweep.
+     *
+     * @param x,y,z,e   Target positions in mm (machine space).
+     * @param cx,cy,cz  Arc center in mm (machine space, absolute).
+     * @param plane     Arc plane (XY for G17, XZ for G18, YZ for G19).
+     * @param clockwise true for G2, false for G3.
+     * @param speed_mm_s Move speed in mm/s.
+     * @return Number of queue_step commands dispatched.
+     */
+    size_t moveArc(double x, double y, double z, double e,
+                   double cx, double cy, double cz,
+                   MotionPlanner::ArcPlane plane, bool clockwise,
+                   double speed_mm_s) {
+        if (!send_) return 0;
+
+        std::array<double, 4> target{x, y, z, e};
+
+        double feedMmMin = std::max(speed_mm_s * 60.0, 1.0);
+
+        MotionPlanner::Vec<4> startVec{current_[0], current_[1], current_[2], current_[3]};
+        MotionPlanner::Vec<4> endVec{target[0], target[1], target[2], target[3]};
+        MotionPlanner::Vec<4> centerVec{cx, cy, cz, current_[3]};
+
+        auto seg = clockwise
+            ? MotionPlanner::MotionSegment::arcCW(startVec, endVec, centerVec, feedMmMin, plane)
+            : MotionPlanner::MotionSegment::arcCCW(startVec, endVec, centerVec, feedMmMin, plane);
+
+        // Degenerate arcs (zero radius or zero sweep) fall back to a
+        // linear move — this also covers the case where start == end and
+        // no full circle is intended because nothing moves at all.
+        if (seg.arcRadius <= 1e-9 || std::abs(seg.arcSweep) <= 1e-9) {
+            return move(x, y, z, e, speed_mm_s);
+        }
+
+        MotionPlanner::MotionSegmentList segments;
+        segments.append(seg);
+        return dispatchSegments(segments, target, feedMmMin);
+    }
+
+private:
+    /**
+     * @brief Shared tail of move()/moveArc(): plan, translate, send.
+     * @param segments   Segment list (single move).
+     * @param target     Logical target position; becomes the new position.
+     * @param feedMmMin  Feed rate in mm/min (planner convention).
+     * @return Number of queue_step commands dispatched.
+     */
+    size_t dispatchSegments(MotionPlanner::MotionSegmentList& segments,
+                            const std::array<double, 4>& target,
+                            double feedMmMin) {
         MotionPlanner::MotionPlanBuilder<4, double> builder(
             config_.limits, {}, config_.profilerType);
         auto plan = builder.build(segments, feedMmMin);
@@ -226,7 +287,6 @@ public:
         return dispatched;
     }
 
-private:
     Config config_;
     MotionTranslator<4, double> translator_;
     SendCallback send_;

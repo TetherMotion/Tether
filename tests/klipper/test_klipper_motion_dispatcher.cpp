@@ -120,3 +120,79 @@ TEST_F(MotionDispatcherTest, MultipleMoves) {
     dispatcher_->move(0.0, 10.0, 0.0, 0.0, 50.0);
     EXPECT_GT(totalSent.load(), 0u);
 }
+
+TEST_F(MotionDispatcherTest, MoveArcDispatchesAndUpdatesPosition) {
+    std::atomic<size_t> totalSent{0};
+    dispatcher_->setSendCallback([&totalSent](const std::vector<motion::AxisStepSequence>& seqs) {
+        totalSent += seqs.size();
+        return seqs.size();
+    });
+    dispatcher_->setClockProvider([]() { return 0u; });
+    dispatcher_->setPosition({20.0, 20.0, 0.0, 5.0});
+
+    // Quarter-circle CCW arc: (20,20) -> (10,30), center (10,20), radius 10.
+    size_t sent = dispatcher_->moveArc(
+        10.0, 30.0, 0.0, 6.0,   // endpoint (with extrusion)
+        10.0, 20.0, 0.0,        // center
+        MotionPlanner::ArcPlane::XY, false, 50.0);
+
+    EXPECT_GT(sent, 0u);
+    auto pos = dispatcher_->position();
+    EXPECT_NEAR(pos[0], 10.0, 0.01);
+    EXPECT_NEAR(pos[1], 30.0, 0.01);
+    EXPECT_NEAR(pos[2], 0.0, 0.01);
+    EXPECT_NEAR(pos[3], 6.0, 0.01);
+}
+
+TEST_F(MotionDispatcherTest, MoveArcClockwise) {
+    dispatcher_->setSendCallback([](const std::vector<motion::AxisStepSequence>& seqs) {
+        return seqs.size();
+    });
+    dispatcher_->setClockProvider([]() { return 0u; });
+    dispatcher_->setPosition({20.0, 20.0, 0.0, 5.0});
+
+    size_t sent = dispatcher_->moveArc(
+        10.0, 30.0, 0.0, 5.0,
+        10.0, 20.0, 0.0,
+        MotionPlanner::ArcPlane::XY, true, 50.0);
+    EXPECT_GT(sent, 0u);
+    auto pos = dispatcher_->position();
+    EXPECT_NEAR(pos[0], 10.0, 0.01);
+    EXPECT_NEAR(pos[1], 30.0, 0.01);
+}
+
+TEST_F(MotionDispatcherTest, MoveArcFullCircle) {
+    dispatcher_->setSendCallback([](const std::vector<motion::AxisStepSequence>& seqs) {
+        return seqs.size();
+    });
+    dispatcher_->setClockProvider([]() { return 0u; });
+    dispatcher_->setPosition({20.0, 20.0, 0.0, 5.0});
+
+    // Start == end in the plane: full circle, position returns to start.
+    size_t sent = dispatcher_->moveArc(
+        20.0, 20.0, 0.0, 6.0,
+        10.0, 20.0, 0.0,
+        MotionPlanner::ArcPlane::XY, false, 50.0);
+    EXPECT_GT(sent, 0u);
+    auto pos = dispatcher_->position();
+    EXPECT_NEAR(pos[0], 20.0, 0.01);
+    EXPECT_NEAR(pos[1], 20.0, 0.01);
+    EXPECT_NEAR(pos[3], 6.0, 0.01);
+}
+
+TEST_F(MotionDispatcherTest, MoveArcDegenerateFallsBackToLinear) {
+    dispatcher_->setSendCallback([](const std::vector<motion::AxisStepSequence>& seqs) {
+        return seqs.size();
+    });
+    dispatcher_->setClockProvider([]() { return 0u; });
+    dispatcher_->setPosition({0.0, 0.0, 0.0, 0.0});
+
+    // Zero radius: center coincides with start — degenerate arc becomes
+    // a linear move to the endpoint.
+    dispatcher_->moveArc(
+        10.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0,
+        MotionPlanner::ArcPlane::XY, false, 50.0);
+    auto pos = dispatcher_->position();
+    EXPECT_NEAR(pos[0], 10.0, 0.01);
+}

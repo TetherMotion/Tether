@@ -660,6 +660,182 @@ TEST(E2ArcMoves, ArcWithExtrusion) {
 }
 
 // ============================================================================
+// E2: Native arc mode vs klipper-compatibility segmentation
+// ============================================================================
+
+TEST(E2ArcMoves, NativeArcModeUsesMoveArcCallback) {
+    GcodeCallbacks cb;
+    std::vector<std::array<double, 5>> moves;
+    struct ArcCall {
+        double x, y, z, e, cx, cy, cz;
+        int plane; bool clockwise; double speed;
+    };
+    std::vector<ArcCall> arcs;
+
+    cb.move = [&](double x, double y, double z, double e, double speed) {
+        moves.push_back({x, y, z, e, speed});
+    };
+    cb.moveArc = [&](double x, double y, double z, double e,
+                     double cx, double cy, double cz,
+                     int plane, bool clockwise, double speed) {
+        arcs.push_back({x, y, z, e, cx, cy, cz, plane, clockwise, speed});
+    };
+
+    PrinterMotionState state;
+    state.setAbsoluteCoordinates(true);
+    state.absoluteExtrude = true;
+    state.feedrate = 1000;
+    state.speedFactor = 1.0;
+    GCodeExecutor executor(cb, &state);
+    state.position = {0, 0, 0, 0};
+
+    // Default mode is native: a single moveArc call, no segmented moves.
+    bool result = executor.execute("G2 X10 Y0 I5 J0 E5 F600");
+    EXPECT_TRUE(result);
+    ASSERT_EQ(arcs.size(), 1u);
+    EXPECT_TRUE(moves.empty());
+
+    const auto& a = arcs.front();
+    EXPECT_NEAR(a.x, 10.0, 1e-9);
+    EXPECT_NEAR(a.y, 0.0, 1e-9);
+    EXPECT_NEAR(a.cx, 5.0, 1e-9);
+    EXPECT_NEAR(a.cy, 0.0, 1e-9);
+    EXPECT_EQ(a.plane, 0);       // XY
+    EXPECT_TRUE(a.clockwise);    // G2
+    EXPECT_NEAR(a.e, 5.0, 1e-9); // absolute E target
+    EXPECT_NEAR(a.speed, 10.0, 1e-6); // F600 -> 10 mm/s
+
+    // Program position advanced to the endpoint.
+    EXPECT_NEAR(state.position[0], 10.0, 1e-9);
+    EXPECT_NEAR(state.position[3], 5.0, 1e-9);
+}
+
+TEST(E2ArcMoves, NativeArcModeG3CounterClockwise) {
+    GcodeCallbacks cb;
+    int plane = -1; bool clockwise = true; int calls = 0;
+    cb.moveArc = [&](double, double, double, double,
+                     double, double, double,
+                     int p, bool cw, double) {
+        plane = p; clockwise = cw; ++calls;
+    };
+
+    PrinterMotionState state;
+    state.setAbsoluteCoordinates(true);
+    state.absoluteExtrude = true;
+    state.feedrate = 1000;
+    state.speedFactor = 1.0;
+    GCodeExecutor executor(cb, &state);
+    state.position = {0, 0, 0, 0};
+
+    EXPECT_TRUE(executor.execute("G3 X10 Y0 I5 J0 F600"));
+    EXPECT_EQ(calls, 1);
+    EXPECT_FALSE(clockwise); // G3 = counter-clockwise
+}
+
+TEST(E2ArcMoves, CompatibilityModeSegmentsArc) {
+    GcodeCallbacks cb;
+    std::vector<std::array<double, 5>> moves;
+    int arcCalls = 0;
+    cb.move = [&](double x, double y, double z, double e, double speed) {
+        moves.push_back({x, y, z, e, speed});
+    };
+    cb.moveArc = [&](double, double, double, double,
+                     double, double, double, int, bool, double) {
+        ++arcCalls;
+    };
+
+    PrinterMotionState state;
+    state.setAbsoluteCoordinates(true);
+    state.absoluteExtrude = true;
+    state.feedrate = 1000;
+    state.speedFactor = 1.0;
+    GCodeExecutor executor(cb, &state);
+    state.position = {0, 0, 0, 0};
+    executor.setArcCompatibilityMode(true);
+
+    // Semicircle radius 5: arc length = pi * 5 ~= 15.7 mm -> 15 segments
+    // at the default 1.0 mm resolution (klipper-exact).
+    EXPECT_TRUE(executor.execute("G2 X10 Y0 I5 J0 F600"));
+    EXPECT_EQ(arcCalls, 0);
+    ASSERT_FALSE(moves.empty());
+    EXPECT_NEAR(moves.size(), 15u, 2u);
+
+    auto& last = moves.back();
+    EXPECT_NEAR(last[0], 10.0, 0.1);
+    EXPECT_NEAR(last[1], 0.0, 0.1);
+}
+
+TEST(E2ArcMoves, CompatibilityModeResolutionControlsSegmentCount) {
+    GcodeCallbacks cb;
+    std::vector<std::array<double, 5>> moves;
+    cb.move = [&](double x, double y, double z, double e, double speed) {
+        moves.push_back({x, y, z, e, speed});
+    };
+
+    PrinterMotionState state;
+    state.setAbsoluteCoordinates(true);
+    state.absoluteExtrude = true;
+    state.feedrate = 1000;
+    state.speedFactor = 1.0;
+    GCodeExecutor executor(cb, &state);
+    state.position = {0, 0, 0, 0};
+    executor.setArcCompatibilityMode(true);
+    executor.setArcSegmentResolution(100.0); // very coarse
+
+    EXPECT_TRUE(executor.execute("G2 X10 Y0 I5 J0 F600"));
+    // 15.7 mm arc at 100mm resolution -> a single segment (klipper min 1).
+    EXPECT_EQ(moves.size(), 1u);
+}
+
+TEST(E2ArcMoves, CompatibilityModeFullCircle) {
+    GcodeCallbacks cb;
+    std::vector<std::array<double, 5>> moves;
+    cb.move = [&](double x, double y, double z, double e, double speed) {
+        moves.push_back({x, y, z, e, speed});
+    };
+
+    PrinterMotionState state;
+    state.setAbsoluteCoordinates(true);
+    state.absoluteExtrude = true;
+    state.feedrate = 1000;
+    state.speedFactor = 1.0;
+    GCodeExecutor executor(cb, &state);
+    state.position = {5, 0, 0, 0};
+    executor.setArcCompatibilityMode(true);
+
+    // Full circle back to start, radius 5 -> circumference ~31.4 mm.
+    EXPECT_TRUE(executor.execute("G2 X5 Y0 I5 J0 F600"));
+    EXPECT_GT(moves.size(), 20u);
+    auto& last = moves.back();
+    EXPECT_NEAR(last[0], 5.0, 0.1);
+    EXPECT_NEAR(last[1], 0.0, 0.1);
+}
+
+TEST(E2ArcMoves, NoMoveArcCallbackFallsBackToSegmentation) {
+    GcodeCallbacks cb;
+    std::vector<std::array<double, 5>> moves;
+    cb.move = [&](double x, double y, double z, double e, double speed) {
+        moves.push_back({x, y, z, e, speed});
+    };
+    // No moveArc callback wired.
+
+    PrinterMotionState state;
+    state.setAbsoluteCoordinates(true);
+    state.absoluteExtrude = true;
+    state.feedrate = 1000;
+    state.speedFactor = 1.0;
+    GCodeExecutor executor(cb, &state);
+    state.position = {0, 0, 0, 0};
+
+    // Even though native mode is the default, without a moveArc callback
+    // the executor must segment.
+    EXPECT_TRUE(executor.execute("G2 X10 Y0 I5 J0 F600"));
+    EXPECT_GT(moves.size(), 1u);
+    auto& last = moves.back();
+    EXPECT_NEAR(last[0], 10.0, 0.1);
+}
+
+// ============================================================================
 // E2: New Moonraker API endpoint tests
 // ============================================================================
 

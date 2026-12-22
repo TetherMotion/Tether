@@ -34,6 +34,21 @@ struct GcodeCallbacks {
     std::function<void(double x, double y, double z, double e, double speed)> move;
 
     /**
+     * @brief Native arc move. Called for G2/G3 when native arc mode is
+     * active (the default) instead of decomposing the arc into linear
+     * segments. All coordinates are program-space absolute positions in mm.
+     * Out-of-plane axes and E interpolate linearly along the arc sweep.
+     * @param x,y,z,e  Arc endpoint; e is the absolute extruder position.
+     * @param cx,cy,cz Arc center (absolute program-space position).
+     * @param plane    Arc plane: 0 = XY (G17), 1 = ZX (G18), 2 = YZ (G19).
+     * @param clockwise true for G2, false for G3.
+     * @param speed    Feedrate in mm/s (machine-space scaled).
+     */
+    std::function<void(double x, double y, double z, double e,
+                       double cx, double cy, double cz,
+                       int plane, bool clockwise, double speed)> moveArc;
+
+    /**
      * @brief Home axes. Called for G28.
      * @param axes Empty = all, otherwise "x", "y", "z", etc.
      */

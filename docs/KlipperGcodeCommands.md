@@ -37,6 +37,34 @@ Command       Description                                        Parameters
 ``G38``       Probe toward target                                X, Y, Z, E, F
 ============  =================================================  ==================================
 
+Arc Execution Modes
+~~~~~~~~~~~~~~~~~~~
+
+``G2``/``G3`` arcs are executed as **native circular moves** by default:
+the arc is handed to the motion planner as a single exact circular segment
+(rational-quadratic NURBS), so the toolpath is a true circle and extrusion
+is distributed exactly along the arc length. Both ``I``/``J`` center-offset
+and ``R`` radius forms are accepted; ``R``-form follows the RS274 sign
+convention (positive = short arc, negative = long arc) and silently clamps
+impossible radii (chord longer than 2R) to the largest possible arc.
+
+For exact emulation of stock klipper behavior, arc segmentation can be
+enabled in the printer config::
+
+    [gcode_arcs]
+    mode: segments       ; native (default) | segments
+    resolution: 1.0      ; mm per segment, klipper-compatible default
+
+In ``segments`` mode arcs are decomposed host-side into linear ``G1`` moves
+of at most ``resolution`` mm (including helical out-of-plane travel), exactly
+like klipper's ``gcode_arcs`` module. ``compatibility_mode: true`` is a
+shorthand for ``mode: segments``.
+
+Two cases always use the segmented fallback regardless of mode: when no
+arc-capable motion backend is wired, and when a non-identity coordinate
+transform (rotation/scaling) is active — a circle in program space is not
+a circle in machine space under a general affine transform.
+
 Coordinate System Commands
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
 

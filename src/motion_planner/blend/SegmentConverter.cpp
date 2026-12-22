@@ -63,17 +63,22 @@ NurbsCurve SegmentConverter::convertArc(const MotionSegment& seg) {
         case ArcPlane::YZ: i1 = 1; i2 = 2; break;
     }
 
-    // Build the active-axis list: the two plane axes plus any other
-    // active axes (linearly interpolated along the arc). For a pure
-    // planar arc, only i1 and i2 are active.
+    // Build the active-axis list in natural (ascending) axis order.
+    // This must match the ordering convention used by extractActive()
+    // for linear segments and by embedCurveInFullSpace() in the path
+    // builder — otherwise curve components land on the wrong axes when
+    // out-of-plane axes move during the arc (helical motion).
     std::vector<std::size_t> activeIdx;
-    activeIdx.push_back(i1);
-    activeIdx.push_back(i2);
     for (std::size_t i = 0; i < MAX_MOTION_AXES; ++i) {
-        if (i == i1 || i == i2) continue;
-        if (seg.activeAxes[i]) activeIdx.push_back(i);
+        if (i == i1 || i == i2 || seg.activeAxes[i]) activeIdx.push_back(i);
     }
     const std::size_t dim = activeIdx.size();
+    // Positions of the two plane axes within the active-axis subspace.
+    std::size_t sub1 = 0, sub2 = 1;
+    for (std::size_t k = 0; k < dim; ++k) {
+        if (activeIdx[k] == i1) sub1 = k;
+        if (activeIdx[k] == i2) sub2 = k;
+    }
 
     // Center in the active-axis subspace.
     RVec center = RVec::zero(dim);
@@ -98,12 +103,12 @@ NurbsCurve SegmentConverter::convertArc(const MotionSegment& seg) {
         sweep = -sweep;
     }
 
-    // Orthonormal axes in the active subspace. axis1 = e_{i1},
-    // axis2 = e_{i2} (unit vectors along the two plane axes).
+    // Orthonormal axes in the active subspace: unit vectors along the
+    // two plane axes, at their positions within the subspace.
     RVec axis1 = RVec::zero(dim);
     RVec axis2 = RVec::zero(dim);
-    axis1[0] = 1.0; // i1 is the first active axis
-    axis2[1] = 1.0; // i2 is the second active axis
+    axis1[sub1] = 1.0;
+    axis2[sub2] = 1.0;
 
     NurbsCurve arc = NurbsCurve::fromArc(center, seg.arcRadius,
                                          axis1, axis2, startAngle, sweep);
@@ -121,7 +126,8 @@ NurbsCurve SegmentConverter::convertArc(const MotionSegment& seg) {
         for (std::size_t i = 0; i < nCp; ++i) {
             const double alpha = (nCp == 1) ? 0.0
                 : static_cast<double>(i) / static_cast<double>(nCp - 1);
-            for (std::size_t k = 2; k < dim; ++k) {
+            for (std::size_t k = 0; k < dim; ++k) {
+                if (k == sub1 || k == sub2) continue; // plane axes: circular
                 std::size_t ax = activeIdx[k];
                 cps[i][k] = seg.startPosition[ax] * (1.0 - alpha) +
                              seg.endPosition[ax] * alpha;

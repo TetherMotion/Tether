@@ -1260,7 +1260,33 @@ public:
     GcodeCallbacks& callbacks() { return callbacks_; }
     const GcodeCallbacks& callbacks() const { return callbacks_; }
 
+    /**
+     * @brief Enable/disable klipper-compatibility arc segmentation mode.
+     *
+     * When false (default), G2/G3 are executed as native circular moves via
+     * the moveArc callback (when wired and the coordinate transform is
+     * identity). When true, arcs are always decomposed into linear segments
+     * exactly like klipper's [gcode_arcs] module: mm_of_travel/resolution
+     * segments (see setArcSegmentResolution).
+     */
+    void setArcCompatibilityMode(bool enabled) { arcCompatibilityMode_ = enabled; }
+    /**@return true when klipper-compatibility arc segmentation is active. */
+    bool arcCompatibilityMode() const { return arcCompatibilityMode_; }
+
+    /**
+     * @brief Set the arc segment length for klipper-compatibility mode (mm).
+     * Mirrors klipper's [gcode_arcs] resolution setting (default 1.0 mm).
+     */
+    void setArcSegmentResolution(double mm) { arcSegmentResolutionMm_ = mm; }
+    /**@return Arc segment length used in compatibility mode (mm). */
+    double arcSegmentResolution() const { return arcSegmentResolutionMm_; }
+
 private:
+    /**Klipper-compatibility mode: segment arcs instead of native circular moves. */
+    bool arcCompatibilityMode_ = false;
+    /**Segment length (mm) for compatibility-mode arc decomposition. */
+    double arcSegmentResolutionMm_ = 1.0;
+
     /**
      * @brief Compute machine-space speed from program-space feed rate.
      *
@@ -1594,6 +1620,34 @@ private:
             }
         }
 
+        // ------------------------------------------------------------------
+        // Native arc path (default): hand the arc to the motion backend as
+        // a single circular move instead of decomposing it into linear
+        // segments. Requirements:
+        //  - not in klipper-compatibility (segmentation) mode
+        //  - a moveArc callback is wired
+        //  - identity coordinate transform — only then is a circle in
+        //    program space also a circle in machine space. With an active
+        //    transform the per-point segmented path below is the correct
+        //    one (it applies the transform to every interpolated point).
+        // ------------------------------------------------------------------
+        if (!arcCompatibilityMode_ && callbacks_.moveArc &&
+            state_->coordTransform.isIdentity()) {
+            state_->position[0] = x;
+            state_->position[1] = y;
+            state_->position[2] = z;
+            if (!std::isnan(e)) {
+                state_->position[3] = state_->absoluteExtrude
+                    ? e : state_->position[3] + e;
+            }
+            const int planeIdx = (state_->plane == GCode::Plane::ZX) ? 1
+                               : (state_->plane == GCode::Plane::YZ) ? 2 : 0;
+            callbacks_.moveArc(x, y, z, state_->position[3],
+                               cx, cy, cz, planeIdx, clockwise,
+                               f / 60.0 * state_->speedFactor);
+            return true;
+        }
+
         // Compute start and end angles in the active plane.
         double centerA, centerB;
         switch (state_->plane) {
@@ -1619,9 +1673,34 @@ private:
             if (endAngle <= startAngle) endAngle += 2.0 * M_PI;
         }
 
-        // Decompose into segments (16 segments per full circle minimum)
+        // Full circle: when start and end coincide in the plane, the raw
+        // angular difference is zero — by G-code convention (and klipper's
+        // gcode_arcs behavior) this commands a full revolution.
+        if (endAngle == startAngle && radius > 1e-12) {
+            endAngle += effClockwise ? -2.0 * M_PI : 2.0 * M_PI;
+        }
+
         double totalAngle = std::abs(endAngle - startAngle);
-        int segments = std::max(8, static_cast<int>(totalAngle / (M_PI / 16)));
+        int segments;
+        if (arcCompatibilityMode_) {
+            // Klipper-exact emulation: mm_of_travel / resolution segments,
+            // including the helical (out-of-plane) travel, minimum 1.
+            double helical;
+            switch (state_->plane) {
+                case GCode::Plane::ZX: helical = y - startY; break;
+                case GCode::Plane::YZ: helical = x - startX; break;
+                default:             helical = z - startZ; break;
+            }
+            const double flatMm = radius * totalAngle;
+            const double mmOfTravel = (std::abs(helical) > 1e-12)
+                ? std::sqrt(flatMm * flatMm + helical * helical)
+                : flatMm;
+            segments = std::max(1, static_cast<int>(
+                mmOfTravel / std::max(arcSegmentResolutionMm_, 1e-6)));
+        } else {
+            // Decompose into segments (16 segments per full circle minimum)
+            segments = std::max(8, static_cast<int>(totalAngle / (M_PI / 16)));
+        }
         double angleStep = (endAngle - startAngle) / segments;
 
         // Z (or out-of-plane axis) linear interpolation

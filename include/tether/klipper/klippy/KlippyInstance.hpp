@@ -816,6 +816,49 @@ public:
 
             moveQueueDepth_++;
         };
+
+        // Native arc moves: route through the dispatcher as a single
+        // circular motion segment. The G-code offset is a pure translation,
+        // so it applies to both the endpoint and the center without
+        // disturbing the arc geometry. (The executor only uses this path
+        // when the coordinate transform is identity; otherwise it segments
+        // per-point itself.)
+        gcode_.callbacks().moveArc = [this](double x, double y, double z,
+                                            double e,
+                                            double cx, double cy, double cz,
+                                            int plane, bool clockwise,
+                                            double speed) {
+            double px = x + gcodeOffset_[0];
+            double py = y + gcodeOffset_[1];
+            double pz = z + gcodeOffset_[2];
+            double pe = e + gcodeOffset_[3];
+            double pcx = cx + gcodeOffset_[0];
+            double pcy = cy + gcodeOffset_[1];
+            double pcz = cz + gcodeOffset_[2];
+
+            MotionPlanner::ArcPlane arcPlane =
+                plane == 1 ? MotionPlanner::ArcPlane::XZ :
+                plane == 2 ? MotionPlanner::ArcPlane::YZ :
+                             MotionPlanner::ArcPlane::XY;
+
+            if (motionDispatcher_) {
+                motionDispatcher_->moveArc(px, py, pz, pe, pcx, pcy, pcz,
+                                           arcPlane, clockwise, speed);
+            }
+
+            // Report program coordinates for gcode_move.gcode_position.
+            std::array<double, 4> gpos = {px, py, pz, pe};
+            if (gcodeMoveObj_) gcodeMoveObj_->setGcodePosition(gpos);
+
+            std::array<double, 4> target = {px, py, pz, pe};
+            if (toolheadObj_) toolheadObj_->setPosition(target);
+            if (motionReportObj_) {
+                motionReportObj_->setPosition(target);
+                motionReportObj_->setVelocity(speed);
+            }
+
+            moveQueueDepth_++;
+        };
     }
 
 #if TETHER_ENABLE_PRESSURE_ADVANCE
