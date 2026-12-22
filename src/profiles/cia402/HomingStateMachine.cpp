@@ -118,24 +118,34 @@ void HomingStateMachine::update() {
             }
         }
         
-        // Simple debouncing - wait for stable state
+        // Simple debouncing - wait for stable state. The timer measures how
+        // long the raw limit/home bits have been constant; it is reset only
+        // when the raw bits themselves change. (The previous implementation
+        // reset lastStateChangeTime_ on every unstable update, so a change
+        // arriving within endstopDebounceMs of a resolved pending episode
+        // could never debounce and deadlocked the state machine.)
         uint64_t now = getTimeMs();
-        if (rawStates_.positiveLimit != debouncedStates_.positiveLimit ||
-            rawStates_.negativeLimit != debouncedStates_.negativeLimit ||
-            rawStates_.homeSwitch != debouncedStates_.homeSwitch) {
-            
-            if (!statesStable_) {
-                lastStateChangeTime_ = now;
-            }
-            
-            if (now - lastStateChangeTime_ >= config_.endstopDebounceMs) {
-                debouncedStates_ = rawStates_;
-                statesStable_ = true;
-            } else {
-                statesStable_ = false;
-            }
-        } else {
+        const bool rawBitsChanged =
+            rawStates_.positiveLimit != prevDebounceRaw_.positiveLimit ||
+            rawStates_.negativeLimit != prevDebounceRaw_.negativeLimit ||
+            rawStates_.homeSwitch != prevDebounceRaw_.homeSwitch;
+        if (!debouncePrimed_) {
+            prevDebounceRaw_ = rawStates_;
+            debouncePrimed_ = true;
+            // lastStateChangeTime_ stays 0 so the first observation is
+            // adopted immediately (matches previous static-switch behavior).
+        } else if (rawBitsChanged) {
+            prevDebounceRaw_ = rawStates_;
+            lastStateChangeTime_ = now;
+            statesStable_ = false;
+        }
+        if (now - lastStateChangeTime_ >= config_.endstopDebounceMs) {
+            debouncedStates_.positiveLimit = rawStates_.positiveLimit;
+            debouncedStates_.negativeLimit = rawStates_.negativeLimit;
+            debouncedStates_.homeSwitch = rawStates_.homeSwitch;
             statesStable_ = true;
+        } else {
+            statesStable_ = false;
         }
         
         // Index is latched, not debounced

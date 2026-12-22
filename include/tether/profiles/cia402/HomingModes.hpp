@@ -385,6 +385,8 @@ private:
     // Debouncing
     SwitchStates debouncedStates_;
     SwitchStates rawStates_;
+    SwitchStates prevDebounceRaw_;
+    bool debouncePrimed_ = false;
     uint64_t lastStateChangeTime_ = 0;
     bool statesStable_ = false;
 };
