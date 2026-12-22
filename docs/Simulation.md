@@ -26,38 +26,54 @@ Closed-loop operation wraps the plant in a sampled-data feedback
 interconnection. Each `SimulationEngine::step()` executes, in order:
 
 $$
-y_{\text{true}} = g(t, x, u_{\text{open}})$$
-$$\hat{y}_i = \mathcal{S}_i\big(y_{\text{true},i}, t\big) \quad
-  \text{(sensor chain, one } \mathcal{S}_i \text{ per output)}$$
-$$u_c = \mathcal{C}\big(t, \hat{y}, r, h\big) \quad
+y_{\text{true}} = g(t, x, u_{\text{held}})$$
+$$\hat{y}_i = \mathcal{S}_i\big(y_{\text{true},i}, t,\, u_{\text{held},i}\big)
+  \quad \text{(sensor chain, one } \mathcal{S}_i \text{ per output)}$$
+$$u_c = \mathcal{C}\big(t, \hat{y}, r, h_{\text{plan}}\big) \quad
   \text{(controller, or open-loop } u_{\text{open}} \text{ if none)}$$
-$$u_i = \mathcal{A}_i(u_{c,i}, h) \quad
+$$u_i = \mathcal{A}_i(u_{c,i}, h_{\text{plan}}) \quad
   \text{(actuator chain, one } \mathcal{A}_i \text{ per input)}$$
 $$u = u_{\mathcal{A}} + d(t, x) \quad
   \text{(external force, component-wise)}$$
 $$x_{n+1} = \Phi_h\big(f(\cdot, \cdot, u),\, t,\, x_n\big)$$
+$$y_{\text{rec}} = g(t + h,\, x_{n+1},\, u)$$
 
 where $\mathcal{S}_i$ is the `SensorModel` chain (noise →
 quantization → saturation → sample-hold → delay), $\mathcal{C}$ is the
 user's `SimController`, $\mathcal{A}_i$ is the `ActuatorModel` chain
 (dead zone → backlash → rate limit → gain taper → clamp → hysteresis →
 stiction), $d$ is `setExternalForce`, $h$ is the step actually taken,
-and $\Phi_h$ is the chosen integrator. The recorded `SimStepResult`
-carries `(t, x, y_true, u_0, \lVert r - \hat{y}\rVert_2)`.
+$u_{\text{held}}$ is the input applied during the *previous* interval
+(sampled-data semantics — see below), $h_{\text{plan}}$ is the planned
+step size passed to controller/actuators, and $\Phi_h$ is the chosen
+integrator. The recorded `SimStepResult` carries
+`(t, x, y_{\text{rec}}, u_0, \lVert r - \hat{y}\rVert_2, h_{\text{used}},
+\hat{y}, u)` — see `dtUsed`, `measuredOutput`, `appliedInput`.
 
 ### Reading the pipeline correctly
 
-- **The plant output is evaluated before the controller runs.**
-  `y_true = g(t, x, u_open)` uses the *open-loop* input, so when a
-  `SimController` is set the recorded output reflects the previous
-  effective input — there is an implicit one-step delay between the
-  applied control and the sampled output.
+- **Sampled-data semantics.** The measurement at step $k$ is
+  $y_k = g(t_k, x_k, u_{k-1})$ — evaluated with the input held during the
+  previous interval, exactly as a real sensor would see it. The
+  controller output $u_k$ applies to the *next* interval. There is an
+  implicit one-step delay between applied control and sampled output;
+  this is intentional and matches digital control.
+- **Recorded output is end-of-step.** `SimStepResult::output` (and
+  `SimulationRecord::outputs`) is $g(t_{k+1}, x_{k+1}, u_k)$ — it pairs
+  causally with `appliedInput`/`appliedInputs` at the same index, which
+  is the correct $(u, y)$ pairing for `tether::identification`.
+  `measuredOutput`/`measuredOutputs` instead holds $\hat{y}_k$, the
+  post-sensor value the controller actually saw at step start.
 - **`d(t, x)` adds to the actuator outputs, not to a force channel.**
-  The external-force vector is summed component-wise into `u` (truncated
+  The external-force vector is summed component-wise into $u$ (truncated
   to `min(u.size(), f.size())`). For a force-driven plant whose input
   *is* force this is what you want; for plants whose inputs are e.g.
   duty cycles, inject the disturbance through your controller or a
   wrapper plant instead.
+- **Actuator-dependent noise works through the engine.** The third
+  argument of `SensorModel::measure` receives the held plant input on
+  the matching channel, so `NoiseType::ActuatorDependent` produces
+  $a\,|u|\,g\,w$ as documented.
 - **`error` is open-loop tracking error** $\lVert r - \hat{y}\rVert_2$
   over `min(measured, reference)` channels — it is *not* the closed-loop
   error unless your controller is doing the tracking.
@@ -78,7 +94,8 @@ selects it.
 | `BogackiShampineRK23` | `BogackiShampineRK23Integrator` | 3(2) | explicit adaptive | Embedded error pair |
 | `ImplicitTrapezoidal` | `ImplicitTrapezoidalIntegrator` | 2 | implicit | Fixed-point iteration |
 | `BDF2` | `BDF2Integrator` | 2 | implicit | Fixed-point; first step falls back to trapezoidal |
-| `EulerBackward`, `SDIRK4` | — | — | — | **Not implemented** — `createIntegrator` falls through to RK4 |
+| `EulerBackward` | `EulerBackwardIntegrator` | 1 | implicit | Fixed-point; L-stable, positive for decay modes |
+| `SDIRK4` | `SDIRK4Integrator` | 4 | implicit | 5-stage SDIRK, stiffly accurate, L-stable; fixed-point stage solves |
 
 ### Explicit schemes
 
@@ -151,6 +168,22 @@ $y_{n-1}$, so the integrator transparently falls back to implicit
 trapezoidal and primes `yPrev_`. Stiffly stable (A($\alpha$)-stable),
 the usual choice for stiff decay.
 
+**Backward Euler** — the first-order implicit rule
+$y_{n+1} = y_n + h f(t_{n+1}, y_{n+1})$ by fixed-point iteration, seeded
+with one forward-Euler step. L-stable: for $y' = \lambda y$ the stability
+function is $1/(1 - h\lambda)$, so decay modes are annihilated rather
+than oscillated (unlike trapezoidal).
+
+**SDIRK4** — a 5-stage, fourth-order, stiffly accurate, L-stable
+singly-diagonally-implicit RK method ($\gamma = 1/4$ on every diagonal).
+Each stage solves
+$Y_i = y_n + h\sum_{j<i} a_{ij} F_j + h\gamma f(t + c_i h, Y_i)$
+sequentially by fixed-point iteration; because $b$ equals the last row
+of $A$, $y_{n+1} = Y_5$. Accuracy is genuine order 4 on smooth problems
+(pinned by a convergence-order test); the fixed-point stage solves share
+the same convergence limit as the other implicit integrators — see
+Caveats.
+
 ### How the engine steps (`SimulationEngine::step`)
 
 With `config_.adaptiveStep == false` (default): a single
@@ -160,23 +193,29 @@ sub-cycled in `min(maxStepSize, remaining)` chunks — fixed-step
 subcycling, *not* error control.
 
 With `adaptiveStep == true` **and** an adaptive integrator (RK45/RK23):
-up to 20 attempts, halving `dtTry` on each rejection; on acceptance the
-step is taken at `dtTry` and `time_` advances by `dtTry` (so a rejected
-step genuinely shortens the simulated interval). If every attempt fails
-below `minStepSize`, one forced step at `minStepSize` is taken anyway.
+genuine step-size control. A persistent trial step `adaptiveDt_`
+(initialised to `config_.dt` on `initialize()`/`reset()`) drives each
+`step()`; on rejection the trial is halved (down to `minStepSize`, below
+which a forced minimum step is taken anyway), and on acceptance a
+proportional-integral update grows or shrinks it for the *next* step:
 
-> **Caveat — adaptiveStep is retry-only, not step-size control.**
-> Each `step()` starts again at `config_.dt`; the error-based growth
-> factor is computed but never applied (the assignment is commented out
-> in `SimulationEngine.cpp`). Net effect: stiff transients get *smaller*
-> steps where the error test fails, but the nominal step never grows
-> back automatically — you still pay `config_.dt` resolution
-> everywhere else. For genuine adaptive stepping drive `step()`
-> manually and feed `dt` yourself.
+$$h_{n+1} = h_n \cdot \operatorname{clamp}\!\big(0.9\,
+\mathrm{err}^{-1/(p+1)},\; 0.2,\; 5.0\big),
+\qquad h_{n+1} \in [\texttt{minStepSize},\; \texttt{dt}]$$
+
+with $p$ the embedded pair's lower order (RK45 → $1/5$, RK23 → $1/3$).
+The upper bound is `config_.dt`: the nominal step remains the sampling
+interval for controller/sensors, and adaptivity recovers *toward* it
+after stiff transients instead of staying pinned at the smallest
+rejected size (the previous behavior). The trial step is additionally
+clamped to the remaining `totalTime`, so adaptive runs never integrate
+past the horizon. If 20 rejections occur without reaching
+`minStepSize`, a forced minimum step is taken rather than silently
+advancing time without integrating.
 
 ## Sensor models (`SensorActuatorModels.hpp`)
 
-`SensorModel::measure(v, t)` applies, **in this order**:
+`SensorModel::measure(v, t, u_act)` applies, **in this order**:
 
 1. **Noise** — `v + \mathcal{N}(v, t)$` from `NoiseGenerator`.
 2. **Quantization** — $v_q = Q\cdot\mathrm{round}(v/Q)$ when
@@ -200,13 +239,12 @@ amplitude $a$:
 | `Purple` | $a\,(w_n - w_{n-1})$ — differenced white noise (high-pass) |
 | `Grey` | $0.7\,a\,w_n + 0.3\,a\,w_{n-1}$ — one-pole smoothed |
 | `PeriodicGSM` | $a\,p(t)\,(0.5 + 0.5w)$, $p = \mathbb 1[\mathrm{frac}(ft) < 0.125]$ — 12.5 %-duty pulse train at $f$ (default 217 Hz) |
-| `ActuatorDependent` | $a\,|u|\,g\,w$ — *see caveat* |
+| `ActuatorDependent` | $a\,|u_{\text{act}}|\,g\,w$ — $u_{\text{act}}$ is the `actuatorOutput` argument (the held plant input when driven by `SimulationEngine`) |
 | `None` | $0$ |
 
-> **Caveat:** the engine calls `measure(y, t)` without the
-> `actuatorOutput` argument, so `ActuatorDependent` noise always sees
-> $u = 0$ and produces exactly zero through `SimulationEngine`. Use it
-> only when driving `SensorModel` directly.
+> When driving `SensorModel` directly, pass the actuator output as the
+> third `measure()` argument; through `SimulationEngine` it receives the
+> held plant input automatically.
 
 ## Actuator models
 
@@ -320,29 +358,38 @@ from a recorded run for loop analysis.
 | `absTolerance`, `relTolerance` | 1e-6 | Mixed error weights for adaptive pairs |
 | `maxStepSize` | 5e-5 | Sub-cycle chunk when $< dt$ (fixed stepping) |
 | `minStepSize` | 1e-8 | Floor for adaptive retry halving |
-| `adaptiveStep` | false | Enable reject-and-halve retry |
+| `adaptiveStep` | false | Enable embedded-error step-size control (RK45/RK23), bounded by `dt` |
 | `airResistance` | disabled | $F_d = \tfrac12 \rho C_d A v^2$ drag helper for mechanical plants |
 
 ## Caveats
 
-- **Stiff plants need implicit methods.** Explicit RK4 on a stiff
-  plant (small electrical time constants, tight servo loops) will
-  either need tiny `dt` or produce instability; use
-  `ImplicitTrapezoidal`/`BDF2` and watch fixed-point convergence
-  (`maxIter`/`tol` are constructor args the factory does not expose —
-  construct the integrator yourself if you need to tune them).
-- **`EulerBackward`/`SDIRK4` silently become RK4.** The enum advertises
-  them but `createIntegrator` has no case — you get classical RK4 with
-  no warning.
-- **Adaptive stepping never grows $h$.** See the pipeline note above.
-- **Sensors see no actuator signal.** `ActuatorDependent` noise is
-  inert through the engine.
-- **Output lags control by one step** in closed loop.
+- **Stiff plants need implicit methods — within the fixed-point limit.**
+  All implicit integrators here (`ImplicitTrapezoidal`, `BDF2`,
+  `EulerBackward`, `SDIRK4`) solve their stage equations by fixed-point
+  iteration, which converges only while $h\gamma|\lambda_{\max}|$ is
+  moderate (roughly $< 1$ for the diagonal coefficient $\gamma$). They
+  are L-stable/A-stable in exact arithmetic but the *iteration* diverges
+  on very stiff problems — reduce `dt` or `maxIter`/`tol` tuning via
+  direct integrator construction (the factory does not expose them).
+- **Adaptive stepping is bounded by `dt`.** `adaptiveDt_` lives in
+  $[\texttt{minStepSize}, \texttt{dt}]$: it shrinks through stiff
+  transients and recovers toward the nominal step, but never exceeds
+  `config_.dt` — the nominal step is the controller/sensor sampling
+  interval. For genuinely larger integration steps, raise `dt`.
+- **Implicit stage solves may hit `maxIter`.** Fixed-point iteration
+  exits silently at `maxIter_` without reporting non-convergence; check
+  results on stiff problems.
 - **Noise is seeded but platform-dependent** — `std::normal_distribution`
   is not guaranteed bit-identical across STL implementations; set
   `NoiseParams::seed` for reproducibility *within* a build.
 - **`FrictionParams` is stateful** — reuse of one `FrictionParams`
   across `ActuatorModel`s carries `lugreState` between them.
+- **Record conventions** — `outputs[k]` is the end-of-step plant output
+  $g(t_{k+1}, x_{k+1}, u_k)$ pairing with `appliedInputs[k]`;
+  `measuredOutputs[k]` is the post-sensor measurement $\hat y_k$ the
+  controller saw (one step behind). `controlInputs` still carries only
+  the first post-actuator command channel as a scalar — use
+  `appliedInputs` for the full plant input vector.
 
 ## The plants
 

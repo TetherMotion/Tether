@@ -42,6 +42,39 @@ public:
     const char* name() const override { return "RK4"; }
 };
 
+/**Backward Euler (first-order implicit, unconditionally stable) */
+class EulerBackwardIntegrator : public Integrator {
+public:
+    EulerBackwardIntegrator(int maxIter = 20, double tol = 1e-10);
+    IntegratorStep step(const OdeFunction& f, double t,
+                         const StateVector& y, double dt) override;
+    const char* name() const override { return "Backward Euler"; }
+    bool isImplicit() const override { return true; }
+
+private:
+    int maxIter_;
+    double tol_;
+};
+
+/**
+ * Singly-diagonally-implicit RK4 (5-stage, stiffly accurate, L-stable).
+ * Stages are solved by fixed-point iteration, consistent with the other
+ * implicit integrators here — convergence requires h*gamma*|df/dy| to be
+ * moderate; for very stiff problems reduce dt.
+ */
+class SDIRK4Integrator : public Integrator {
+public:
+    SDIRK4Integrator(int maxIter = 30, double tol = 1e-10);
+    IntegratorStep step(const OdeFunction& f, double t,
+                         const StateVector& y, double dt) override;
+    const char* name() const override { return "SDIRK4"; }
+    bool isImplicit() const override { return true; }
+
+private:
+    int maxIter_;
+    double tol_;
+};
+
 /**Dormand-Prince RK45 (adaptive) */
 class DormandPrinceRK45Integrator : public Integrator {
 public:

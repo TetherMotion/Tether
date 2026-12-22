@@ -1,6 +1,7 @@
 #include "tether/simulation/Integrators.hpp"
 #include <cmath>
 #include <algorithm>
+#include <stdexcept>
 
 namespace Simulation {
 
@@ -146,6 +147,103 @@ IntegratorStep BogackiShampineRK23Integrator::step(const OdeFunction& f, double 
 }
 
 // ============================================================================
+// Backward Euler (implicit, order 1, L-stable)
+// ============================================================================
+EulerBackwardIntegrator::EulerBackwardIntegrator(int maxIter, double tol)
+    : maxIter_(maxIter), tol_(tol) {}
+
+IntegratorStep EulerBackwardIntegrator::step(const OdeFunction& f, double t,
+                                               const StateVector& y, double dt) {
+    // y_{n+1} = y_n + h f(t+h, y_{n+1}), solved by fixed-point iteration.
+    StateVector fn = f(t, y);
+    size_t n = y.size();
+
+    // Initial guess: forward Euler
+    StateVector ynew(n);
+    for (size_t i = 0; i < n; ++i) ynew[i] = y[i] + dt * fn[i];
+
+    for (int iter = 0; iter < maxIter_; ++iter) {
+        StateVector fnew = f(t + dt, ynew);
+        StateVector ynext(n);
+        double maxDiff = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            ynext[i] = y[i] + dt * fnew[i];
+            maxDiff = std::max(maxDiff, std::abs(ynext[i] - ynew[i]));
+        }
+        ynew = ynext;
+        if (maxDiff < tol_) break;
+    }
+    return {ynew, dt, 0.0, true};
+}
+
+// ============================================================================
+// SDIRK4 — 5-stage, 4th-order, stiffly accurate, L-stable
+// Butcher tableau (gamma = 1/4):
+//   c = [1/4, 3/4, 11/20, 1/2, 1]
+//   A = [1/4]
+//       [1/2,    1/4]
+//       [17/50, -1/25,   1/4]
+//       [371/1360, -137/2720, 15/544, 1/4]
+//       [25/24, -49/48, 125/16, -85/12, 1/4]
+//   b = last row of A (stiffly accurate)
+// ============================================================================
+SDIRK4Integrator::SDIRK4Integrator(int maxIter, double tol)
+    : maxIter_(maxIter), tol_(tol) {}
+
+IntegratorStep SDIRK4Integrator::step(const OdeFunction& f, double t,
+                                        const StateVector& y, double dt) {
+    static const double gamma = 0.25;
+    // A(i,j) for j <= i (lower triangle, row-major, diagonal = gamma)
+    static const double A[5][5] = {
+        {1.0/4.0, 0.0, 0.0, 0.0, 0.0},
+        {1.0/2.0, 1.0/4.0, 0.0, 0.0, 0.0},
+        {17.0/50.0, -1.0/25.0, 1.0/4.0, 0.0, 0.0},
+        {371.0/1360.0, -137.0/2720.0, 15.0/544.0, 1.0/4.0, 0.0},
+        {25.0/24.0, -49.0/48.0, 125.0/16.0, -85.0/12.0, 1.0/4.0},
+    };
+    static const double c[5] = {1.0/4.0, 3.0/4.0, 11.0/20.0, 1.0/2.0, 1.0};
+    static const double b[5] = {25.0/24.0, -49.0/48.0, 125.0/16.0, -85.0/12.0, 1.0/4.0};
+
+    const size_t n = y.size();
+    StateVector fStage[5];
+    StateVector Y(n), Ynext(n), stageArg(n);
+
+    for (int i = 0; i < 5; ++i) {
+        // Explicit part: y + h * sum_{j<i} a_ij F_j
+        for (size_t k = 0; k < n; ++k) {
+            double acc = y[k];
+            for (int j = 0; j < i; ++j) acc += dt * A[i][j] * fStage[j][k];
+            stageArg[k] = acc;
+        }
+        // Seed the implicit stage with one forward-Euler-like evaluation
+        StateVector fSeed = f(t + c[i] * dt, stageArg);
+        for (size_t k = 0; k < n; ++k) Y[k] = stageArg[k] + dt * gamma * fSeed[k];
+
+        // Fixed-point: Y <- stageArg + h*gamma*f(t+c_i h, Y)
+        for (int iter = 0; iter < maxIter_; ++iter) {
+            StateVector fY = f(t + c[i] * dt, Y);
+            double maxDiff = 0.0;
+            for (size_t k = 0; k < n; ++k) {
+                Ynext[k] = stageArg[k] + dt * gamma * fY[k];
+                maxDiff = std::max(maxDiff, std::abs(Ynext[k] - Y[k]));
+            }
+            Y = Ynext;
+            if (maxDiff < tol_) break;
+        }
+        fStage[i] = f(t + c[i] * dt, Y);
+    }
+
+    // Stiffly accurate: y_{n+1} = y + h * sum b_i F_i == Y_4
+    StateVector ynew(n);
+    for (size_t k = 0; k < n; ++k) {
+        double acc = y[k];
+        for (int i = 0; i < 5; ++i) acc += dt * b[i] * fStage[i][k];
+        ynew[k] = acc;
+    }
+    return {ynew, dt, 0.0, true};
+}
+
+// ============================================================================
 // Implicit Trapezoidal
 // ============================================================================
 ImplicitTrapezoidalIntegrator::ImplicitTrapezoidalIntegrator(int maxIter, double tol)
@@ -230,6 +328,8 @@ std::unique_ptr<Integrator> createIntegrator(IntegrationMethod method, double at
     switch (method) {
         case IntegrationMethod::EulerForward:
             return std::make_unique<EulerForwardIntegrator>();
+        case IntegrationMethod::EulerBackward:
+            return std::make_unique<EulerBackwardIntegrator>();
         case IntegrationMethod::RungeKutta4:
             return std::make_unique<RungeKutta4Integrator>();
         case IntegrationMethod::DormandPrinceRK45:
@@ -240,8 +340,10 @@ std::unique_ptr<Integrator> createIntegrator(IntegrationMethod method, double at
             return std::make_unique<ImplicitTrapezoidalIntegrator>();
         case IntegrationMethod::BDF2:
             return std::make_unique<BDF2Integrator>();
+        case IntegrationMethod::SDIRK4:
+            return std::make_unique<SDIRK4Integrator>();
         default:
-            return std::make_unique<RungeKutta4Integrator>();
+            throw std::invalid_argument("createIntegrator: unknown IntegrationMethod");
     }
 }
 

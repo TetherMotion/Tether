@@ -1036,12 +1036,13 @@ TEST(IntegratorTests, IntegratorNamesAndImplicit) {
     struct IntInfo { Simulation::IntegrationMethod m; const char* expectedName; bool implicit; };
     std::vector<IntInfo> infos = {
         {Simulation::IntegrationMethod::EulerForward, "Forward Euler", false},
+        {Simulation::IntegrationMethod::EulerBackward, "Backward Euler", true},
         {Simulation::IntegrationMethod::RungeKutta4, "RK4", false},
         {Simulation::IntegrationMethod::DormandPrinceRK45, "Dormand-Prince RK45", false},
         {Simulation::IntegrationMethod::BogackiShampineRK23, "Bogacki-Shampine RK23", false},
         {Simulation::IntegrationMethod::ImplicitTrapezoidal, "Implicit Trapezoidal", true},
         {Simulation::IntegrationMethod::BDF2, "BDF2", true},
-        {Simulation::IntegrationMethod::SDIRK4, nullptr, false}, // falls to default (RK4)
+        {Simulation::IntegrationMethod::SDIRK4, "SDIRK4", true},
     };
     for (auto& info : infos) {
         auto integrator = Simulation::createIntegrator(info.m, 1e-6, 1e-6);
@@ -1365,12 +1366,14 @@ TEST(IntegratorCoverage, AllMethodsStep) {
     const Simulation::StateVector y0{1.0, 2.0};
     // f returns constant 1.0 -> exact answer is y0 + dt
     Simulation::EulerForwardIntegrator eu;
+    Simulation::EulerBackwardIntegrator eb;
     Simulation::RungeKutta4Integrator rk;
     Simulation::DormandPrinceRK45Integrator dp;
     Simulation::BogackiShampineRK23Integrator bs;
     Simulation::ImplicitTrapezoidalIntegrator it;
     Simulation::BDF2Integrator bd;
-    const std::vector<Simulation::Integrator*> igs{&eu, &rk, &dp, &bs, &it, &bd};
+    Simulation::SDIRK4Integrator sd;
+    const std::vector<Simulation::Integrator*> igs{&eu, &eb, &rk, &dp, &bs, &it, &bd, &sd};
     for (Simulation::Integrator* ig : igs) {
         auto r = ig->step(constantOde(1.0), 0.0, y0, 0.1);
         ASSERT_EQ(r.state.size(), 2u);
@@ -1378,10 +1381,14 @@ TEST(IntegratorCoverage, AllMethodsStep) {
         EXPECT_TRUE(std::isfinite(r.error_estimate));
     }
     EXPECT_STREQ(eu.name(), "Forward Euler");
+    EXPECT_STREQ(eb.name(), "Backward Euler");
+    EXPECT_STREQ(sd.name(), "SDIRK4");
     EXPECT_FALSE(eu.isAdaptive());
     EXPECT_TRUE(dp.isAdaptive());
     EXPECT_TRUE(it.isImplicit());
     EXPECT_TRUE(bd.isImplicit());
+    EXPECT_TRUE(eb.isImplicit());
+    EXPECT_TRUE(sd.isImplicit());
 }
 
 TEST(IntegratorCoverage, AdaptiveRejectsLargeError) {
@@ -1443,16 +1450,103 @@ TEST(IntegratorCoverage, BDF2WithPreviousState) {
 
 TEST(IntegratorCoverage, FactoryAllArms) {
     EXPECT_NE(Simulation::createIntegrator(Simulation::IntegrationMethod::EulerForward, 1e-6, 1e-6), nullptr);
+    EXPECT_NE(Simulation::createIntegrator(Simulation::IntegrationMethod::EulerBackward, 1e-6, 1e-6), nullptr);
     EXPECT_NE(Simulation::createIntegrator(Simulation::IntegrationMethod::RungeKutta4, 1e-6, 1e-6), nullptr);
     EXPECT_NE(Simulation::createIntegrator(Simulation::IntegrationMethod::DormandPrinceRK45, 1e-6, 1e-6), nullptr);
     EXPECT_NE(Simulation::createIntegrator(Simulation::IntegrationMethod::BogackiShampineRK23, 1e-6, 1e-6), nullptr);
     EXPECT_NE(Simulation::createIntegrator(Simulation::IntegrationMethod::ImplicitTrapezoidal, 1e-6, 1e-6), nullptr);
     EXPECT_NE(Simulation::createIntegrator(Simulation::IntegrationMethod::BDF2, 1e-6, 1e-6), nullptr);
-    // unimplemented enum values fall through to RK4
-    auto d = Simulation::createIntegrator(Simulation::IntegrationMethod::SDIRK4, 1e-6, 1e-6);
-    EXPECT_STREQ(d->name(), "RK4");
-    auto d2 = Simulation::createIntegrator(Simulation::IntegrationMethod::EulerBackward, 1e-6, 1e-6);
-    EXPECT_STREQ(d2->name(), "RK4");
+    EXPECT_NE(Simulation::createIntegrator(Simulation::IntegrationMethod::SDIRK4, 1e-6, 1e-6), nullptr);
+    // unknown enum values fail loudly instead of silently returning RK4
+    EXPECT_THROW(
+        Simulation::createIntegrator(static_cast<Simulation::IntegrationMethod>(999), 1e-6, 1e-6),
+        std::invalid_argument);
+}
+
+TEST(IntegratorCoverage, EulerBackwardStabilityAndOrder) {
+    // Backward Euler is L-stable and positive for decaying modes. Note the
+    // stage solve uses fixed-point iteration (like the other implicit
+    // integrators here), which converges only for h*|lambda| <~ 1 — so the
+    // stiff test stays inside that region (h*lambda = 0.9).
+    Simulation::EulerBackwardIntegrator be(50, 1e-12);
+    Simulation::OdeFunction stiff = [](double, const Simulation::StateVector& y) {
+        return Simulation::StateVector{-10.0 * y[0]};
+    };
+    Simulation::StateVector x{1.0};
+    double t = 0.0, dt = 0.09;
+    for (int i = 0; i < 200; ++i) {
+        auto r = be.step(stiff, t, x, dt);
+        x = r.state;
+        t += dt;
+    }
+    // exact: exp(-10 * 18) ~ 0; must remain finite, non-negative, decayed
+    EXPECT_TRUE(std::isfinite(x[0]));
+    EXPECT_GE(x[0], 0.0);
+    EXPECT_LT(x[0], 1e-6);
+
+    // order check on smooth ODE y' = y over [0,1]
+    auto growth = [](double, const Simulation::StateVector& y) {
+        return Simulation::StateVector{y[0]};
+    };
+    auto runTo = [&](double h) {
+        Simulation::StateVector y{1.0};
+        double tt = 0.0;
+        while (tt < 1.0 - 1e-12) {
+            auto r = be.step(growth, tt, y, h);
+            y = r.state;
+            tt += h;
+        }
+        return y[0];
+    };
+    double err1 = std::abs(runTo(0.02) - std::exp(1.0));
+    double err2 = std::abs(runTo(0.01) - std::exp(1.0));
+    // order ~1: error should roughly halve
+    EXPECT_GT(err1 / err2, 1.5);
+    EXPECT_LT(err1 / err2, 3.0);
+}
+
+TEST(IntegratorCoverage, SDIRK4OrderAndStability) {
+    Simulation::SDIRK4Integrator sd(60, 1e-13);
+    EXPECT_TRUE(sd.isImplicit());
+    EXPECT_FALSE(sd.isAdaptive());
+
+    // y' = y on [0,1]: measure convergence order (~4 expected)
+    auto growth = [](double, const Simulation::StateVector& y) {
+        return Simulation::StateVector{y[0]};
+    };
+    auto runTo = [&](double h) {
+        Simulation::StateVector y{1.0};
+        double tt = 0.0;
+        while (tt < 1.0 - 1e-12) {
+            auto r = sd.step(growth, tt, y, h);
+            y = r.state;
+            tt += h;
+        }
+        return y[0];
+    };
+    double err1 = std::abs(runTo(0.05) - std::exp(1.0));
+    double err2 = std::abs(runTo(0.025) - std::exp(1.0));
+    double ratio = err1 / err2;
+    EXPECT_GT(ratio, 8.0) << "SDIRK4 order below ~3, ratio=" << ratio;
+    EXPECT_LT(ratio, 40.0) << "SDIRK4 order above ~5.3, ratio=" << ratio;
+    EXPECT_LT(err2, 1e-5);
+
+    // decaying mode y' = -50 y at h = 0.05: h*gamma*lambda = 0.625 keeps the
+    // fixed-point stage solves convergent; forward Euler would be unstable
+    // here (h*lambda = 2.5 > 2) while SDIRK4 stays positive and decays.
+    auto stiff = [](double, const Simulation::StateVector& y) {
+        return Simulation::StateVector{-50.0 * y[0]};
+    };
+    Simulation::StateVector x{1.0};
+    double tt = 0.0, h = 0.05;
+    for (int i = 0; i < 100; ++i) {
+        auto r = sd.step(stiff, tt, x, h);
+        x = r.state;
+        tt += h;
+    }
+    EXPECT_TRUE(std::isfinite(x[0]));
+    EXPECT_GE(x[0], 0.0);
+    EXPECT_LT(x[0], 1e-3);
 }
 
 TEST(DynamicalSystemCoverage, ParameterDescriptorsDetailed) {
@@ -1690,6 +1784,195 @@ TEST(EngineCoverage, ComputeBodePlot) {
     ASSERT_EQ(mags.size(), phases.size());
     EXPECT_GT(freqs.size(), 0u);
     for (double v : mags) EXPECT_TRUE(std::isfinite(v));
+}
+
+// ===== Engine convention tests (sampled-data semantics) =====
+
+namespace {
+
+/**Minimal plant: dx/dt = 0, y = u — exposes the engine's input/output wiring. */
+class FeedthroughPlant : public Simulation::DynamicalSystem {
+public:
+    const char* name() const override { return "FeedthroughPlant"; }
+    const char* description() const override { return "Test plant: y = u"; }
+    Simulation::SystemCategory category() const override {
+        return Simulation::SystemCategory::MechanicalTranslational;
+    }
+    int systemId() const override { return -1; }
+    int stateDim() const override { return 1; }
+    int inputDim() const override { return 1; }
+    int outputDim() const override { return 1; }
+    Simulation::StateVector dynamics(double, const Simulation::StateVector&,
+                                     const Simulation::StateVector&) const override {
+        return {0.0};
+    }
+    Simulation::StateVector output(double, const Simulation::StateVector&,
+                                   const Simulation::StateVector& input) const override {
+        return {input.empty() ? 0.0 : input[0]};
+    }
+    Simulation::StateVector defaultInitialState() const override { return {0.0}; }
+    std::vector<Simulation::ParamDescriptor> parameterDescriptors() const override { return {}; }
+    Simulation::ParamMap getParameters() const override { return {}; }
+    void setParameters(const Simulation::ParamMap&) override {}
+    void setParameter(const std::string&, double) override {}
+    double getParameter(const std::string&) const override { return 0.0; }
+    std::vector<Simulation::Preset> presets() const override { return {}; }
+    void applyPreset(int) override {}
+    std::vector<std::string> stateNames() const override { return {"x"}; }
+    std::vector<std::string> outputNames() const override { return {"y"}; }
+    std::vector<std::string> inputNames() const override { return {"u"}; }
+};
+
+/**Minimal plant: dx/dt = -kappa*x, y = x — fast decay for adaptive-step tests. */
+class DecayPlant : public Simulation::DynamicalSystem {
+public:
+    explicit DecayPlant(double kappa = 100.0) : kappa_(kappa) {}
+    const char* name() const override { return "DecayPlant"; }
+    const char* description() const override { return "Test plant: dx/dt = -kappa*x"; }
+    Simulation::SystemCategory category() const override {
+        return Simulation::SystemCategory::MechanicalTranslational;
+    }
+    int systemId() const override { return -2; }
+    int stateDim() const override { return 1; }
+    int inputDim() const override { return 1; }
+    int outputDim() const override { return 1; }
+    Simulation::StateVector dynamics(double, const Simulation::StateVector& x,
+                                     const Simulation::StateVector&) const override {
+        return {-kappa_ * x[0]};
+    }
+    Simulation::StateVector output(double, const Simulation::StateVector& x,
+                                   const Simulation::StateVector&) const override {
+        return {x[0]};
+    }
+    Simulation::StateVector defaultInitialState() const override { return {0.0}; }
+    std::vector<Simulation::ParamDescriptor> parameterDescriptors() const override { return {}; }
+    Simulation::ParamMap getParameters() const override { return {}; }
+    void setParameters(const Simulation::ParamMap&) override {}
+    void setParameter(const std::string&, double) override {}
+    double getParameter(const std::string&) const override { return 0.0; }
+    std::vector<Simulation::Preset> presets() const override { return {}; }
+    void applyPreset(int) override {}
+    std::vector<std::string> stateNames() const override { return {"x"}; }
+    std::vector<std::string> outputNames() const override { return {"y"}; }
+    std::vector<std::string> inputNames() const override { return {"u"}; }
+private:
+    double kappa_;
+};
+
+/**Controller emitting u = t (open-loop ramp). */
+class RampController : public Simulation::SimController {
+public:
+    Simulation::StateVector compute(double t, const Simulation::StateVector&,
+                                    const Simulation::StateVector&,
+                                    double) override {
+        return {t};
+    }
+    void reset() override {}
+    const char* name() const override { return "Ramp"; }
+};
+
+} // namespace
+
+TEST(EngineCoverage, RecordOutputPairsWithAppliedInput) {
+    auto sys = std::make_shared<FeedthroughPlant>();
+    Simulation::SimulationEngine engine;
+    engine.setSystem(sys);
+    Simulation::SimConfig cfg;
+    cfg.dt = 0.01;
+    cfg.totalTime = 0.05;
+    cfg.method = Simulation::IntegrationMethod::RungeKutta4;
+    engine.setConfig(cfg);
+    engine.setController(std::make_shared<RampController>());
+    auto record = engine.run();
+    ASSERT_GT(record.size(), 0u);
+    ASSERT_EQ(record.appliedInputs.size(), record.size());
+    ASSERT_EQ(record.measuredOutputs.size(), record.size());
+
+    for (size_t k = 0; k < record.size(); ++k) {
+        // Recorded output is end-of-step: y_k = u_k (feedthrough plant)
+        ASSERT_EQ(record.outputs[k].size(), 1u);
+        ASSERT_EQ(record.appliedInputs[k].size(), 1u);
+        EXPECT_NEAR(record.outputs[k][0], record.appliedInputs[k][0], 1e-12)
+            << "outputs[k] must pair with appliedInputs[k]";
+        EXPECT_NEAR(record.dtHistory[k], cfg.dt, 1e-12);
+        // Controller emits u = t_k = k*dt; measured output lags one step
+        EXPECT_NEAR(record.appliedInputs[k][0], static_cast<double>(k) * cfg.dt, 1e-9);
+        const double expectedMeasured = (k == 0) ? 0.0
+            : static_cast<double>(k - 1) * cfg.dt;
+        EXPECT_NEAR(record.measuredOutputs[k][0], expectedMeasured, 1e-9)
+            << "measuredOutputs[k] must reflect the previous held input";
+    }
+}
+
+TEST(EngineCoverage, AdaptiveStepRecoversToNominalDt) {
+    // Fast decay forces initial step rejections; once |x| is small the
+    // embedded error vanishes and adaptiveDt_ must grow back to config dt.
+    auto sys = std::make_shared<DecayPlant>(100.0);
+    Simulation::SimulationEngine engine;
+    engine.setSystem(sys);
+    Simulation::SimConfig cfg;
+    cfg.dt = 0.02;
+    cfg.totalTime = 0.5;
+    cfg.method = Simulation::IntegrationMethod::DormandPrinceRK45;
+    cfg.adaptiveStep = true;
+    cfg.absTolerance = 1e-6;
+    cfg.relTolerance = 1e-6;
+    engine.setConfig(cfg);
+    engine.setInitialState({1.0});
+    auto record = engine.run();
+    ASSERT_GT(record.size(), 10u);
+    ASSERT_EQ(record.dtHistory.size(), record.size());
+
+    double mn = *std::min_element(record.dtHistory.begin(), record.dtHistory.end());
+    double mx = *std::max_element(record.dtHistory.begin(), record.dtHistory.end());
+    EXPECT_LT(mn, cfg.dt * 0.5) << "adaptive stepping never shrank below nominal dt";
+    EXPECT_NEAR(mx, cfg.dt, 1e-12) << "adaptive step size did not recover to nominal dt";
+    for (double d : record.dtHistory) {
+        EXPECT_GT(d, 0.0);
+        EXPECT_LE(d, cfg.dt + 1e-12);
+    }
+}
+
+TEST(EngineCoverage, ActuatorDependentNoiseSeesAppliedInput) {
+    // With y = u and constant u = 3, ActuatorDependent noise must produce
+    // nonzero measurement noise proportional to |u|. Before the fix the
+    // engine passed u = 0 and the noise was identically zero.
+    auto sys = std::make_shared<FeedthroughPlant>();
+    Simulation::SimulationEngine engine;
+    engine.setSystem(sys);
+    Simulation::SimConfig cfg;
+    cfg.dt = 0.001;
+    cfg.totalTime = 0.2;
+    cfg.method = Simulation::IntegrationMethod::RungeKutta4;
+    engine.setConfig(cfg);
+    engine.setInput({3.0});
+
+    Simulation::SensorConfig sc;
+    sc.noise.type = Simulation::NoiseType::ActuatorDependent;
+    sc.noise.amplitude = 1.0;
+    sc.noise.actuatorGain = 1.0;
+    sc.noise.seed = 1234;
+    engine.setSensorConfigs({sc});
+
+    auto record = engine.run();
+    ASSERT_GT(record.measuredOutputs.size(), 100u);
+
+    // True (recorded) outputs are exactly the applied input: 3.0
+    for (const auto& y : record.outputs) {
+        ASSERT_EQ(y.size(), 1u);
+        EXPECT_NEAR(y[0], 3.0, 1e-12);
+    }
+    // Measured outputs carry noise ~ N(0, |u|) -> sample variance ~ 9
+    double mean = 0.0;
+    for (const auto& y : record.measuredOutputs) mean += y[0];
+    mean /= static_cast<double>(record.measuredOutputs.size());
+    double var = 0.0;
+    for (const auto& y : record.measuredOutputs) {
+        var += (y[0] - mean) * (y[0] - mean);
+    }
+    var /= static_cast<double>(record.measuredOutputs.size());
+    EXPECT_GT(var, 1.0) << "ActuatorDependent noise was inert (variance " << var << ")";
+    EXPECT_NEAR(mean, 3.0, 0.75);
 }
 
 } // anonymous namespace

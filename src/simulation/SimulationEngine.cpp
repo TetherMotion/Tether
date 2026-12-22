@@ -46,6 +46,8 @@ void SimulationEngine::initialize() {
     state_ = hasInitialState_ ? initialState_ : system_->defaultInitialState();
     time_ = 0.0;
     initialized_ = true;
+    heldInput_.clear();
+    adaptiveDt_ = config_.dt;
 
     // Initialize sensors
     if (sensors_.empty()) {
@@ -77,29 +79,42 @@ SimStepResult SimulationEngine::step() {
         return {0.0, {}, {}, 0.0, 0.0};
     }
 
-    // Get true output
-    StateVector u_command = input_.empty() ? system_->defaultInput() : input_;
-    StateVector y_true = system_->output(time_, state_, u_command);
+    // Sampled-data semantics: the plant output at the current instant is
+    // evaluated with the input that was held during the PREVIOUS integration
+    // interval (heldInput_). The input computed below applies to the next
+    // interval, so record.outputs[k] pairs causally with appliedInput[k].
+    if (heldInput_.empty()) {
+        heldInput_ = input_.empty() ? system_->defaultInput() : input_;
+    }
+    StateVector y_true = system_->output(time_, state_, heldInput_);
 
-    // Apply sensor models to get measured output
+    // Apply sensor models to get measured output. Actuator-dependent noise
+    // sees the held (physically applied) input on the matching channel.
     StateVector y_measured(y_true.size());
     for (size_t i = 0; i < y_true.size(); ++i) {
         if (i < sensors_.size()) {
-            y_measured[i] = sensors_[i].measure(y_true[i], time_);
+            double u_act = (i < heldInput_.size()) ? heldInput_[i] : 0.0;
+            y_measured[i] = sensors_[i].measure(y_true[i], time_, u_act);
         } else {
             y_measured[i] = y_true[i];
         }
     }
 
+    const bool adaptive = config_.adaptiveStep && integrator_ && integrator_->isAdaptive();
+    const double plannedDt = adaptive
+        ? std::min(adaptiveDt_ > 0.0 ? adaptiveDt_ : config_.dt, config_.dt)
+        : config_.dt;
+
     // Compute control input
+    StateVector u_command = input_.empty() ? system_->defaultInput() : input_;
     if (controller_) {
-        u_command = controller_->compute(time_, y_measured, reference_, config_.dt);
+        u_command = controller_->compute(time_, y_measured, reference_, plannedDt);
     }
 
     // Apply actuator models
     for (size_t i = 0; i < u_command.size(); ++i) {
         if (i < actuators_.size()) {
-            u_command[i] = actuators_[i].apply(u_command[i], config_.dt);
+            u_command[i] = actuators_[i].apply(u_command[i], plannedDt);
         }
     }
 
@@ -119,20 +134,34 @@ SimStepResult SimulationEngine::step() {
 
     // Integrate
     double dt = config_.dt;
-    if (config_.adaptiveStep && integrator_->isAdaptive()) {
-        double dtTry = dt;
+    if (adaptive) {
+        double dtTry = plannedDt;
+        // Never integrate past the configured horizon.
+        if (config_.totalTime > 0.0) {
+            dtTry = std::min(dtTry, config_.totalTime - time_);
+        }
+        if (dtTry <= 0.0) dtTry = config_.minStepSize;
+
+        bool stepped = false;
         for (int attempt = 0; attempt < 20; ++attempt) {
             auto result = integrator_->step(odefun, time_, state_, dtTry);
             if (result.accepted) {
                 state_ = result.state;
                 dt = result.dt_used;
-                // Suggest next step size
+                stepped = true;
+                // PI step-size update for the NEXT step: shrink/grow based on
+                // the embedded error estimate, bounded by [minStepSize, dt].
+                // The nominal dt remains the sampling interval for the
+                // controller/sensors; adaptivity only recovers toward it.
+                const double expo = (config_.method == IntegrationMethod::BogackiShampineRK23)
+                                     ? 1.0 / 3.0 : 0.2;
+                double factor = 5.0;
                 if (result.error_estimate > 0.0) {
-                    double safety = 0.9;
-                    double factor = safety * std::pow(1.0 / result.error_estimate, 0.2);
-                    factor = std::clamp(factor, 0.2, 5.0);
-                    // dtTry = std::clamp(dtTry * factor, config_.minStepSize, config_.maxStepSize); // Not used after break
+                    factor = 0.9 * std::pow(result.error_estimate, -expo);
                 }
+                factor = std::clamp(factor, 0.2, 5.0);
+                adaptiveDt_ = std::clamp(dtTry * factor,
+                                         config_.minStepSize, config_.dt);
                 break;
             }
             dtTry *= 0.5;
@@ -141,8 +170,18 @@ SimStepResult SimulationEngine::step() {
                 auto forced = integrator_->step(odefun, time_, state_, config_.minStepSize);
                 state_ = forced.state;
                 dt = config_.minStepSize;
+                adaptiveDt_ = config_.minStepSize;
+                stepped = true;
                 break;
             }
+        }
+        if (!stepped) {
+            // 20 rejections without reaching minStepSize: force a minimum step
+            // rather than silently advancing time without integrating.
+            auto forced = integrator_->step(odefun, time_, state_, config_.minStepSize);
+            state_ = forced.state;
+            dt = config_.minStepSize;
+            adaptiveDt_ = config_.minStepSize;
         }
     } else {
         const double max_step = config_.maxStepSize > 0.0
@@ -164,15 +203,21 @@ SimStepResult SimulationEngine::step() {
     }
 
     time_ += dt;
+    heldInput_ = u_total;
 
-    // Compute error
+    // Recorded output is evaluated at the end of the step with the applied
+    // input, so outputs[k] pairs causally with appliedInputs[k].
+    StateVector y_recorded = system_->output(time_, state_, u_total);
+
+    // Compute error (tracking error of the measurement the controller saw)
     double error = 0.0;
     for (size_t i = 0; i < std::min(y_measured.size(), reference_.size()); ++i) {
         error += (reference_[i] - y_measured[i]) * (reference_[i] - y_measured[i]);
     }
     error = std::sqrt(error);
 
-    return {time_, state_, y_true, u_command.empty() ? 0.0 : u_command[0], error};
+    return {time_, state_, y_recorded,
+            u_command.empty() ? 0.0 : u_command[0], error, dt, y_measured, u_total};
 }
 
 bool SimulationEngine::isFinished() const {
@@ -188,9 +233,11 @@ SimulationRecord SimulationEngine::run() {
         record.times.push_back(result.time);
         record.states.push_back(result.state);
         record.outputs.push_back(result.output);
+        record.measuredOutputs.push_back(result.measuredOutput);
         record.controlInputs.push_back({result.controlSignal});
+        record.appliedInputs.push_back(result.appliedInput);
         record.errors.push_back(result.error);
-        record.dtHistory.push_back(config_.dt);
+        record.dtHistory.push_back(result.dtUsed);
     }
 
     return record;
@@ -201,6 +248,8 @@ void SimulationEngine::reset() {
     initialized_ = false;
     state_.clear();
     input_.clear();
+    heldInput_.clear();
+    adaptiveDt_ = config_.dt;
     for (auto& s : sensors_) s.reset();
     for (auto& a : actuators_) a.reset();
 }

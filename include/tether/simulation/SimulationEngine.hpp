@@ -14,12 +14,14 @@ struct SimulationRecord {
     std::vector<StateVector> outputs;
     std::vector<StateVector> measuredOutputs;
     std::vector<StateVector> controlInputs;
+    /**Total plant input applied per step (post-actuator + external force). */
+    std::vector<StateVector> appliedInputs;
     std::vector<double> errors;
     std::vector<double> dtHistory;
 
     void clear() {
         times.clear(); states.clear(); outputs.clear();
-        measuredOutputs.clear(); controlInputs.clear();
+        measuredOutputs.clear(); controlInputs.clear(); appliedInputs.clear();
         errors.clear(); dtHistory.clear();
     }
 
@@ -214,6 +216,10 @@ private:
     bool initialized_ = false;
 
     ForceCallback externalForce_;
+    /**Input held during the previous integration interval (sampled-data semantics). */
+    StateVector heldInput_;
+    /**Next trial step size for adaptive stepping [s]; persists across step() calls. */
+    double adaptiveDt_ = 0.0;
 };
 
 } // namespace Simulation
