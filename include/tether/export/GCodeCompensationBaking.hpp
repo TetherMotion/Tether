@@ -57,6 +57,11 @@ struct PredictionMoveIn {
     /// preserved. Predictions need it for extruder-limit classification
     /// (extrude-only, wipe) and junction rules.
     double extrusionRatio = 0.0;
+    /// Absolute E displacement of the move in filament-mm. Needed
+    /// separately because extrude-only moves have zero Cartesian length
+    /// — their ratio is undefined but their E motion is real and
+    /// affects lookahead/junctions.
+    double extrusionDeltaMm = 0.0;
     /// True when the move has no X/Y displacement (extrude-only class).
     bool extrudeOnly = false;
     /// True for travel moves (no extrusion).

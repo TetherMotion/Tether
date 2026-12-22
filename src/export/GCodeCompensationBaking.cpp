@@ -162,6 +162,8 @@ CompensationBakingResult bakeCompensation(
             // is the robust classification source.
             const double rNom = nominal.nominalRatio(p);
             in.extrusionRatio = rNom;
+            in.extrusionDeltaMm = nominal.valueAt(p.sourceS1) -
+                                  nominal.valueAt(p.sourceS0);
             double dx = 0.0, dy = 0.0;
             if (p.begin.dim() > 0)
                 dx = p.end.unchecked(0) - p.begin.unchecked(0);
