@@ -862,8 +862,16 @@ public:
         //
         // Fix: embed each curve into the full Dim-dimensional axis space,
         // placing the active-axis components at their correct positions
-        // and filling the inactive axes with zeros.
-        if (curves.size() > 1) {
+        // and filling the inactive axes with the constant start-position
+        // value.
+        // NOTE: this embedding is required for single-piece paths too, not
+        // just multi-segment ones. Without it, a move with a stationary
+        // intermediate axis (e.g. an XYE print move with constant Z)
+        // produces a compressed-dimension curve whose components then land
+        // in the WRONG axis slots when the plan is evaluated in Dim space
+        // (extrusion would drive Z). The zero-fill in toVec() cannot know
+        // which axis each compressed component belongs to.
+        {
             std::size_t curveIdx = 0;
             for (size_t i = 0; i < segments.size() && curveIdx < curves.size(); ++i) {
                 const auto& seg = segments.at(i);

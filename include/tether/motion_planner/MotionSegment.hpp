@@ -439,7 +439,12 @@ struct MotionSegment {
                                 SourceReference sourceRef = {}) {
         auto seg = arcCW(start, end, center, feedrate, plane, std::move(sourceRef));
         seg.type = MotionSegmentType::ArcCCW;
-        seg.arcSweep = -seg.arcSweep;  // Reverse direction
+        // Recompute with the correct direction. (Negating the CW sweep does
+        // NOT yield the CCW sweep — the two are complementary angles, not
+        // sign-flips of each other: a 90° CW arc and the 90° CCW arc with
+        // the same endpoints have sweeps of -270° and +90°, and negating
+        // either one lands at the wrong endpoint.)
+        seg.computeArcParameters();
         return seg;
     }
 
@@ -640,6 +645,12 @@ private:
      * @brief Compute arc parameters (radius, sweep)
      */
     void computeArcParameters() {
+        // Idempotent: reset the active-axis bookkeeping this function
+        // maintains, so calling it twice (e.g. after a type change or from
+        // the radius overloads) does not double-count numActiveAxes.
+        activeAxes.fill(false);
+        numActiveAxes = 0;
+
         // Get indices based on plane
         size_t i1, i2;
         switch (arcPlane) {
@@ -665,6 +676,17 @@ private:
             if (arcSweep > 0) arcSweep -= 2.0 * MathConstants::PI;
         } else {
             if (arcSweep < 0) arcSweep += 2.0 * MathConstants::PI;
+        }
+
+        // Full circle: when start == end in the plane (and the radius is
+        // non-zero), the raw angular difference is zero — but by G-code
+        // convention this commands a full revolution, not a degenerate
+        // zero-length arc.
+        if (std::abs(arcSweep) <= MathConstants::EPSILON &&
+            arcRadius > MathConstants::EPSILON) {
+            arcSweep = (type == MotionSegmentType::ArcCW)
+                           ? -2.0 * MathConstants::PI
+                           :  2.0 * MathConstants::PI;
         }
         
         // Arc length = |sweep| * radius
