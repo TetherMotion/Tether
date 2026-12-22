@@ -691,6 +691,11 @@ create_module_test(motion_planner_blend "${MOTION_PLANNER_BLEND_SOURCES}" "${MOT
 create_module_test_timeout(motion_planner_integration "${MOTION_PLANNER_INTEGRATION_SOURCES}" "${MOTION_PLANNER_LIBS}" "" 300)
 # Analytical extrusion compensation on WSS arcs (needs tether_controls for LUT/rheology).
 create_module_test(motion_planner_analytical_extrusion "${MOTION_PLANNER_ANALYTICAL_EXTRUSION_SOURCES}" "${MOTION_PLANNER_ANALYTICAL_EXTRUSION_LIBS}" "")
+# Planner profiles tracked through simulated axis plants (issue #46):
+# realized v/a/j audited against per-axis kinematic limits.
+create_module_test(motion_planner_axis_sim
+    "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/test_PlannerAxisSimulation.cpp"
+    "${MOTION_PLANNER_LIBS};tether_simulation" "")
 
 # New geometry core (namespace tether::motion), Phase 1 of the motion-planner
 # rewrite. Same wiring as create_module_test, plus a TEST_PREFIX so that
