@@ -115,6 +115,28 @@ event journal) are open to observers; writes are not.
 - `gate` applies policy beyond role gating (interlocks, mode
   restrictions).
 
+## Simulated machine motion backend
+
+`SimulatedDispatcher` (in `include/tether/io/SimulatedMachineService.hpp`)
+defaults to teleport semantics: MOVE/JOG/STEP commands write
+`actualPosition = target` instantly. For loopback tests that need real
+axis dynamics — e.g. `TetherIOClient` → `Session` →
+`SimulatedMachineStack` — call
+
+```cpp
+dispatcher.enableAxisMotion(maxVelocity, maxAcceleration,
+                            followingErrorFaultCounts);
+```
+
+Once enabled, commands only write `targetPosition`/`targetVelocity`;
+the caller pumps `dispatcher.tickMotion(dtSec)` (e.g. on an IO tick)
+and the per-axis trapezoidal integrator advances
+`actualPosition`/`actualVelocity`/`followingError` in the fleet
+snapshots. A following error above the fault threshold raises a
+`0x8611` fault alarm and moves the drive to the CiA-402 Fault state;
+`stallAxis`/`clearAxisStall` model a mechanically stuck axis.
+End-to-end coverage lives in `tests/io/test_io_machine_loopback.cpp`.
+
 ## Wiring it over the wire
 
 Auth attaches at the transport/session boundary — Tether IO itself
