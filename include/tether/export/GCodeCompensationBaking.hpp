@@ -90,6 +90,21 @@ double trapezoidVelocityAtDistance(const PredictedMoveOut& move,
                                    double lengthMm, double xMm);
 
 /**
+ * @brief Time at distance @p xMm into a resolved trapezoid (seconds
+ *        relative to move start). Exact per-phase inversion. Exposed
+ *        for testing.
+ */
+double trapezoidTimeAtDistance(const PredictedMoveOut& move,
+                               double lengthMm, double xMm);
+
+/**
+ * @brief Distance covered at time @p tSec into a resolved trapezoid.
+ *        Exact per-phase integration. Exposed for testing.
+ */
+double trapezoidDistanceAtTime(const PredictedMoveOut& move,
+                               double tSec);
+
+/**
  * @brief Firmware-agnostic execution prediction interface.
  *
  * Implementations resolve a stream of moves the way the target
@@ -155,8 +170,12 @@ public:
 
 /**
  * @brief Linear pressure-advance reference law:
- *        comp = kPA · rNominal · v. Naturally zero at standstill, so
- *        continuity at retraction boundaries is automatic.
+ *        comp = kPA · rNominal · v for positive ratios. Naturally zero
+ *        at standstill, so continuity at retraction boundaries is
+ *        automatic. Negative-ratio moves (wipe-retraction) carry no
+ *        compensation — matching upstream `can_pressure_advance`
+ *        gating and the physics (pressure is released, not built,
+ *        during retraction).
  */
 class LinearPressureAdvanceLaw final : public ICompensationLaw {
 public:
@@ -166,6 +185,8 @@ public:
     }
     double compensationAt(double, double v, double rNominal) const override
     {
+        if (rNominal <= 0.0)
+            return 0.0;
         return kPa_ * rNominal * v;
     }
 
@@ -197,6 +218,14 @@ struct CompensationBakingOptions {
     /// extrusion (non-causal pre-extrusion). Never bleeds across
     /// retraction boundaries regardless.
     bool allowTravelBleed = false;
+    /// Time-domain triangular smoothing of the compensation signal
+    /// (seconds), matching upstream Klipper's pressure-advance
+    /// smooth-time semantics. Compensation is a time-domain phenomenon
+    /// exported through the position parametrization — without
+    /// smoothing, ratio gates (wipe transitions) create spatial
+    /// discontinuities that fragment segmentation and spike ratios
+    /// beyond machine validity. 0 disables (exact analytic tests only).
+    double smoothTimeSeconds = 0.04;
 };
 
 /** @brief Baking pass result. */

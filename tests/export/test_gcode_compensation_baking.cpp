@@ -120,6 +120,9 @@ CompensationBakingOptions defaultOptions()
     o.machineMaxAccelMmPerSec2 = 3000.0;
     o.extruderAccelLimitMmPerSec2 = 1000.0;
     o.maxIterations = 3;
+    // Exact analytic expectations in this suite require unsmoothed
+    // compensation; smoothing behavior is covered by a dedicated test.
+    o.smoothTimeSeconds = 0.0;
     return o;
 }
 
@@ -338,4 +341,119 @@ TEST(CompensationBaking, PredictionInvokedWithCaps) {
     ASSERT_FALSE(pred.capsSeen.empty());
     // First iteration always starts uncapped (machine accel).
     EXPECT_DOUBLE_EQ(pred.capsSeen.front(), 3000.0);
+}
+
+// ---- time-domain smoothing ----------------------------------------------
+
+TEST(CompensationBaking, SmoothingEliminatesSteps) {
+    // Print → wipe(-E) → print: the compensation gate transitions at
+    // region boundaries. The certifiable invariant is CHAINING
+    // consistency: adjacent pieces must connect continuously. Without
+    // smoothing the gate step appears as a boundary discontinuity
+    // (compensation applied/removed instantaneously — upstream solves
+    // the identical problem by triangular smooth-time convolution);
+    // with smoothing the demand is continuous and pieces chain.
+    const auto build = [] {
+        ExportProgram prog;
+        prog.auxChannelNames = {"E"};
+        const auto prim = [](double x0, double x1, double s0, double e0,
+                             double e1) {
+            ExportedPrimitive p;
+            p.kind = PrimitiveKind::Line;
+            p.role = MotionRole::Feed;
+            p.begin = v3(x0, 0);
+            p.end = v3(x1, 0, 0);
+            p.sourceS0 = s0;
+            p.sourceS1 = s0 + (x1 - x0);
+            p.feedMmPerMin = 4200;
+            p.auxBegin = {e0};
+            p.auxEnd = {e1};
+            return p;
+        };
+        prog.primitives.push_back(prim(0, 8, 0, 0.0, 0.36));
+        prog.primitives.push_back(prim(8, 11, 8, 0.36, -0.84));
+        prog.primitives.push_back(prim(11, 19, 11, -0.84, -0.48));
+        return prog;
+    };
+    const auto worstChainGap = [](const ExportProgram& prog) {
+        double worst = 0.0;
+        for (std::size_t i = 1; i < prog.primitives.size(); ++i) {
+            const auto& a = prog.primitives[i - 1];
+            const auto& b = prog.primitives[i];
+            if (a.auxEnd.empty() || b.auxBegin.empty())
+                continue;
+            if (std::abs(a.sourceS1 - b.sourceS0) > 1e-9)
+                continue;
+            worst = std::max(worst, std::abs(a.auxEnd[0] - b.auxBegin[0]));
+        }
+        return worst;
+    };
+    double gapUnsmoothed = 0.0, gapSmoothed = 0.0;
+    {
+        ExportProgram prog = build();
+        ConstantVelocityPrediction pred;
+        LinearPressureAdvanceLaw law(0.05);
+        CompensationBakingOptions o = defaultOptions();
+        o.extruderAccelLimitMmPerSec2 = 1e9;
+        bakeCompensation(prog, pred, law, o);
+        gapUnsmoothed = worstChainGap(prog);
+    }
+    {
+        ExportProgram prog = build();
+        ConstantVelocityPrediction pred;
+        LinearPressureAdvanceLaw law(0.05);
+        CompensationBakingOptions o = defaultOptions();
+        o.extruderAccelLimitMmPerSec2 = 1e9;
+        o.smoothTimeSeconds = 0.04; // upstream default
+        bakeCompensation(prog, pred, law, o);
+        gapSmoothed = worstChainGap(prog);
+    }
+    // Unsmoothed: the full comp magnitude appears as a step.
+    EXPECT_GT(gapUnsmoothed, 0.1);
+    // Smoothed: chaining continuous within certifiable tolerance.
+    EXPECT_LT(gapSmoothed, 0.02);
+}
+
+TEST(CompensationBaking, RetractionJumpNotAbsorbed) {
+    // Frame-aware evaluation: a deretration discontinuity between a
+    // travel piece and the following print piece is carried by the aux
+    // event — never absorbed into adjacent segments. Regression for the
+    // ratio-6 spike mechanism found in the wipe corpus.
+    ExportProgram prog;
+    prog.auxChannelNames = {"E"};
+    const auto prim = [](double x0, double x1, double s0, double e0,
+                         double e1, double feed, bool travel) {
+        ExportedPrimitive p;
+        p.kind = PrimitiveKind::Line;
+        p.role = travel ? MotionRole::Rapid : MotionRole::Feed;
+        p.begin = v3(x0, 0);
+        p.end = v3(x1, 0, 0);
+        p.sourceS0 = s0;
+        p.sourceS1 = s0 + (x1 - x0);
+        p.feedMmPerMin = feed;
+        p.auxBegin = {e0};
+        p.auxEnd = {e1};
+        return p;
+    };
+    // print 8mm, then long travel, then print — deretract +1.5 sits at
+    // the second print start as an aux event (outside the primitives).
+    prog.primitives.push_back(prim(0, 8, 0, 0.0, 0.36, 4200, false));
+    prog.primitives.push_back(prim(8, 32, 8, 0.36, 0.36, 12000, true));
+    prog.primitives.push_back(prim(32, 40, 32, 0.36 + 1.5,
+                                   0.36 + 1.5 + 0.36, 4200, false));
+    ConstantVelocityPrediction pred;
+    LinearPressureAdvanceLaw law(0.05);
+    CompensationBakingOptions o = defaultOptions();
+    o.extruderAccelLimitMmPerSec2 = 1e9;
+    o.smoothTimeSeconds = 0.04;
+    auto res = bakeCompensation(prog, pred, law, o);
+    EXPECT_TRUE(res.error.message.empty());
+    // no segment may absorb the jump: worst ratio bounded by comp slope
+    for (const auto& p : prog.primitives) {
+        if (p.lengthMm() < 1e-9)
+            continue;
+        const double r =
+            std::abs(p.auxEnd[0] - p.auxBegin[0]) / p.lengthMm();
+        EXPECT_LT(r, 0.5) << "ratio spike at s=" << p.sourceS0;
+    }
 }

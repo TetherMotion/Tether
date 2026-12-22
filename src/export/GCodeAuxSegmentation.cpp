@@ -35,7 +35,7 @@ PlaneAxes planeAxes(ExportArcPlane plane)
 
 AuxDeviationMeasure measureAuxDeviation(
     const ExportedPrimitive& primitive,
-    const std::function<double(double)>& trueEofS,
+    const AuxDemandOracle& trueEofS,
     int sampleCount)
 {
     AuxDeviationMeasure result;
@@ -43,13 +43,13 @@ AuxDeviationMeasure measureAuxDeviation(
     const double s1 = primitive.sourceS1;
     if (!(s1 > s0) || sampleCount < 2)
         return result;
-    const double e0 = trueEofS(s0);
-    const double e1 = trueEofS(s1);
+    const double e0 = trueEofS(s0, primitive);
+    const double e1 = trueEofS(s1, primitive);
     for (int k = 1; k < sampleCount; ++k) {
         const double lambda = static_cast<double>(k) / sampleCount;
         const double s = s0 + lambda * (s1 - s0);
         const double linear = e0 + lambda * (e1 - e0);
-        const double dev = std::abs(trueEofS(s) - linear);
+        const double dev = std::abs(trueEofS(s, primitive) - linear);
         if (dev > result.deviationMm) {
             result.deviationMm = dev;
             result.witnessS = s;
@@ -109,7 +109,7 @@ std::pair<ExportedPrimitive, ExportedPrimitive> splitPrimitiveAt(
 
 AuxSegmentationResult segmentAuxChannel(
     ExportProgram& program,
-    const std::function<double(double)>& trueEofS,
+    const AuxDemandOracle& trueEofS,
     const AuxSegmentationOptions& options)
 {
     AuxSegmentationResult result;
@@ -190,7 +190,7 @@ AuxSegmentationResult segmentAuxChannel(
             // clamping only affects near-boundary witnesses.
             const double splitS =
                 std::clamp(measure.witnessS, loS, hiS);
-            const double eSplit = trueEofS(splitS);
+            const double eSplit = trueEofS(splitS, cur);
             auto halves = splitPrimitiveAt(cur, splitS, eSplit);
             // Push second first so the first half is processed first.
             work.push_back({std::move(halves.second), depth + 1});

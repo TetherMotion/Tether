@@ -76,10 +76,32 @@ struct AuxDeviationMeasure {
     double deviationMm = 0.0;
     double witnessS = 0.0;
 };
+/// Oracle signature: demand at source position s, evaluated in the
+/// frame of the given piece. Piece-aware evaluation matters at
+/// retraction discontinuities: absolute aux coordinates jump there
+/// (the jump is carried by the zero-length aux event), so endpoint
+/// evaluations must use the piece's own frame — deviation measurement
+/// is shift-invariant within a piece, but cross-frame endpoint mixing
+/// is not.
+using AuxDemandOracle =
+    std::function<double(double, const ExportedPrimitive&)>;
+
 AuxDeviationMeasure measureAuxDeviation(
     const ExportedPrimitive& primitive,
-    const std::function<double(double)>& trueEofS,
+    const AuxDemandOracle& trueEofS,
     int sampleCount);
+
+/// Convenience overload for piece-independent demand functions.
+inline AuxDeviationMeasure measureAuxDeviation(
+    const ExportedPrimitive& primitive,
+    const std::function<double(double)>& trueEofS,
+    int sampleCount)
+{
+    return measureAuxDeviation(
+        primitive,
+        [&](double s, const ExportedPrimitive&) { return trueEofS(s); },
+        sampleCount);
+}
 
 /**
  * @brief Split a primitive at source position @p sSplit. Lines split
@@ -103,7 +125,20 @@ std::pair<ExportedPrimitive, ExportedPrimitive> splitPrimitiveAt(
  */
 AuxSegmentationResult segmentAuxChannel(
     ExportProgram& program,
-    const std::function<double(double)>& trueEofS,
+    const AuxDemandOracle& trueEofS,
     const AuxSegmentationOptions& options);
+
+/// Convenience overload for piece-independent demand functions
+/// (synthetic tests, streams without retraction discontinuities).
+inline AuxSegmentationResult segmentAuxChannel(
+    ExportProgram& program,
+    const std::function<double(double)>& trueEofS,
+    const AuxSegmentationOptions& options)
+{
+    return segmentAuxChannel(
+        program,
+        [&](double s, const ExportedPrimitive&) { return trueEofS(s); },
+        options);
+}
 
 } // namespace GCodeExport
