@@ -150,6 +150,8 @@ CompensationBakingResult bakeCompensation(
         for (std::size_t i = 0; i < program.primitives.size(); ++i) {
             const ExportedPrimitive& p = program.primitives[i];
             PredictionMoveIn in;
+            in.begin = p.begin;
+            in.end = p.end;
             in.lengthMm = p.lengthMm();
             in.feedrateMmPerS = p.feedMmPerMin / 60.0;
             in.accelCapMmPerSec2 =

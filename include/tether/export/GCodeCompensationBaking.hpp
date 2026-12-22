@@ -40,6 +40,11 @@ namespace GCodeExport {
 
 /** @brief One move to predict, in export order. */
 struct PredictionMoveIn {
+    /// Absolute begin/end positions — junction velocities depend on the
+    /// direction change between consecutive moves, so exact prediction
+    /// needs the geometry, not just lengths.
+    tether::motion::RVec begin;
+    tether::motion::RVec end;
     /// Distance of the move in mm (Cartesian, matching the primitive).
     double lengthMm = 0.0;
     /// Requested feedrate in mm/s (post velocity-cap).
