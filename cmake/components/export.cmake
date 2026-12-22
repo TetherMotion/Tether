@@ -17,6 +17,7 @@ set(TETHER_EXPORT_SOURCES
     ${TETHER_ROOT}/src/export/GCodeKlipperCompliance.cpp
     ${TETHER_ROOT}/src/export/GCodePaNeutralization.cpp
     ${TETHER_ROOT}/src/export/GCodeAuxSegmentation.cpp
+    ${TETHER_ROOT}/src/export/GCodeCompensationBaking.cpp
     ${TETHER_ROOT}/src/export/MotionIRCompiler.cpp
     ${TETHER_ROOT}/src/export/MotionIRCodec.cpp
 )
