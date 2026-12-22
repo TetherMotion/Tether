@@ -695,7 +695,7 @@ create_module_test(motion_planner_analytical_extrusion "${MOTION_PLANNER_ANALYTI
 # Planner profiles tracked through simulated axis plants (issue #46):
 # realized v/a/j audited against per-axis kinematic limits.
 create_module_test(motion_planner_axis_sim
-    "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/test_PlannerAxisSimulation.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/test_PlannerAxisSimulation.cpp;${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/test_CornerVelocityPlantAudit.cpp"
     "${MOTION_PLANNER_LIBS};tether_simulation" "")
 
 # New geometry core (namespace tether::motion), Phase 1 of the motion-planner
