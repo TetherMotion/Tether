@@ -12,24 +12,24 @@ namespace {
 
 // ===== AllSystems Factory Tests =====
 
-TEST(AllSystemsFactory, SystemCountIs70) {
-    EXPECT_EQ(Simulation::systemCount(), 70);
+TEST(AllSystemsFactory, SystemCountIs71) {
+    EXPECT_EQ(Simulation::systemCount(), 71);
 }
 
-TEST(AllSystemsFactory, ListSystemsReturns70) {
+TEST(AllSystemsFactory, ListSystemsReturns71) {
     auto systems = Simulation::listSystems();
-    EXPECT_EQ(systems.size(), 70u);
+    EXPECT_EQ(systems.size(), 71u);
 }
 
 TEST(AllSystemsFactory, ListSystemsHasUniqueIds) {
     auto systems = Simulation::listSystems();
     std::set<int> ids;
     for (auto& [id, name] : systems) ids.insert(id);
-    EXPECT_EQ(ids.size(), 70u);
+    EXPECT_EQ(ids.size(), 71u);
 }
 
 TEST(AllSystemsFactory, CreateSystemValidIds) {
-    for (int id = 1; id <= 70; ++id) {
+    for (int id = 1; id <= 71; ++id) {
         auto sys = Simulation::createSystem(id);
         ASSERT_NE(sys, nullptr) << "createSystem(" << id << ") returned null";
         EXPECT_EQ(sys->systemId(), id);
@@ -39,12 +39,12 @@ TEST(AllSystemsFactory, CreateSystemValidIds) {
 TEST(AllSystemsFactory, CreateSystemInvalidIds) {
     EXPECT_EQ(Simulation::createSystem(0), nullptr);
     EXPECT_EQ(Simulation::createSystem(-1), nullptr);
-    EXPECT_EQ(Simulation::createSystem(71), nullptr);
+    EXPECT_EQ(Simulation::createSystem(72), nullptr);
     EXPECT_EQ(Simulation::createSystem(999), nullptr);
 }
 
 TEST(AllSystemsFactory, AllSystemsHaveNames) {
-    for (int id = 1; id <= 70; ++id) {
+    for (int id = 1; id <= 71; ++id) {
         auto sys = Simulation::createSystem(id);
         ASSERT_NE(sys, nullptr);
         EXPECT_NE(std::string(sys->name()), "");

@@ -31,3 +31,4 @@
 #include "mechanical/QuarterCarSuspension.hpp"
 #include "mechanical/HalfCarSuspension.hpp"
 #include "mechanical/VibrationIsolationPlatform.hpp"
+#include "mechanical/ExtruderMeltZone.hpp"

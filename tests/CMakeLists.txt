@@ -196,6 +196,7 @@ set(CONTROL_EXTRUSION_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/control/test_deconvolution_controllers.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/control/test_pressure_advance_calibrator.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/control/test_flow_rate_analyzer.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/control/test_extruder_meltzone_pa.cpp"
 )
 set(CONTROL_COMPOSITE_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/control/CompositeControllersTests.cpp"
@@ -550,7 +551,7 @@ set(TETHER_FULL_TEST_LIBS
 )
 
 create_module_test(control_core "${CONTROL_CORE_SOURCES}" "${CONTROL_TEST_LIBS}" "")
-create_module_test(control_extrusion "${CONTROL_EXTRUSION_SOURCES}" "${CONTROL_TEST_LIBS}" "")
+create_module_test(control_extrusion "${CONTROL_EXTRUSION_SOURCES}" "${CONTROL_TEST_LIBS};tether_identification" "")
 create_module_test(control_composite "${CONTROL_COMPOSITE_SOURCES}" "${CONTROL_TEST_LIBS}" "")
 create_module_test(control_robust "${CONTROL_ROBUST_SOURCES}" "${CONTROL_TEST_LIBS}" "")
 create_module_test(control_qft "${CONTROL_QFT_SOURCES}" "${CONTROL_TEST_LIBS}" "")
