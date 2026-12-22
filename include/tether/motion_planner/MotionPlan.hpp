@@ -656,8 +656,11 @@ private:
         // Compute velocity vector
         state.velocity = pathEval.tangent * state.pathVelocity;
 
-        // Get curvature
-        state.curvature = path_.curvatureAtArcLength(state.arcLength);
+        // Get curvature. The evaluation above already computed it
+        // analytically from the same inversion — re-querying it through
+        // curvatureAtArcLength() would repeat the arc-length inversion,
+        // which is the dominant cost of this function.
+        state.curvature = pathEval.curvature;
 
         // Get acceleration and jerk directly from the profile.
         state.pathAcceleration = profile_->accelerationAt(state.arcLength) * currentFeedOverride_;
@@ -674,7 +677,10 @@ private:
         // Centripetal acceleration: a_cent = v² · κ
         T v = std::abs(state.pathVelocity);
         T centripetalMag = v * v * state.curvature;
-        Point normal = computeNormal(pathEval.tangent, state.arcLength);
+        // Use the analytic normal from the path evaluation (exact curvature
+        // direction) instead of finite-differencing the tangent — the FD
+        // version cost two additional arc-length inversions per sample.
+        Point normal = pathEval.normal;
         Point centripetalAccel = normal * centripetalMag;
 
         state.acceleration = tangentialAccel + centripetalAccel;

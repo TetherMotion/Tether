@@ -471,7 +471,48 @@ double NurbsCurve::quadratureRecursive(double a, double b, double tol,
 
 double NurbsCurve::quadrature(double a, double b, double tol) const {
     ++arcLengthComputations_;
-    return quadratureRecursive(a, b, tol, 0);
+    if (!(b > a)) return 0.0;
+
+    // Split the integration at distinct interior knot values. The speed
+    // integrand is analytic within each knot span but only piecewise
+    // smooth across full-multiplicity internal knots (the standard
+    // piecewise-circular / clamped constructions). A single adaptive pass
+    // straddling such a kink forces the recursion to resolve it down to
+    // the tolerance — depth ~30+ of cascading tiny intervals around every
+    // internal knot — which made multi-span curves (arcs with sweep over
+    // 120 deg span several pieces) disproportionately expensive. Within
+    // one span the 8-point Gauss rule converges in one or two levels.
+    double points[64];
+    std::size_t nPts = 0;
+    points[nPts++] = a;
+    double lastKnot = a;
+    for (double k : knots_) {
+        if (k > a + 1e-14 && k < b - 1e-14 && k > lastKnot + 1e-14) {
+            if (nPts < 62) {
+                points[nPts++] = k;
+                lastKnot = k;
+            }
+        }
+    }
+    points[nPts++] = b;
+
+    if (nPts == 2) {
+        return quadratureRecursive(a, b, tol, 0);
+    }
+
+    // Distribute the tolerance uniformly over the pieces so the total
+    // error stays bounded by tol. (Length-proportional distribution was
+    // tried and rejected: for the tiny tail pieces produced by incremental
+    // integration it shrinks the tolerance below what the error estimator
+    // can resolve, forcing the recursion to its depth cap on every call.)
+    const std::size_t nPieces = nPts - 1;
+    const double pieceTol = tol / static_cast<double>(nPieces);
+    double result = 0.0;
+    for (std::size_t i = 0; i + 1 < nPts; ++i) {
+        if (points[i + 1] - points[i] <= 0.0) continue;
+        result += quadratureRecursive(points[i], points[i + 1], pieceTol, 0);
+    }
+    return result;
 }
 
 double NurbsCurve::length() const {
@@ -485,7 +526,7 @@ double NurbsCurve::length() const {
         for (std::size_t i = 1; i < controlPoints_.size(); ++i) {
             scale += controlPoints_[i].distanceTo(controlPoints_[i - 1]);
         }
-        const double tol = 1e-11 * std::max(scale, 1.0);
+        const double tol = 1e-9 * std::max(scale, 1.0);
         result = quadrature(knotMin(), knotMax(), tol);
     }
     cachedLength_ = result;
@@ -502,11 +543,33 @@ double NurbsCurve::arcLengthTo(double u) const {
     for (std::size_t i = 1; i < controlPoints_.size(); ++i) {
         scale += controlPoints_[i].distanceTo(controlPoints_[i - 1]);
     }
-    const double tol = 1e-11 * std::max(scale, 1.0);
-    return quadrature(knotMin(), u, tol);
+    const double tol = 1e-9 * std::max(scale, 1.0);
+
+    // Incremental integration: when the query advances past the cached
+    // integration frontier (the common case for time-ordered motion
+    // sampling), integrate only [intCacheU_, u] and add. Error accumulation
+    // is bounded by tol per increment — negligible at this relative scale.
+    if (intCacheValid_ && u >= intCacheU_) {
+        const double result =
+            intCacheS_ + (u > intCacheU_ ? quadrature(intCacheU_, u, tol) : 0.0);
+        intCacheU_ = u;
+        intCacheS_ = result;
+        return result;
+    }
+
+    const double result = quadrature(knotMin(), u, tol);
+    intCacheU_ = u;
+    intCacheS_ = result;
+    intCacheValid_ = true;
+    return result;
 }
 
 double NurbsCurve::invertLength(double s) const {
+    // Exact-match memo: one motion-state evaluation queries the same arc
+    // length repeatedly (position, curvature, source reference, ...).
+    if (lastInvValid_ && s == lastInvS_) {
+        return lastInvU_;
+    }
     const double L = length();
     if (!(L > 0.0)) {
         throw std::domain_error("NurbsCurve::invertLength: zero-length curve");
@@ -526,24 +589,35 @@ double NurbsCurve::invertLength(double s) const {
     double a = knotMin();
     double b = knotMax();
     double u = a + (b - a) * (s / L);
+    // Warm start from the previous inversion: time-sampled motion
+    // evaluation queries s in nearly monotone order, so the last result is
+    // typically within one Newton step of the answer.
+    if (lastInvValid_ && lastInvU_ > a && lastInvU_ < b) {
+        u = lastInvU_;
+    }
 
+    double result = 0.0;
     for (int iter = 0; iter < 60; ++iter) {
         const double f = arcLengthTo(u) - s;
-        if (std::abs(f) <= tolS) return u;
+        if (std::abs(f) <= tolS) { result = u; break; }
         if (f > 0.0) {
             b = u;
         } else {
             a = u;
         }
-        if (b - a <= tolU) return 0.5 * (a + b);
+        if (b - a <= tolU) { result = 0.5 * (a + b); break; }
 
         const double sp = speed(u);
         double un = u;
         if (sp > 0.0) un = u - f / sp; // Newton step
         if (!(un > a && un < b)) un = 0.5 * (a + b); // stay in bracket
         u = un;
+        result = u; // best effort if the iteration budget runs out
     }
-    return 0.5 * (a + b); // converged bracket (best effort)
+    lastInvU_ = result;
+    lastInvS_ = s;
+    lastInvValid_ = true;
+    return result;
 }
 
 double NurbsCurve::polylineArcLengthTo(double u) const {

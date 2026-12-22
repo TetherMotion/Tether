@@ -247,6 +247,21 @@ private:
     // Lazy arc-length cache (mutable; not thread-safe by design).
     mutable double cachedLength_ = -1.0; // < 0 means "not computed"
     mutable std::size_t arcLengthComputations_ = 0;
+
+    // Incremental integration cache for arcLengthTo(). Motion evaluation
+    // samples arc-length positions in (nearly) monotone order, so instead of
+    // re-integrating from the domain start for every query — which makes
+    // time-sampled evaluation quadratic in arc length — we integrate only
+    // the missing tail when the query advances past the previous one.
+    mutable double intCacheU_ = 0.0;
+    mutable double intCacheS_ = 0.0;
+    mutable bool intCacheValid_ = false;
+
+    // Warm-start cache for invertLength(): the previous inverse is an
+    // excellent Newton seed when queries arrive in monotone order.
+    mutable double lastInvU_ = 0.0;
+    mutable double lastInvS_ = -1.0;
+    mutable bool lastInvValid_ = false;
 };
 
 } // namespace tether::motion
