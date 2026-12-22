@@ -858,6 +858,7 @@ create_module_test(livetune_identification "${LIVETUNE_IDENTIFICATION_SOURCES}" 
 if(TARGET tether_servo)
     set(SERVO_SOURCES
         "${CMAKE_CURRENT_SOURCE_DIR}/servo/test_servo_executor.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/servo/test_cascaded_emulator_rig.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/servo/test_servo_runstore.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/servo/test_servo_soak.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/io/test_io_servo_service.cpp"

@@ -183,3 +183,26 @@ Analysis/Compare UI.
   (Playwright — needs `web_dashboard_example` built; see TetherWebUI
   README). Servo e2e: `npx playwright test e2e/servo.spec.ts`.
 - Wire protocol: `docs/IOProtocolServoTest.md`.
+
+## Drive-in-the-loop rig: `CascadedEmulatorRig`
+
+`servo::CascadedEmulatorRig` (`include/tether/servo/CascadedEmulatorRig.hpp`)
+implements `IServoRig` over `CascadedServoDriveEmulator` +
+`SingleAxisRotationalPlant` — a much higher-fidelity drive model than
+`SimRig`'s PD loop: 16 kHz torque loop with pipeline delay, 4 kHz
+P-PI/PI-P cascade, encoder quantization/noise, command quantization,
+velocity feedforward, torque saturation flags. Cyclic calls advance the
+simulation to an injected clock (manual clock in tests, steady_clock in
+production), so it drops into `TestExecutor` unchanged — see
+`tests/servo/test_cascaded_emulator_rig.cpp`.
+
+Coverage gaps vs. a real CiA 402 drive (documented, not blocking):
+- No CiA 402 state machine / statusword / fault bits — `faulted` is
+  always false; use `drive(axis)->txPdo()` (`internalLimitActive`,
+  `followingError`) for fault-injection assertions.
+- CSP only (`writeSetpointCSP`); profile-position/velocity/touch and
+  CST/CSV modes are not mapped — the emulator itself only models
+  Position/Torque `ServoDriveOperationMode`s.
+- No PDO loss/jitter — `applyRxPdo` is instant command-hold; pair with
+  `CyclicFrameLink` manually if packet impairment is needed.
+- Torque limit is applied at the next CSP write, not via 0x6072 SDO.
