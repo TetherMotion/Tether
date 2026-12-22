@@ -427,6 +427,29 @@ testing — see `ServoDriveOperationMode`, `ServoDriveCommand`,
 `ServoDriveFeedback`. `networks/CyclicFrameLink.hpp` models cyclic
 frame transport timing.
 
+### CyclicFrameLink impairment vs. EtherCAT/FSoE supervision
+
+`tests/ethercat/test_cyclic_link_supervision.cpp` exercises the link's
+seeded jitter/drop model against the real supervision stack:
+
+- **Determinism**: same `seed` reproduces identical drop/jitter streams.
+- **Telemetry contract**: fixed transport delay shifts phase but keeps
+  the receiver update interval stationary (invisible to
+  `receiverOutputTelemetry`); jitter makes the interval wander; loss
+  grows `updateAgeSec`/`ageSec` and stalls/jumps the sequence number.
+- **Supervisor**: sustained feedback starvation (mapped to the AL-status
+  event the stack raises on WKC/sync loss) drives
+  `SlaveSupervisor::handleStatusEvent` through suspend → recover →
+  resume; a healthy link triggers nothing.
+- **FSoE**: the master↔slave CRC chain is *lock-step bidirectional* —
+  each direction's frame CRC inherits the other direction's last CRC0,
+  so frame delivery must stay in exchange order. Timestamp jitter is
+  harmless; master→slave frame loss diverges the slave RX chain
+  permanently unless `FSoESlaveConfig::crcResyncEnabled` is set, in
+  which case `resyncSolveSeed` recovers on the next frame (verified:
+  3-frame burst → 80/80 accepted). Slave→master loss has no master-side
+  resync — the connection fails safe by design.
+
 ## See also
 
 - `docs/simulation/` — per-domain plant catalogs with equations

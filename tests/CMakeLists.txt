@@ -1593,6 +1593,35 @@ target_compile_definitions(tether_ethercat_supervisor_tests PRIVATE
 
 gtest_discover_tests(tether_ethercat_supervisor_tests PROPERTIES DISCOVERY_TIMEOUT ${TETHER_TEST_DISCOVERY_TIMEOUT} TIMEOUT ${TETHER_TEST_TIMEOUT_30})
 
+# CyclicFrameLink impairment vs. supervisor/recovery/FSoE resync (issue #51)
+tether_add_test_executable(tether_cyclic_link_supervision_tests
+    ethercat/test_cyclic_link_supervision.cpp
+)
+
+target_include_directories(tether_cyclic_link_supervision_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include/tether
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/ethercat
+)
+
+target_link_libraries(tether_cyclic_link_supervision_tests
+    tether_ethercat_common
+    tether_ethercat_master
+    tether_fsoe
+    tether_simulation
+    GTest::gtest_main
+    GTest::gmock
+)
+
+target_compile_definitions(tether_cyclic_link_supervision_tests PRIVATE
+    TETHER_COMPILE_MASTER=1
+    TETHER_ENABLE_ETHERCAT=1
+)
+
+gtest_discover_tests(tether_cyclic_link_supervision_tests PROPERTIES DISCOVERY_TIMEOUT ${TETHER_TEST_DISCOVERY_TIMEOUT} TIMEOUT ${TETHER_TEST_TIMEOUT_60})
+
 tether_add_test_executable(tether_model_identification_tests
     identification/test_ModelIdentification.cpp
 )
