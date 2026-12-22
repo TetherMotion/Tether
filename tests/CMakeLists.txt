@@ -358,6 +358,7 @@ set(MOTION_PLANNER_INTEGRATION_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/OutsideCircleBlendTest.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/PlannerScenarioIntegrationTests.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/CoupledFeedforwardConstraintTests.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/MotionExecutorTests.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/test_gcode_ir_compiler.cpp"
 )
 # Analytical extrusion compensation tests (linear PressureAdvance, power-law PressureAdvance, Cross-WLF PressureAdvance,
