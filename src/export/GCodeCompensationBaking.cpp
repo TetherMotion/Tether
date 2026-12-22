@@ -235,7 +235,9 @@ CompensationBakingResult bakeCompensation(
                              options.machineMaxAccelMmPerSec2);
     std::vector<double> prevCaps;
 
-    AuxSegmentationOptions segOptions; // defaults — documented knobs
+    AuxSegmentationOptions segOptions;
+    segOptions.auxToleranceMm = options.auxToleranceMm;
+    segOptions.minSegmentLengthMm = options.minSegmentLengthMm;
 
     for (std::size_t iter = 0; iter < options.maxIterations; ++iter) {
         // ---- 1. build prediction input from current state -----------
@@ -506,6 +508,8 @@ CompensationBakingResult bakeCompensation(
         // Peak assignment after segmentation: interior sample
         // evaluations during deviation measurement count too.
         result.peakCompensationMm = peak;
+        result.worstFinalDeviationMm = seg.worstFinalDeviationMm;
+        result.deviationToleranceMm = segOptions.auxToleranceMm;
 
         // ---- 5. caps from baked ratios -------------------------------
         std::vector<double> newCaps(program.primitives.size(),

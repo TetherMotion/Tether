@@ -226,6 +226,11 @@ struct CompensationBakingOptions {
     /// discontinuities that fragment segmentation and spike ratios
     /// beyond machine validity. 0 disables (exact analytic tests only).
     double smoothTimeSeconds = 0.04;
+    /// Aux-channel segmentation regularization (#56): certified
+    /// piecewise-linear deviation tolerance and the minimum segment
+    /// length floor (the fidelity/cost trade-off knob).
+    double auxToleranceMm = 0.005;
+    double minSegmentLengthMm = 0.25;
 };
 
 /** @brief Baking pass result. */
@@ -239,6 +244,13 @@ struct CompensationBakingResult {
     std::vector<double> finalAccelCapsMmPerSec2;
     /// Peak |compensation| magnitude applied (diagnostic).
     double peakCompensationMm = 0.0;
+    /// Compensation-fidelity certificate from the final aux-channel
+    /// segmentation pass (#56): worst piecewise-linear deviation of the
+    /// baked E channel vs the exact demand curve, and the tolerance it
+    /// was certified against. The baked artifact deviates from intended
+    /// compensation demand by at most worstFinalDeviationMm everywhere.
+    double worstFinalDeviationMm = 0.0;
+    double deviationToleranceMm = 0.0;
 };
 
 /**
