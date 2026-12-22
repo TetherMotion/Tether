@@ -197,6 +197,7 @@ set(CONTROL_EXTRUSION_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/control/test_pressure_advance_calibrator.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/control/test_flow_rate_analyzer.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/control/test_extruder_meltzone_pa.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/control/test_lpv_deconvolution_plant.cpp"
 )
 set(CONTROL_COMPOSITE_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/control/CompositeControllersTests.cpp"

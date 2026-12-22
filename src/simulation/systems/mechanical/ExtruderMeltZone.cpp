@@ -30,6 +30,11 @@ double ExtruderMeltZone::filamentAreaMm2() const {
 }
 
 double ExtruderMeltZone::nozzleOutflow(double pressurePa) const {
+    return nozzleOutflow(pressurePa, getParameter("nominalMeltTempC"));
+}
+
+double ExtruderMeltZone::nozzleOutflow(double pressurePa,
+                                       double) const {
     if (pressurePa <= 0.0) return 0.0;
     const double n = std::max(0.05, getParameter("flowIndex"));
     const double kq = getParameter("nozzleConductance");
@@ -58,7 +63,7 @@ Simulation::StateVector ExtruderMeltZone::dynamics(
     const double heater = input.size() > 1 ? std::clamp(input[1], 0.0, 1.0) : 0.0;
 
     const double qIn = vE * filamentAreaMm2();
-    const double qOut = nozzleOutflow(p);
+    const double qOut = nozzleOutflow(p, t);
     double dp = (qIn - qOut) / getParameter("meltComplianceMm3PerPa");
     // Pressure is a one-sided state: it cannot go below zero (the nozzle
     // cannot suck melt back). Retraction (v_e < 0) simply vents pressure.
@@ -77,7 +82,7 @@ Simulation::StateVector ExtruderMeltZone::dynamics(
 Simulation::StateVector ExtruderMeltZone::output(
     double, const StateVector& state, const StateVector&) const {
     const double p = state[0];
-    return {p / 1.0e6, nozzleOutflow(p), state[1]};
+    return {p / 1.0e6, nozzleOutflow(p, state[1]), state[1]};
 }
 
 Simulation::StateVector ExtruderMeltZone::defaultInitialState() const {

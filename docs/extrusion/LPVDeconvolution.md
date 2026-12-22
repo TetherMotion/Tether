@@ -425,3 +425,73 @@ ensures invertibility even when `M` is not square.
 | `include/tether/control/extrusion/StateSpaceLPVInputEstimator.hpp` | State-space LPV header |
 | `src/control/extrusion/StateSpaceLPVInputEstimator.cpp` | State-space LPV implementation |
 | `tests/control/test_deconvolution_controllers.cpp` | Unit tests for all four deconvolvers |
+
+---
+
+## Closed-loop validation against simulated melt-zone plants
+
+`tests/control/test_lpv_deconvolution_plant.cpp` (issue #50) closes the
+loop end-to-end: G-code → NURBS path → Pareto WSS → `ExtrusionTrajectory`
+(per-segment E ratios) → demanded flow `q_dem(t)` → LPV deconvolver →
+filament-velocity command → `ExtruderMeltZone` plant
+(`SimulationEngine`, RK4, dt = 1 ms) → measured `Q_out` vs `q_dem`.
+
+Plants exercised:
+
+- **Newtonian** — `ExtruderMeltZone` preset 0 (`Q_out = K_q·P`).
+- **Power-law** — preset 1 (`Q_out = K_q·P_ref·(P/P_ref)^{1/n}`, n = 0.4).
+- **Cross-WLF** — test subclass overriding the new virtual
+  `ExtruderMeltZone::nozzleOutflow(P, T)` with
+  `CrossWlfRheology::flowFromPressure`. The raw inversion (~6 ms/eval)
+  is tabulated once into a static (log P, T) → log Q grid and bilinearly
+  interpolated; test-tuned WLF constants (C1 = 6.0, T_ref = 210 °C) and
+  `meltHeatCapacityJK = 3.0` keep the transient inside the pressure
+  range the compliance state can reach.
+
+Per operating point the discrete model is **identified from simulated
+PRBS data** (SysID path — the same route intended for hardware
+autotuning): `y[k] = a1·y[k−1] + b0·u[k]`, fit by least squares on
+post-settling samples. The identified gain is always
+`b0/(1−a1) ≈ A_filament` (flow conservation), while `a1` — hence the
+melt-zone time constant — varies with rheology state, e.g. on the
+Cross-WLF plant at q ≈ 24 mm³/s:
+
+| T_melt | a1     | tau ≈ −dt/ln(a1) |
+|--------|--------|------------------|
+| 205 °C | 0.9945 | ~180 ms          |
+| 210 °C | 0.9832 | ~60 ms           |
+| 215 °C | 0.9635 | ~27 ms           |
+
+(flow-LUT at 210 °C: a1 = 0.990/0.986/0.983/0.979 for
+q = 4/12/25/50 mm³/s.)
+
+### Measured results (L1 flow error ∫|Q_out − q_dem| dt, mm³)
+
+| Test                                        | Baseline | Compensated | Reduction |
+|---------------------------------------------|----------|-------------|-----------|
+| ARX-LPV on PowerLaw plant                   | 21.24    | 4.91        | 77 %      |
+| ARX-LPV on Cross-WLF plant                  | 24.26    | 4.04        | 83 %      |
+| OverlapAdd-LPV on Cross-WLF plant           | 24.26    | 9.83        | 60 %      |
+| Newtonian-tuned LUT on Cross-WLF (mismatch) | 24.26    | 10.72       | 56 %      |
+| ARX-LPV on Cross-WLF, T-transient scheduled  | 25.09    | 6.65        | 73 %      |
+
+Findings:
+
+- **Model mismatch is costly but not fatal**: a LUT identified on the
+  Newtonian plant still beats the uncompensated baseline on Cross-WLF
+  (10.7 vs 24.3) but is ~2.7× worse than the matched LUT (4.0). Rheology
+  identification therefore matters quantitatively, not just
+  qualitatively — this is the autotuning requirement.
+- **Scheduling on predicted melt temperature works**: with the heater
+  stepping 210 → 205 °C mid-print and the LPV filter scheduled on the
+  (analytically predictable, decoupled) thermal trajectory, the
+  compensated error stays near the isothermal matched-LUT level.
+- The DC gain of every identified model equals the filament area —
+  deconvolution only needs to invert the *dynamics* (pressure
+  compliance), which is exactly what the LPV scheduling captures.
+
+Caveats: the compensators are non-causal trajectory processors
+(lookahead = full block / delay d); the tests therefore validate the
+feedforward path, not a causal 1 kHz feedback loop. `LTIFrequencyDomain-
+Deconvolver` and `StateSpaceLPVInputEstimator` remain covered by the
+synthetic unit tests in `test_deconvolution_controllers.cpp`.

@@ -75,6 +75,15 @@ public:
     /**Nozzle outflow law Q_out = K_q · P^(1/n) at pressure P [Pa]. */
     double nozzleOutflow(double pressurePa) const;
 
+    /**
+     * Temperature-aware nozzle outflow [mm^3/s]. The base implementation
+     * ignores melt temperature; subclasses may override to inject
+     * temperature/shear-dependent rheology (e.g. Cross-WLF pipe flow).
+     * @param pressurePa Melt-zone pressure [Pa].
+     * @param meltTempC  Melt temperature [degC] (state[1]).
+     */
+    virtual double nozzleOutflow(double pressurePa, double meltTempC) const;
+
     /**Small-signal melt-zone time constant tau = C_melt / (dQ/dP) [s],
      *  evaluated at the current operating pressure estimate. */
     double meltZoneTimeConstant(double pressurePa) const;
