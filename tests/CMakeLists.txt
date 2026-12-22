@@ -1611,6 +1611,7 @@ gtest_discover_tests(tether_model_identification_tests PROPERTIES DISCOVERY_TIME
 
 tether_add_test_executable(tether_simulation_identification_tests
     identification/test_SimulationIdentificationIntegration.cpp
+    identification/test_IdentificationGroundTruth.cpp
 )
 
 target_include_directories(tether_simulation_identification_tests PRIVATE
