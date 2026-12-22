@@ -70,6 +70,12 @@ struct ExportedPrimitive {
     std::vector<double> auxBegin;
     std::vector<double> auxEnd;
 
+    // Aux-channel deviation certificate (filled by the aux segmentation
+    // pass when compensation is baked into the channel). Zero/unset for
+    // purely linear (unbaked) channels.
+    bool auxDeviationCertified = false;
+    double auxDeviationMm = 0.0;   ///< worst piecewise-linear deviation
+
     // Length of the exported primitive itself in millimeters.
     double lengthMm() const;
 };
