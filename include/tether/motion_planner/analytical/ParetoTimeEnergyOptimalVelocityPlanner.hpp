@@ -5876,8 +5876,9 @@ public:
                     const double len = spj.s - pieceStart;
                     const bool mergeable =
                         !spj.isDwell && !spj.isStamp &&
-                        mergeProbe.transitionDistanceFeasible(
-                            pendingV, cap, len * (1.0 - 1e-6));
+                        (cap >= pendingV ||
+                         mergeProbe.transitionDistanceFeasible(
+                             pendingV, cap, len * (1.0 - 1e-6)));
                     if (mergeable) {
                         cur.emplace_back(spj.s, cap);
                         continue;

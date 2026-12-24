@@ -1609,3 +1609,35 @@ TEST(AnalyticalTOPPRAContract, NoJerkLimitProducesSecondOrderTrapezoid) {
     EXPECT_NEAR(peakVelocity, velocity, 1e-6);
     EXPECT_NEAR(profile->totalTime(), 1.6, 0.02);
 }
+
+TEST(ParetoTimeEnergyTest, StandaloneFullCircleArcSolvesExactly)
+{
+    MotionSegmentList segments;
+    segments.append(MotionSegment::arcCW(
+        Vec<2, double>{30.0, 0.0}, Vec<2, double>{30.0, 0.0},
+        Vec<2, double>{0.0, 0.0}, 40.0, ArcPlane::XY));
+    PathBuilderAdapter<2, double> builder;
+    tether::motion::BlendSpec spec;
+    spec.tolerance = 0.0;
+    spec.mode = tether::motion::PathMode::ExactPath;
+    auto pathResult = builder.build(segments, spec);
+    ASSERT_TRUE(pathResult.success);
+    ASSERT_GT(pathResult.path.totalLength(), 0.0);
+
+    KinematicLimits<2, double> limits;
+    limits.path.maxPathVelocity = 400.0;
+    limits.path.maxPathAcceleration = 4000.0;
+    limits.path.maxPathJerk = 1e12;
+    limits.path.maxPathSnap = 1e15;
+    limits.path.maxCentripetalAcceleration = 1e12;
+    limits.axis.maxVelocity = {100.0, 100.0};
+    limits.axis.maxAcceleration = {1000.0, 1000.0};
+
+    ParetoTimeEnergyOptimalVelocityPlanner<2, double> planner(limits);
+    auto profile = planner.computeProfile(pathResult.path, 40.0, 0.0, 0.0, 100);
+    ASSERT_FALSE(profile->points().empty()) << planner.failureReason();
+    EXPECT_TRUE(planner.timeOptimalExactSolve());
+    EXPECT_NEAR(profile->points().front().velocity, 0.0, 1e-9);
+    EXPECT_NEAR(profile->points().back().velocity, 0.0, 1e-9);
+    EXPECT_NEAR(profile->totalTime(), 4.7524, 1e-3);
+}
