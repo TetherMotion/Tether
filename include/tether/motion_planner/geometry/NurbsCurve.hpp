@@ -162,8 +162,8 @@ public:
 
     /**
      * Arc length from knotMin() to u (u clamped). Exact for polylines;
-     * single-span circular arcs (the fromArc() form) use the closed-form
-     * tangent half-angle map; otherwise the uniform arc-length lookup
+     * circular arcs (the fromArc() form, including multi-span
+     * sweeps) use the closed-form tangent half-angle map; otherwise the uniform arc-length lookup
      * table is built lazily and only the residual sub-interval is
      * quadrature-integrated — much cheaper than integrating
      * [knotMin, u] on every call.
@@ -253,12 +253,13 @@ private:
     double polylineInvertLength(double s) const;
 
     /**
-     * Lazily detect the single-span circular-arc form (fromArc() output:
-     * degree 2, 3 control points, symmetric weights {w0,w1,w0}, clamped
-     * knots). For such curves the tangent half-angle is linear in the
-     * Bézier parameter, so arc length and its inverse are closed form —
-     * detection verifies circularity and the angle map numerically and
-     * rejects anything else (which keeps the quadrature path).
+     * Lazily detect the circular-arc form emitted by fromArc(): degree
+     * 2, independent rational-quadratic spans, symmetric endpoint/shoulder
+     * weights, and uniform full-multiplicity internal knots. For such
+     * curves the tangent half-angle is linear in each span's Bézier
+     * parameter, so arc length and its inverse are closed form — detection
+     * verifies circularity and the angle map numerically and rejects
+     * anything else (which keeps the quadrature path).
      * circArcState_: 0 = unchecked, 1 = circular, -1 = not circular.
      * Only scalars are kept: with θ(t) = halfSweep + 2·atan((2t−1)·k)
      * and s = r·θ, neither the center nor the in-plane frame is needed
@@ -270,6 +271,7 @@ private:
         double tanQuarter = 0.0; // tan(sweep/4)
         double uMin = 0.0;
         double uMax = 1.0;
+        int numSpans = 1;
     };
     void ensureCircularArc() const;
 
@@ -277,7 +279,7 @@ private:
     double quadrature(double a, double b, double tol) const;
     double quadratureRecursive(double a, double b, double tol, int depth) const;
     double gaussLegendre8(double a, double b) const;
-    double speed(double u) const { return derivative(u, 1).norm(); }
+    double speed(double u) const;
 
     /**
      * Build the uniform-parameter arc-length lookup table on first use.
@@ -300,6 +302,10 @@ private:
     mutable std::size_t arcLengthComputations_ = 0;
     mutable std::vector<double> lutU_;
     mutable std::vector<double> lutS_;
+    /// Inverse derivative du/ds at each LUT grid point. Used only to
+    /// construct a cubic-Hermite Newton seed; the Newton/bracket polish
+    /// below remains the exact inversion step.
+    mutable std::vector<double> lutDuDs_;
     mutable double lutTol_ = 0.0;
     mutable int circArcState_ = 0;
     mutable CircArcParams circArc_{};

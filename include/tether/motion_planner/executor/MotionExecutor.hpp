@@ -45,6 +45,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -238,6 +239,56 @@ public:
     }
 
     /**
+     * @brief Queue a native circular/helical arc move.
+     *
+     * Unlike move(), equal start/end planar coordinates are meaningful:
+     * they command a full circle. Non-plane axes (including extrusion)
+     * interpolate linearly with arc travel in the planner's arc segment
+     * representation.
+     *
+     * @param target       Absolute target position per axis.
+     * @param center       Absolute arc-center position; only the two
+     *                     plane coordinates are geometrically relevant.
+     * @param plane        Plane of the circular interpolation.
+     * @param clockwise    true for CW (G2), false for CCW (G3).
+     * @param feedMmPerMin Feed rate in mm/min; <= 0 keeps modal feed.
+     */
+    void moveArc(const Vec& target, const Vec& center,
+                 MotionPlanner::ArcPlane plane, bool clockwise,
+                 double feedMmPerMin = 0.0, bool isPrintMove = true)
+    {
+        if (feedMmPerMin > 0.0)
+            feedMmPerMin_ = feedMmPerMin;
+
+        const auto [i1, i2] = arcPlaneAxes(plane);
+        const double dx = static_cast<double>(chainPos_[i1] - center[i1]);
+        const double dy = static_cast<double>(chainPos_[i2] - center[i2]);
+        const double radius = std::hypot(dx, dy);
+        if (radius <= 1e-12)
+            throw std::invalid_argument(
+                "MotionExecutor::moveArc: zero arc radius");
+
+        PendingMove pm;
+        pm.target = target;
+        pm.feedMmPerMin = feedMmPerMin_;
+        pm.isPrintMove = isPrintMove;
+        pm.isArc = true;
+        pm.arcCenter = center;
+        pm.arcPlane = plane;
+        pm.arcClockwise = clockwise;
+        pending_.push_back(std::move(pm));
+
+        pendingPathLengthMm_ +=
+            estimateArcLength(chainPos_, target, center, plane,
+                              clockwise);
+        chainPos_ = target;
+        commandedPos_ = target;
+
+        if (windowFull())
+            planWindow();
+    }
+
+    /**
      * @brief Schedule a dwell gap.
      *
      * Pending moves are flushed first (matching upstream
@@ -341,7 +392,58 @@ private:
         Vec target{};
         double feedMmPerMin = 0.0;
         bool isPrintMove = true;
+        bool isArc = false;
+        Vec arcCenter{};
+        MotionPlanner::ArcPlane arcPlane = MotionPlanner::ArcPlane::XY;
+        bool arcClockwise = false;
     };
+
+    static std::pair<size_t, size_t>
+    arcPlaneAxes(MotionPlanner::ArcPlane plane)
+    {
+        switch (plane) {
+        case MotionPlanner::ArcPlane::XY: return {0, 1};
+        case MotionPlanner::ArcPlane::XZ: return {0, 2};
+        case MotionPlanner::ArcPlane::YZ: return {1, 2};
+        }
+        return {0, 1};
+    }
+
+    /// Estimate arc travel for window-trigger bookkeeping. Plane axes
+    /// use circular travel; non-plane displacement is combined as a
+    /// Euclidean helical/extra-axis contribution. This is only a flush
+    /// heuristic — exact timing comes from the finished MotionPlan.
+    static double estimateArcLength(
+        const Vec& start, const Vec& end, const Vec& center,
+        MotionPlanner::ArcPlane plane, bool clockwise)
+    {
+        constexpr double kTwoPi = 2.0 * MotionPlanner::MathConstants::PI;
+        const auto [i1, i2] = arcPlaneAxes(plane);
+        const double sx = static_cast<double>(start[i1] - center[i1]);
+        const double sy = static_cast<double>(start[i2] - center[i2]);
+        const double ex = static_cast<double>(end[i1] - center[i1]);
+        const double ey = static_cast<double>(end[i2] - center[i2]);
+        const double radius = std::hypot(sx, sy);
+        double sweep = std::atan2(sx * ey - sy * ex,
+                                  sx * ex + sy * ey);
+        if (sweep < 0.0)
+            sweep += kTwoPi;
+        if (clockwise)
+            sweep -= kTwoPi;
+        if (sweep == 0.0 && std::abs(ex - sx) <= 1e-12 &&
+            std::abs(ey - sy) <= 1e-12)
+            sweep = clockwise ? -kTwoPi : kTwoPi;
+
+        double extraSq = 0.0;
+        for (size_t i = 0; i < Dim; ++i) {
+            if (i == i1 || i == i2)
+                continue;
+            const double d = static_cast<double>(end[i] - start[i]);
+            extraSq += d * d;
+        }
+        const double flat = std::abs(sweep) * radius;
+        return std::sqrt(flat * flat + extraSq);
+    }
 
     bool windowFull() const
     {
@@ -369,8 +471,20 @@ private:
             // MotionSegment::feedrate is mm/s (see GCodeAdapter, which
             // stores F in mm/min and divides by 60 at segment creation).
             const double feedMmS = pm.feedMmPerMin * override / 60.0;
-            segments.append(MotionPlanner::MotionSegment::linear(
-                chain, pm.target, feedMmS));
+            if (pm.isArc) {
+                if (pm.arcClockwise) {
+                    segments.append(MotionPlanner::MotionSegment::arcCW(
+                        chain, pm.target, pm.arcCenter, feedMmS,
+                        pm.arcPlane));
+                } else {
+                    segments.append(MotionPlanner::MotionSegment::arcCCW(
+                        chain, pm.target, pm.arcCenter, feedMmS,
+                        pm.arcPlane));
+                }
+            } else {
+                segments.append(MotionPlanner::MotionSegment::linear(
+                    chain, pm.target, feedMmS));
+            }
             chain = pm.target;
         }
 

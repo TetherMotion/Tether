@@ -300,6 +300,24 @@ public:
         return evaluateFullAtArcLength(s).position;
     }
 
+    /**
+     * Position-only evaluation at arc length. Uses order-0 geometry
+     * (no tangent/curvature), which never throws on degenerate
+     * junctions — unlike evaluateAtArcLength, which evaluates order 2
+     * and can raise domain_error where |C'| ~ 0.
+     */
+    Point evaluatePositionOnlyAtArcLength(T s) const {
+        if (!path_ || path_->numPieces() == 0)
+            return Point{};
+        const T total = totalLength();
+        if (s < T(0))
+            s = T(0);
+        if (s > total)
+            s = total;
+        return toVec<Dim, T>(
+            path_->evaluatePosition(static_cast<double>(s)));
+    }
+
     SourceReference sourceRefAtArcLength(T s) const {
         return evaluateFullAtArcLength(s).sourceRef;
     }

@@ -11,6 +11,7 @@
 
 #include <array>
 #include <cmath>
+#include <memory>
 #include <vector>
 
 using namespace tether::motion::executor;
@@ -122,6 +123,49 @@ TEST(MotionExecutor, FlushEmitsSinglePlanEndingAtTarget)
     EXPECT_NEAR(ex.timeSec(),
                 sink.plans[0].startSec + sink.plans[0].durationSec, 1e-12);
     EXPECT_TRUE(ex.drained());
+}
+
+TEST(MotionExecutor, NativeArcFollowsCircularGeometry)
+{
+    struct RetainingSink : IPlanSink<4, double> {
+        std::vector<std::unique_ptr<MotionPlanner::MotionPlan<4, double>>> plans;
+        void onPlan(MotionPlanner::MotionPlan<4, double> plan,
+                    double) override
+        {
+            plans.push_back(std::make_unique<
+                MotionPlanner::MotionPlan<4, double>>(std::move(plan)));
+        }
+    };
+
+    RetainingSink sink;
+    MotionExecutor<4> ex(sink, makeConfig());
+    ex.setPosition(vec4(30., 30., 5., 0.));
+    ex.moveArc(vec4(90., 30., 5., 0.), vec4(60., 30., 5., 0.),
+               MotionPlanner::ArcPlane::XY, true, 1800.0);
+    ex.flush();
+
+    ASSERT_EQ(sink.plans.size(), 1u);
+    const auto& plan = *sink.plans[0];
+    const double duration = plan.totalDuration();
+    ASSERT_GT(duration, 0.);
+
+    double maxRadialError = 0.;
+    for (int i = 0; i <= 200; ++i) {
+        const auto pos = plan.positionAt(duration * i / 200.);
+        const double radialError =
+            std::abs(std::hypot(pos[0] - 60., pos[1] - 30.) - 30.);
+        maxRadialError = std::max(maxRadialError, radialError);
+    }
+    // The native arc is an exact rational circular curve. The small
+    // allowance covers numerical arc-length inversion only — the coarse
+    // host raster at resolution=10mm would deviate by ~0.456mm.
+    EXPECT_LT(maxRadialError, 1e-8);
+
+    const auto end = plan.positionAt(duration);
+    EXPECT_NEAR(end[0], 90., 1e-6);
+    EXPECT_NEAR(end[1], 30., 1e-6);
+    EXPECT_NEAR(end[2], 5., 1e-6);
+    EXPECT_NEAR(end[3], 0., 1e-6);
 }
 
 TEST(MotionExecutor, WindowTriggerByMoveCount)

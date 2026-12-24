@@ -329,9 +329,11 @@ public:
 
         // Use tabulated profile (the analytical source may reference
         // a path pointer that is stale after a move; the tabulated
-        // profile is always valid).
+        // profile is always valid). Position-only evaluation avoids
+        // the order-2 tangent/curvature pass, which can throw on
+        // degenerate junctions.
         T arcLength = profile_->arcLengthAt(effectiveTime);
-        return path_.evaluateAtArcLength(arcLength).position;
+        return path_.evaluatePositionOnlyAtArcLength(arcLength);
     }
 
     /**
