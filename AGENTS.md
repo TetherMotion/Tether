@@ -230,6 +230,17 @@ corner velocities + dwell points) →
   1,945 pieces — windowed solve per stamped junction), so Pareto stays
   the production default.
 
+- **Executor-native NURBS moves**: `MotionExecutor::moveNurbs` accepts
+  clamped multi-span application-compiled curves in full executor space
+  (used by TetherKlipper bed-mesh transforms). It validates start-chain
+  continuity, pins all executor axes active so interior-only axis motion
+  is not endpoint-compressed away, and queues the curve itself rather than
+  chord proxies. `NurbsCurve::invertLength` snaps arc-length inversion
+  results that are numerically coincident with an existing knot back to
+  that knot; without this, sub-ulp splits create zero-width Bézier spans
+  whose derivative control differences round to zero. Multi-span repeated
+  knots are regression-pinned in `MotionExecutorTests.cpp` and
+  `NurbsCurveTests.cpp`.
 - **Solver model**: one scalar `(V, A, J, snap)` bound per piece via
   `globalBounds()` over the *certified* envelope's candidate set. Pure
   time-optimal weights first run `solveSplitTopra`: exact split positions

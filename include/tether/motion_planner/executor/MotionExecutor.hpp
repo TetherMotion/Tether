@@ -44,6 +44,7 @@
 #include "tether/motion_planner/MotionPlan.hpp"
 #include "tether/motion_planner/MotionSegment.hpp"
 #include "tether/motion_planner/VelocityProfiler.hpp"
+#include "tether/motion_planner/geometry/NurbsCurve.hpp"
 
 #include <array>
 #include <cmath>
@@ -296,6 +297,95 @@ public:
     }
 
     /**
+     * @brief Queue an application-compiled NURBS curve in executor space.
+     *
+     * This is the native-curve counterpart of move()/moveArc() for
+     * nonlinear transform compilers (bed mesh and similar). Control points
+     * are absolute executor coordinates. The first point must continue the
+     * current commanded position and the last point becomes the commanded
+     * target. Multi-span curves are supported through the knot vector;
+     * endpoint knots must be clamped. The curve is handed to the planner
+     * as geometry — no application-side position override is involved.
+     */
+    void moveNurbs(const std::vector<Vec>& controlPoints,
+                   std::vector<double> weights, std::vector<double> knots,
+                   size_t degree, double feedMmPerMin = 0.0,
+                   bool isPrintMove = true)
+    {
+        if constexpr (Dim > MotionPlanner::MAX_MOTION_AXES) {
+            throw std::invalid_argument(
+                "MotionExecutor::moveNurbs: executor dimension exceeds MotionSegment axes");
+        }
+        if (controlPoints.size() < 2)
+            throw std::invalid_argument(
+                "MotionExecutor::moveNurbs: need at least two control points");
+        if (degree == 0)
+            throw std::invalid_argument(
+                "MotionExecutor::moveNurbs: degree must be positive");
+        if (weights.empty())
+            weights.assign(controlPoints.size(), 1.0);
+        if (weights.size() != controlPoints.size())
+            throw std::invalid_argument(
+                "MotionExecutor::moveNurbs: weight/control-point count mismatch");
+        if (knots.size() != controlPoints.size() + degree + 1)
+            throw std::invalid_argument(
+                "MotionExecutor::moveNurbs: invalid knot count");
+        // The executor chains positions through the first/last control
+        // points. Those are curve endpoints only for clamped knot vectors.
+        for (size_t i = 0; i <= degree; ++i) {
+            if (knots[i] != knots.front() ||
+                knots[knots.size() - 1 - i] != knots.back())
+                throw std::invalid_argument(
+                    "MotionExecutor::moveNurbs: endpoint knots must be clamped");
+        }
+
+        if (feedMmPerMin > 0.0)
+            feedMmPerMin_ = feedMmPerMin;
+
+        T maxStartError = T(0);
+        for (size_t i = 0; i < Dim; ++i)
+            maxStartError = std::max(
+                maxStartError,
+                std::abs(controlPoints.front()[i] - chainPos_[i]));
+        if (maxStartError > T(1e-8))
+            throw std::invalid_argument(
+                "MotionExecutor::moveNurbs: curve does not start at the chained position");
+
+        PendingMove pm;
+        pm.target = controlPoints.back();
+        pm.feedMmPerMin = feedMmPerMin_;
+        pm.isPrintMove = isPrintMove;
+        pm.isNurbs = true;
+        pm.nurbsControlPoints = controlPoints;
+        pm.nurbsWeights = std::move(weights);
+        pm.nurbsKnots = std::move(knots);
+        pm.nurbsDegree = degree;
+
+        // Exact curve length for rolling-tail/flush heuristics. The planner
+        // recomputes all timing exactly; this is only executor bookkeeping.
+        std::vector<tether::motion::RVec> cps;
+        cps.reserve(controlPoints.size());
+        for (const auto& cp : controlPoints) {
+            tether::motion::RVec v = tether::motion::RVec::zero(Dim);
+            for (size_t i = 0; i < Dim; ++i)
+                v[i] = static_cast<double>(cp[i]);
+            cps.push_back(v);
+        }
+        tether::motion::NurbsCurve measure(
+            cps, pm.nurbsWeights, pm.nurbsKnots,
+            static_cast<int>(degree));
+        pm.lengthMm = measure.length();
+        pendingPathLengthMm_ += pm.lengthMm;
+        pending_.push_back(std::move(pm));
+
+        chainPos_ = controlPoints.back();
+        commandedPos_ = controlPoints.back();
+
+        if (windowFull())
+            flush();
+    }
+
+    /**
      * @brief Schedule a dwell gap.
      *
      * Pending moves are flushed first (matching upstream
@@ -542,10 +632,15 @@ private:
         double feedMmPerMin = 0.0;
         bool isPrintMove = true;
         bool isArc = false;
+        bool isNurbs = false;
         double lengthMm = 0.0;
         Vec arcCenter{};
         MotionPlanner::ArcPlane arcPlane = MotionPlanner::ArcPlane::XY;
         bool arcClockwise = false;
+        std::vector<Vec> nurbsControlPoints;
+        std::vector<double> nurbsWeights;
+        std::vector<double> nurbsKnots;
+        size_t nurbsDegree = 0;
     };
 
     static std::pair<size_t, size_t>
@@ -693,6 +788,31 @@ private:
                         chain, pm.target, pm.arcCenter, feedMmS,
                         pm.arcPlane));
                 }
+            } else if (pm.isNurbs) {
+                std::array<double, MotionPlanner::MAX_MOTION_AXES> start{};
+                std::array<double, MotionPlanner::MAX_MOTION_AXES> end{};
+                std::vector<std::array<double,
+                    MotionPlanner::MAX_MOTION_AXES>> poles(
+                    pm.nurbsControlPoints.size());
+                for (size_t axis = 0; axis < Dim; ++axis) {
+                    start[axis] = static_cast<double>(chain[axis]);
+                    end[axis] = static_cast<double>(pm.target[axis]);
+                }
+                for (size_t cp = 0; cp < pm.nurbsControlPoints.size(); ++cp)
+                    for (size_t axis = 0; axis < Dim; ++axis)
+                        poles[cp][axis] = static_cast<double>(
+                            pm.nurbsControlPoints[cp][axis]);
+                auto seg = MotionPlanner::MotionSegment::nurbs(
+                    start, end, poles, pm.nurbsWeights, pm.nurbsKnots,
+                    pm.nurbsDegree, feedMmS);
+                // Transform-compiled curves are already full-dimensional.
+                // Interior-only motion (for example Z modulation with zero
+                // net Z travel) must not be compressed away by endpoint
+                // comparisons, so pin every executor axis as active.
+                for (size_t axis = 0; axis < Dim; ++axis)
+                    seg.activeAxes[axis] = true;
+                seg.numActiveAxes = Dim;
+                segments.append(seg);
             } else {
                 segments.append(MotionPlanner::MotionSegment::linear(
                     chain, pm.target, feedMmS));

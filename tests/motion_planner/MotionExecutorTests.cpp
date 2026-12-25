@@ -521,3 +521,103 @@ TEST(AxisTrajectoryStreamer, StreamsPositionTargetsThroughPlan)
     for (size_t i = 1; i < xAxis.targets.size(); ++i)
         EXPECT_GE(xAxis.targets[i], xAxis.targets[i - 1]);
 }
+
+TEST(MotionExecutor, NativeNurbsPreservesInteriorOnlyAxisMotion)
+{
+    struct RetainingSink : IPlanSink<4, double> {
+        std::vector<std::unique_ptr<MotionPlanner::MotionPlan<4, double>>> plans;
+        void onPlan(MotionPlanner::MotionPlan<4, double> plan,
+                    double) override
+        {
+            plans.push_back(std::make_unique<
+                MotionPlanner::MotionPlan<4, double>>(std::move(plan)));
+        }
+    };
+
+    RetainingSink sink;
+    MotionExecutor<4> ex(sink, makeConfig());
+    ex.setPosition(vec4(0., 0., 0., 0.));
+
+    // Quadratic Bézier: X is linear, Z returns to its endpoint value but
+    // arches one millimeter upward in the interior. Endpoint comparisons
+    // must not compress that interior-only Z motion away.
+    const std::vector<Vec<4>> cps{
+        vec4(0., 0., 0., 0.),
+        vec4(5., 0., 2., 0.),
+        vec4(10., 0., 0., 0.),
+    };
+    const std::vector<double> weights{1., 1., 1.};
+    const std::vector<double> knots{0., 0., 0., 1., 1., 1.};
+    ex.moveNurbs(cps, weights, knots, 2, 1800.);
+    ex.flush();
+
+    ASSERT_EQ(sink.plans.size(), 1u);
+    const auto& plan = *sink.plans[0];
+    const double duration = plan.totalDuration();
+    ASSERT_GT(duration, 0.);
+
+    double maxZ = -1.;
+    for (int i = 0; i <= 400; ++i) {
+        const double u = static_cast<double>(i) / 400.;
+        const auto pos = plan.positionAt(duration * u);
+        maxZ = std::max(maxZ, pos[2]);
+    }
+    EXPECT_GT(maxZ, 0.9);
+    const auto end = plan.positionAt(duration);
+    EXPECT_NEAR(end[0], 10., 1e-6);
+    EXPECT_NEAR(end[2], 0., 1e-6);
+    EXPECT_NEAR(end[3], 0., 1e-6);
+}
+
+TEST(MotionExecutor, NativeNurbsRejectsDiscontinuousStart)
+{
+    RecordingSink sink;
+    MotionExecutor<4> ex(sink, makeConfig());
+    ex.setPosition(vec4(1., 0., 0., 0.));
+    const std::vector<Vec<4>> cps{
+        vec4(0., 0., 0., 0.), vec4(1., 0., 0., 0.)};
+    EXPECT_THROW(ex.moveNurbs(cps, {1., 1.}, {0., 0., 1., 1.}, 1,
+                              1800.),
+                 std::invalid_argument);
+}
+
+
+TEST(MotionExecutor, NativeNurbsRejectsUnclampedEndpoints)
+{
+    RecordingSink sink;
+    MotionExecutor<4> ex(sink, makeConfig());
+    ex.setPosition(vec4(0., 0., 0., 0.));
+    const std::vector<Vec<4>> cps{
+        vec4(0., 0., 0., 0.), vec4(1., 0., 0., 0.)};
+    EXPECT_THROW(ex.moveNurbs(cps, {1., 1.}, {0., 1., 2., 3.}, 1,
+                              1800.),
+                 std::invalid_argument);
+}
+
+TEST(MotionExecutor, NativeNurbsMultiSpanRepeatedKnotsPlan)
+{
+    struct RetainingSink : IPlanSink<4, double> {
+        std::vector<std::unique_ptr<MotionPlanner::MotionPlan<4, double>>> plans;
+        void onPlan(MotionPlanner::MotionPlan<4, double> plan,
+                    double) override
+        {
+            plans.push_back(std::make_unique<
+                MotionPlanner::MotionPlan<4, double>>(std::move(plan)));
+        }
+    };
+    RetainingSink sink;
+    MotionExecutor<4> ex(sink, makeConfig());
+    ex.setPosition(vec4(0., 0., 0., 0.));
+    // Two quadratic Bézier spans joined at multiplicity two.
+    const std::vector<Vec<4>> cps{
+        vec4(0., 0., 0., 0.),
+        vec4(2.5, 0., 1., 0.),
+        vec4(5., 0., 1., 0.),
+        vec4(7.5, 0., 1., 0.),
+        vec4(10., 0., 0., 0.),
+    };
+    ex.moveNurbs(cps, {1.,1.,1.,1.,1.},
+                 {0.,0.,0.,0.5,0.5,1.,1.,1.}, 2, 1800.);
+    ASSERT_NO_THROW(ex.flush());
+    ASSERT_EQ(sink.plans.size(), 1u);
+}

@@ -11,6 +11,7 @@
 #include <tether/motion_planner/geometry/NurbsCurve.hpp>
 
 #include <cmath>
+#include <array>
 #include <random>
 #include <stdexcept>
 #include <vector>
@@ -314,6 +315,48 @@ TEST(NurbsCurveGeom, InvertLengthRoundTrip) {
     }
     EXPECT_DOUBLE_EQ(c.invertLength(0.0), c.knotMin());
     EXPECT_DOUBLE_EQ(c.invertLength(L), c.knotMax());
+}
+
+TEST(NurbsCurveGeom, InvertLengthSnapsNumericallyCoincidentKnot) {
+    // Two independent cubic Hermite spans joined at a full-multiplicity
+    // knot, shaped like the adaptive transformed-arc curves used by the
+    // Klipper bed-mesh compiler. Planner split positions often agree with
+    // such a knot only to the inversion tolerance (~1e-12 mm). The inverse
+    // must recognize that structural coincidence; inserting a sub-ulp knot
+    // instead creates a zero-width span whose derivative control-point
+    // differences round away.
+    const double u0 = 1.0 / 18.0;
+    std::vector<RVec> cps;
+    const std::array<std::array<double, 4>, 7> vals{{
+        {{1., 1., 0.24, 0.25}},
+        {{1., 0.9563667687, 0.238254670748, 0.259259259259}},
+        {{1.0057439756, 0.912736942446, 0.236738225815, 0.268518518519}},
+        {{1.01703708686, 0.870590477449, 0.235416912121, 0.277777777778}},
+        {{1.02833019812, 0.828444012452, 0.234095598386, 0.287037037037}},
+        {{1.04517068246, 0.787787486755, 0.232967871174, 0.296296296296}},
+        {{1.06698729811, 0.75, 0.232009618943, 0.305555555556}},
+    }};
+    for (const auto& v : vals) cps.push_back({v[0], v[1], v[2], v[3]});
+    const std::vector<double> weights(7, 1.);
+    const std::vector<double> knots{
+        0., 0., 0., 0., u0, u0, u0,
+        2. / 18., 2. / 18., 2. / 18., 2. / 18.};
+    NurbsCurve curve(cps, weights, knots, 3);
+
+    const double knotLength = curve.arcLengthTo(u0);
+    const double referenceSpeed =
+        curve.derivative(u0, 1).norm();
+    for (const double ds : {-5e-13, -1e-13, 0., 1e-13, 5e-13}) {
+        const double target = knotLength + ds;
+        const double u = curve.invertLength(target);
+        EXPECT_DOUBLE_EQ(u, u0) << "ds=" << ds;
+
+        NurbsCurve trimmed = curve.trim(0.0, target);
+        EXPECT_EQ(trimmed.numControlPoints(), 4u) << "ds=" << ds;
+        EXPECT_NEAR(trimmed.derivative(trimmed.knotMax(), 1).norm(),
+                    referenceSpeed, 1e-9)
+            << "ds=" << ds;
+    }
 }
 
 TEST(NurbsCurveGeom, TrimRoundTrip) {

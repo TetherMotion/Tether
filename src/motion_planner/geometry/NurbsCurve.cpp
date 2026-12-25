@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -524,9 +525,13 @@ ArcDerivatives NurbsCurve::arcDerivatives(double u, int order) const {
     }
     scale = std::max(scale, std::numeric_limits<double>::min());
     if (!(s1 > 1e-14 * scale)) {
-        throw std::domain_error(
-            "NurbsCurve::arcDerivatives: |C'(u)| ~ 0 (degenerate "
-            "parameterization)");
+        char diagnostic[256];
+        std::snprintf(diagnostic, sizeof(diagnostic),
+                      "NurbsCurve::arcDerivatives: |C'(u)| ~ 0 "
+                      "(degenerate parameterization, u=%.12g, |C'|=%.6g, "
+                      "scale=%.6g, span=%d, degree=%d)",
+                      u, s1, scale, findSpan(u), degree_);
+        throw std::domain_error(diagnostic);
     }
 
     // Eq. (G.18): unit tangent.
@@ -947,6 +952,37 @@ double NurbsCurve::invertLength(double s) const {
     if (s >= L) return knotMax();
     if (isPolyline()) return polylineInvertLength(s);
 
+    // Newton inversion accepts an arc-length residual rather than an exact
+    // parameter value. Consequently a target length that is numerically
+    // indistinguishable from the length of an existing knot can return a
+    // parameter a tiny distance either side of that knot. Feeding such a
+    // parameter to split() would insert a sub-ulp-width Bézier span whose
+    // derivative control differences round to zero. Snap those marginal
+    // results back to the structurally intended knot. The snap window is
+    // derived from the accepted length residual (sub-picometre for
+    // millimetre-scale curves), so this cannot merge geometrically
+    // meaningful spans.
+    const double tolS = 1e-12 * std::max(L, 1.0);
+    const auto snapToCoincidentKnot = [&](double u) {
+        const double domain = knotMax() - knotMin();
+        const double meanSpeed = domain > 0.0 ? L / domain : 0.0;
+        if (!(meanSpeed > 0.0) || !std::isfinite(meanSpeed)) return u;
+        const double uTol = 4.0 * tolS / meanSpeed;
+        double best = u;
+        double bestDist = uTol;
+        double lastKnot = std::numeric_limits<double>::quiet_NaN();
+        for (const double k : knots_) {
+            if (!std::isnan(lastKnot) && k == lastKnot) continue;
+            lastKnot = k;
+            const double d = std::abs(u - k);
+            if (d <= bestDist) {
+                bestDist = d;
+                best = k;
+            }
+        }
+        return best;
+    };
+
     // Closed-form inverse for detected circular arcs:
     // θ* = s/r, then t = ½·(1 + tan((θ*−aMid)/2)/tan(sweep/4)).
     ensureCircularArc();
@@ -965,12 +1001,11 @@ double NurbsCurve::invertLength(double s) const {
             0.0, 1.0);
         const double t =
             (static_cast<double>(span) + localT) / c.numSpans;
-        return c.uMin + t * (c.uMax - c.uMin);
+        return snapToCoincidentKnot(c.uMin + t * (c.uMax - c.uMin));
     }
 
     // Newton–Raphson on f(u) = arcLengthTo(u) − s, f'(u) = |C'(u)| > 0,
     // bracketed by bisection (monotone, eq. (G.26)).
-    const double tolS = 1e-12 * std::max(L, 1.0);
     const double tolU = 1e-14 * (knotMax() - knotMin()) +
                         4.0 * std::numeric_limits<double>::epsilon() *
                             std::max(std::abs(knotMin()), std::abs(knotMax()));
@@ -1021,13 +1056,13 @@ double NurbsCurve::invertLength(double s) const {
 
     for (int iter = 0; iter < 60; ++iter) {
         const double f = arcLengthTo(u) - s;
-        if (std::abs(f) <= tolS) return u;
+        if (std::abs(f) <= tolS) return snapToCoincidentKnot(u);
         if (f > 0.0) {
             b = u;
         } else {
             a = u;
         }
-        if (b - a <= tolU) return 0.5 * (a + b);
+        if (b - a <= tolU) return snapToCoincidentKnot(0.5 * (a + b));
 
         const double sp = speed(u);
         double un = u;
@@ -1035,7 +1070,7 @@ double NurbsCurve::invertLength(double s) const {
         if (!(un > a && un < b)) un = 0.5 * (a + b); // stay in bracket
         u = un;
     }
-    return 0.5 * (a + b); // converged bracket (best effort)
+    return snapToCoincidentKnot(0.5 * (a + b)); // converged bracket (best effort)
 }
 
 double NurbsCurve::polylineArcLengthTo(double u) const {
