@@ -164,6 +164,7 @@ static void runTui(Beckhoff::SafetyTerminal& s,
 #endif // TETHER_HAS_TERMINAL_UI
 
 static int g_out_byte = -1;
+static std::vector<uint8_t> g_std_bytes;
 
 static void runStream(Beckhoff::SafetyTerminal& s, double duration_sec,
                       bool failsafe_at_data) {
@@ -182,6 +183,13 @@ static void runStream(Beckhoff::SafetyTerminal& s, double duration_sec,
             }
             const auto ms = static_cast<uint64_t>(t * 1000.0);
             const bool ok = s.exchange(ms);
+            if (!g_std_bytes.empty()) {
+                auto out = s.rawOutput();
+                if (g_std_bytes.size() <= out.size()) {
+                    std::copy(g_std_bytes.begin(), g_std_bytes.end(),
+                              out.end() - g_std_bytes.size());
+                }
+            }
             Tether::Utils::printTimestamped(t, statusLine(s, ok));
         });
 }
@@ -379,9 +387,11 @@ static void dumpSafetyCoE(EtherCAT::Slave& sl, uint16_t idx) {
         }
     }
     // Probe vendor/TwinSAFE object ranges — log existing objects only.
-    for (const auto& [lo, hi] : {std::pair{0x8000, 0x88FF},
+    for (const auto& [lo, hi] : {std::pair{0x6000, 0x70FF},
+                                 std::pair{0x8000, 0x88FF},
                                  std::pair{0xA000, 0xA0FF},
-                                 std::pair{0xF000, 0xF9FF}}) {
+                                 std::pair{0xF000, 0xF9FF},
+                                 std::pair{0xFB00, 0xFBFF}}) {
         for (uint32_t index = lo; index <= static_cast<uint32_t>(hi); ++index) {
             uint8_t buf[8]{};
             size_t size = sizeof(buf);
@@ -455,6 +465,20 @@ int main(int argc, char** argv) {
         .help("Safe output byte 0 value in Data state (hex/dec)")
         .default_value(-1)
         .scan<'i', int>();
+    program.add_argument("--std-bytes")
+        .help("Standard (non-safe) output bytes at the tail of SM2, hex, "
+              "e.g. \"03 00\" — poked after each exchange")
+        .default_value(std::string{});
+    program.add_argument("--sdo-write")
+        .help("SDO write, repeatable: \"index:subindex:hexbytes\" "
+              "e.g. --sdo-write 1011:1:6C6F6164")
+        .default_value(std::vector<std::string>{})
+        .append();
+    program.add_argument("--apwr")
+        .help("Raw register write on the selected slave, repeatable: "
+              "\"ado:hexbytes\" e.g. --apwr 0041:52")
+        .default_value(std::vector<std::string>{})
+        .append();
     program.add_argument("--device")
         .help("TwinSAFE part name to monitor (e.g. EL2904); "
               "default: first known terminal")
@@ -495,8 +519,8 @@ int main(int argc, char** argv) {
         static_cast<uint8_t>(program.get<int>("--safety-level"));
     scfg.watchdog_timeout_ms =
         static_cast<uint16_t>(program.get<int>("--watchdog-ms"));
-    {
-        const std::string hex = program.get<std::string>("--app-params");
+    auto parse_hex_bytes = [](const std::string& hex) {
+        std::vector<uint8_t> out;
         const char* p = hex.c_str();
         while (*p) {
             while (*p && !std::isxdigit(static_cast<unsigned char>(*p))) ++p;
@@ -504,11 +528,15 @@ int main(int argc, char** argv) {
             if (!std::isxdigit(static_cast<unsigned char>(p[0]))) break;
             char tmp[3] = {p[0], '\0', '\0'};
             if (std::isxdigit(static_cast<unsigned char>(p[1]))) tmp[1] = p[1];
-            scfg.app_parameters.push_back(
+            out.push_back(
                 static_cast<uint8_t>(std::strtoul(tmp, nullptr, 16)));
             p += std::strlen(tmp);
         }
-    }
+        return out;
+    };
+    scfg.app_parameters =
+        parse_hex_bytes(program.get<std::string>("--app-params"));
+    g_std_bytes = parse_hex_bytes(program.get<std::string>("--std-bytes"));
     if (program.get<bool>("--out0")) g_out0.store(true);
     g_out_byte = program.get<int>("--out-byte");
     const std::string device_filter = program.get<std::string>("--device");
@@ -609,6 +637,49 @@ int main(int argc, char** argv) {
 
     if (master.debugFlags().isEnabled("coe-reads", safe.slaveIndex())) {
         dumpSafetyCoE(safe.slave(), safe.slaveIndex());
+    }
+
+    for (const auto& spec :
+         program.get<std::vector<std::string>>("--sdo-write")) {
+        unsigned index = 0, sub = 0;
+        char hex[256]{};
+        if (std::sscanf(spec.c_str(), "%x:%x:%255s", &index, &sub, hex) != 3) {
+            TETHER_LOGE(TAG, "bad --sdo-write spec '{}'", spec);
+            continue;
+        }
+        std::vector<uint8_t> data;
+        for (const char* p = hex; p[0] && p[1]; p += 2) {
+            data.push_back(static_cast<uint8_t>(
+                std::strtoul(std::string(p, 2).c_str(), nullptr, 16)));
+        }
+        auto& sl = safe.slave();
+        auto err = sl.sdoWrite(static_cast<uint16_t>(index),
+                               static_cast<uint8_t>(sub),
+                               data.data(), data.size());
+        TETHER_LOGI(TAG, "SDO write 0x{:04X}:{} ({} byte(s)) -> {} "
+                    "abort=0x{:08X}", index, sub, data.size(),
+                    static_cast<int>(err), sl.lastSdoAbortCode());
+    }
+
+    for (const auto& spec :
+         program.get<std::vector<std::string>>("--apwr")) {
+        unsigned ado = 0;
+        char hex[256]{};
+        if (std::sscanf(spec.c_str(), "%x:%255s", &ado, hex) != 2) {
+            TETHER_LOGE(TAG, "bad --apwr spec '{}'", spec);
+            continue;
+        }
+        std::vector<uint8_t> data;
+        for (const char* p = hex; p[0] && p[1]; p += 2) {
+            data.push_back(static_cast<uint8_t>(
+                std::strtoul(std::string(p, 2).c_str(), nullptr, 16)));
+        }
+        const bool ok = safe.slave().apwr(static_cast<uint16_t>(ado),
+                                          data.data(),
+                                          static_cast<uint16_t>(data.size()),
+                                          500);
+        TETHER_LOGI(TAG, "APWR 0x{:04X} <- {} byte(s) -> {}", ado,
+                    data.size(), ok ? "OK" : "FAIL");
     }
 
     TETHER_LOGI(TAG, "{} on slave {}: {} safe channel(s), "

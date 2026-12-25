@@ -183,6 +183,111 @@ toSlaveConfig()` converts the Synapticon emulator config into a
   functions gate, diagnostics, proof tests) is an engineering exercise
   on top of this protocol layer.
 
+## Beckhoff TwinSAFE terminals (EL19xx / EL29xx)
+
+Findings from live bring-up against an EK1100 chain with EL1904
+(safe input) and EL2904 (safe output), via `SafetyTerminal.hpp` and
+`examples/beckhoff_safety_monitor.cpp`.
+
+### Bring-up
+
+- **Safety address** is the DIP-switch value, readable at CoE
+  `0xF980:1` (u16). `--safety-addr 111` for the EL2904 (`0x006F`),
+  `2` for the EL1904.
+- **The Parameter phase must declare exactly the SR-AppParam length
+  the slave expects — 8 bytes for EL19xx/EL29xx** (14-byte Parameter
+  PDU: 2 comm-len + 2 watchdog + 2 app-len + 8 app-params).
+  `SafetyTerminal::configure` defaults `app_parameters` to 8 zeroed
+  bytes for Beckhoff vendor (`0x00000002`) slaves when the config
+  leaves it empty.
+  - Wrong declared *length* → slave echoes Parameter politely, then
+    `Reset/InvalidCommand(0x01)` on the first ProcessData (or mid-
+    Parameter past ~PDU 14 for oversized payloads).
+  - Right length, wrong *content* → `Reset` with `data[0]=0x0E`,
+    Beckhoff's documented "module error detected on EL290x".
+- Result: **EL1904 runs fully operational** (cyclic ProcessData,
+  live input bits). **EL2904 holds a stable Data-state connection
+  but replies `FailSafeData` indefinitely** — correct behaviour, see
+  below.
+
+### EL2904 process image (verified via PDO assign/map SDOs)
+
+- `0x1C12` = `0x1600` + `0x1601` → SM2 is 8 bytes:
+  - `0x1600` (6 B): `0x7000:1` cmd (8b), `0x7001:1–4` the four safe
+    output bits, 4-bit pad, `0x7000:2` CRC0 (16b), `0x7000:3` ConnID.
+  - `0x1601` (2 B, SM2 tail): `0x7010:1–4` standard outputs + 12-bit
+    pad. Poked via `rawOutput()[6..7]` — note `exchangeViaPDO`
+    zero-fills the tail, so std bytes must be re-poked *after* each
+    `exchange()` (`--std-bytes`).
+- `0x1C13` = `0x1A00` → SM3 is 6 bytes: `0x6000:1` cmd, **8-bit pad
+  (the data byte carries nothing on a pure output terminal)**,
+  `0x6000:3` CRC0, `0x6000:4` ConnID. There is no status/ack bit in
+  the slave→master direction; FailSafeData data byte is always 0.
+
+### Observed CoE objects (EL2904, rev 0x00130000)
+
+- `0x8000` — 4×u8 safety params (standard-outs/current-measure/test
+  flags): all zero, **read-only** (`0x06010002` on write).
+- `0x800E` — 16×u16 live status/diagnosis array; entries changed
+  after the latch event (`:3` `0x6002`→`0xA002`, `:4` `0xE003`→
+  `0xF003`).
+- `0xA000` — 2×u16 live status (`0x0000`/`0x00E0` → `0x0004`/`0x0020`
+  after latch).
+- `0xF000`, `0xF008`, `0xF010`, `0xF050` — `0xF050:1`=`0x00000122`,
+  `0xF050:2`=200 (watchdog ms), `0xF010:2`=200.
+- `0xF880` — `:1` u32 `0x00260988` (same value as `0xF980:2`),
+  `:2`=`0x1021`, `:3`=`0x0914`. **Writable but guarded**: write aborts
+  `0x08000021` (local control) — the formal parameter-injection path
+  the TwinSAFE logic terminal would use.
+- `0xF980` — `:1` safety address, `:2` 4-byte connection parameter.
+- `0x6000`/`0x7000`/`0x7001`/`0x7010` — the PDO-mapped objects above,
+  SDO-readable, output objects SDO-write-rejected.
+- `0x10E0` (store code / project CRC) and `0x10F3` (diagnosis
+  history) do **not** exist on this unit.
+
+### App-parameter content validation
+
+The slave validates app-param content incrementally during the
+Parameter echo. Accepted: `00*8` and `2110140988092600` — the latter
+is exactly `[0xF880:2 LE][0xF880:3 LE][0xF880:1 LE]`, i.e. the
+slave's *stored* parameter blob echoed back. Rejected mid-Parameter
+with `0x0E`: `8809260021101409` (same words, u32 first) and
+`6F00...`. Even with the matching stored blob the slave stays in
+FailSafeData — parameter content is necessary-but-not-sufficient.
+
+### The pad nibble is live — and can latch the terminal
+
+The 4 "padding" bits in the master→slave data byte are validated by
+the slave: data byte `0xFF` made the EL2904 **stop updating SM3
+entirely** (frozen last frame, then zeros) — a latched fault in the
+safety task. It survives AL-INIT transitions and an ESC reset
+(`0x0040` 'R','E','S'); `0x0041` (μC/PDI reset) is write-protected
+and `0x1011` is absent. **Only a power cycle revives it.** Keep the
+upper nibble at 0 (`--out-byte` ≤ `0x0F`).
+
+### Why the EL2904 stays in FailSafeData
+
+Per Beckhoff docs + the Synapticon FSoE FAQ (which describes this
+exact symptom): TwinSAFE app params are **not stored** in the I/O
+terminal — the TwinSAFE logic terminal (EL6900/EL6910) distributes
+them to the terminals in the Parameter phase at *every* connection
+start, and a failure **ErrAck** (plus `Run`) is required at startup
+— driven via TwinSAFE group alias ports, not the FSoE payload. The
+stored safety params (`0x8000`) are CoE read-only and no valid
+project CRC exists on the device, so outputs hold safe state by
+design. Whether ErrAck can be reproduced without a logic terminal
+(pad-bit? `0x7010`? `0xF880` parameter injection?) is an open
+experiment — the EL2904 LEDs encode the actual wait-state reason.
+
+### Monitor diagnostic flags (all in `beckhoff_safety_monitor`)
+
+`--device`, `--safety-addr`, `--conn-id`, `--safe-in/out-bytes`,
+`--safety-level`, `--watchdog-ms`, `--app-params "AA BB"`,
+`--out0`, `--out-byte`, `--std-bytes "AA BB"`, `--failsafe`,
+`--sdo-write IDX:SUB:HEX`, `--apwr ADO:HEX`, and debug channels
+`fsoe`, `fsoe-raw` (wire hex), `fsoe-sequence`, `fsoe-crc`,
+`coe-reads` (extended object/PDO-map dump).
+
 ## See also
 
 - [FSoE CRC Resync](FSoECrcResync.md) — native CRC resynchronization
