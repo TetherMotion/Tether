@@ -29,6 +29,26 @@ set(TETHER_CONTROLS_SOURCES
     # Pressure-advance calibration + flow-rate analysis
     ${TETHER_ROOT}/src/control/extrusion/PressureAdvanceCalibrator.cpp
     ${TETHER_ROOT}/src/control/extrusion/FlowRateAnalyzer.cpp
+    # Torque-mode servo axis (LQI + disturbance observer, physical params)
+    ${TETHER_ROOT}/src/control/motion/ServoAxisLQIBackend.cpp
+    # Generic oven thermal control (physical-parameter profile tracking)
+    ${TETHER_ROOT}/src/control/thermal/OvenThermalModel.cpp
+    ${TETHER_ROOT}/src/control/thermal/OvenSOPDTModel.cpp
+    ${TETHER_ROOT}/src/control/thermal/SOPDTParameterEstimator.cpp
+    ${TETHER_ROOT}/src/control/thermal/TemperatureProfile.cpp
+    ${TETHER_ROOT}/src/control/thermal/ActuationGovernor.cpp
+    ${TETHER_ROOT}/src/control/thermal/ThermalParameterEstimator.cpp
+    ${TETHER_ROOT}/src/control/thermal/OvenAutotune.cpp
+    ${TETHER_ROOT}/src/control/thermal/OvenController.cpp
+    ${TETHER_ROOT}/src/control/thermal/OvenLQIBackend.cpp
+    # Multi-zone temperature-gradient supervisory layer
+    ${TETHER_ROOT}/src/control/thermal/OvenGradientController.cpp
+    # Centralized MIMO LQG gradient controller (coupled-zone state feedback)
+    ${TETHER_ROOT}/src/control/thermal/OvenGradientLQGController.cpp
+    # Coupled MIMO physical-parameter estimator (per-zone integral regression)
+    ${TETHER_ROOT}/src/control/thermal/OvenCoupledParameterEstimator.cpp
+    # Industrial curve presets + process-window validation
+    ${TETHER_ROOT}/src/control/thermal/ThermalCurve.cpp
 )
 
 # Filter to only existing files

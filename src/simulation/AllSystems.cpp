@@ -96,6 +96,9 @@ std::unique_ptr<DynamicalSystem> createSystem(int systemId) {
         case 69: return std::make_unique<ActiveSeismicIsolationBench>();
         case 70: return std::make_unique<OpticalTweezersTrap>();
 
+        // Extrusion / 3D printing (71)
+        case 71: return std::make_unique<ExtruderMeltZone>();
+
         default: return nullptr;
     }
 }
@@ -172,11 +175,12 @@ std::vector<std::pair<int, const char*>> listSystems() {
         {68, "Pound-Drever-Hall Lock"},
         {69, "Active Seismic Isolation Bench"},
         {70, "Optical Tweezers Trap"},
+        {71, "Extruder Melt Zone"},
     };
 }
 
 int systemCount() {
-    return 70;
+    return 71;
 }
 
 } // namespace Simulation

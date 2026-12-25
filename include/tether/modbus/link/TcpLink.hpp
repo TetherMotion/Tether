@@ -5,6 +5,7 @@
 #pragma once
 
 #include <atomic>
+#include <shared_mutex>
 
 #include "tether/modbus/link/ILink.hpp"
 
@@ -42,6 +43,13 @@ private:
     /// Socket fd — atomic: close() runs on the owner thread while
     /// read()/write()/isOpen() may run on invoker/rx threads.
     std::atomic<int> fd_{-1};
+    /// Serializes fd lifecycle against in-flight I/O. read()/write()
+    /// hold a shared lock for their whole poll+syscall sequence; open()
+    /// and the ::close() half of close() take the unique lock. Without
+    /// this, close() could ::close() the descriptor while another
+    /// thread is inside poll()/recv()/send() on it — TSAN flags it and
+    /// a recycled fd number could silently redirect the I/O.
+    std::shared_mutex ioM_;
     std::function<void(bool, std::span<const uint8_t>)> tap_;
 };
 
@@ -64,6 +72,8 @@ private:
     bool        reuseAddr_ = true;
     /// Listen fd — atomic: accept() polls while close() runs elsewhere.
     std::atomic<int> fd_{-1};
+    /// Same close-vs-accept() serialization as TcpLink::ioM_.
+    std::shared_mutex ioM_;
 };
 
 } // namespace tether::modbus

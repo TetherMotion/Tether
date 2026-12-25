@@ -153,6 +153,13 @@ struct MotionPlanConfig {
     /**Position tolerance for segment transitions */
     T positionTolerance = T(1e-9);
 
+    /**Corner blend tolerance passed to the path builder.  0 selects
+       ExactPath mode (no geometric blending) — the planner still
+       enforces corner velocities through junction stamps, corners just
+       stay sharp.  Geometric blending is expensive in unoptimized
+       builds, so test/simulation frontends may want 0 here. */
+    T blendTolerance = T(0.1);
+
     /**
      * ReNURBS configuration (analytical NURBS representation of the
      * velocity/acceleration/jerk/time profiles). When enabled, the
@@ -231,7 +238,7 @@ public:
      * @brief Construct from path, velocity profile, and kinematic limits
      *
      * The limits are stored for reference and downstream use (e.g. by
-     * the motion replanner). The velocity profile is consumed as-is —
+     * the live tuner). The velocity profile is consumed as-is —
      * no post-hoc smoothing is applied. The profiler that produced the
      * profile is responsible for respecting all constraints.
      *
@@ -322,9 +329,11 @@ public:
 
         // Use tabulated profile (the analytical source may reference
         // a path pointer that is stale after a move; the tabulated
-        // profile is always valid).
+        // profile is always valid). Position-only evaluation avoids
+        // the order-2 tangent/curvature pass, which can throw on
+        // degenerate junctions.
         T arcLength = profile_->arcLengthAt(effectiveTime);
-        return path_.evaluateAtArcLength(arcLength).position;
+        return path_.evaluatePositionOnlyAtArcLength(arcLength);
     }
 
     /**
@@ -656,11 +665,8 @@ private:
         // Compute velocity vector
         state.velocity = pathEval.tangent * state.pathVelocity;
 
-        // Get curvature. The evaluation above already computed it
-        // analytically from the same inversion — re-querying it through
-        // curvatureAtArcLength() would repeat the arc-length inversion,
-        // which is the dominant cost of this function.
-        state.curvature = pathEval.curvature;
+        // Get curvature
+        state.curvature = path_.curvatureAtArcLength(state.arcLength);
 
         // Get acceleration and jerk directly from the profile.
         state.pathAcceleration = profile_->accelerationAt(state.arcLength) * currentFeedOverride_;
@@ -677,10 +683,7 @@ private:
         // Centripetal acceleration: a_cent = v² · κ
         T v = std::abs(state.pathVelocity);
         T centripetalMag = v * v * state.curvature;
-        // Use the analytic normal from the path evaluation (exact curvature
-        // direction) instead of finite-differencing the tangent — the FD
-        // version cost two additional arc-length inversions per sample.
-        Point normal = pathEval.normal;
+        Point normal = computeNormal(pathEval.tangent, state.arcLength);
         Point centripetalAccel = normal * centripetalMag;
 
         state.acceleration = tangentialAccel + centripetalAccel;
@@ -805,11 +808,15 @@ public:
         // Build path with corner blending using the new geometry core.
         PathBuilderAdapter<Dim, T> pathBuilder;
         tether::motion::BlendSpec blendSpec;
-        // Use a sensible default tolerance for blending. The BlendSpec
-        // default is 0, which fails validation for multi-segment paths.
-        blendSpec.tolerance = 0.1;  // 0.1 mm corner tolerance
+        // Blend tolerance comes from the config (default 0.1 mm). 0
+        // selects ExactPath below — geometric blending is expensive in
+        // unoptimized builds and the planner enforces corner velocities
+        // through junction stamps either way.
+        blendSpec.tolerance = static_cast<double>(config_.blendTolerance);
         blendSpec.continuity = tether::motion::Continuity::G2;
         blendSpec.maxBlendFraction = 0.25;
+        if (config_.blendTolerance == T(0))
+            blendSpec.mode = tether::motion::PathMode::ExactPath;
         auto pathResult = pathBuilder.build(segments, blendSpec);
 
         if (!pathResult.success || pathResult.path.numSegments() == 0) {
@@ -911,7 +918,15 @@ private:
             case ProfilerType::AnalyticalTOPPRA:
                 return std::make_unique<analytical::AnalyticalTOPPRA<Dim, T>>(limits_);
             case ProfilerType::AnalyticalJerkLimitedTOPPRA:
-                return std::make_unique<analytical::AnalyticalJerkLimitedTOPPRA<Dim, T>>(limits_);
+                // buildHybrid=false: the returned VelocityProfile samples
+                // from the SSR (exact source); the Hybrid is an optional
+                // side product for s-domain consumers that costs ~30 s /
+                // ~55k elements on BenchLayer-scale paths because its
+                // certificates cannot converge where v ~ sqrt(s) near
+                // stops. Nothing in the MotionPlanBuilder path consumes
+                // hybridSource(), so building it here is pure overhead.
+                return std::make_unique<analytical::AnalyticalJerkLimitedTOPPRA<Dim, T>>(
+                    limits_, /*buildHybrid=*/false);
             case ProfilerType::ParetoTimeEnergy:
             default:
                 return std::make_unique<analytical::ParetoTimeEnergyOptimalVelocityPlanner<Dim, T>>(limits_);

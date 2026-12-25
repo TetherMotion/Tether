@@ -476,10 +476,25 @@ public:
     // -- Custom PDO mapping --------------------------------------------------
 
     /**
-     * @brief Define a custom RxPDO mapping from register entries.
+     * @brief Write and register one custom PDO mapping.
      *
-     * Writes the PDO mapping object (SDO) on the slave and stores the
-     * field layout for later buffer registration and data extraction.
+     * This is the canonical custom-PDO API.  Build a PDO::CustomMapping
+     * from object-dictionary descriptors, mutate it locally as needed,
+     * then pass it here.  The complete mapping object is written atomically
+     * (clear count, write entries, restore count) as required by CiA 301.
+     *
+     * @param mapping  PDO mapping object index, direction, and ordered entries
+     * @return SlaveError::Ok on success
+     */
+    virtual SlaveError configureCustomPDO(const PDO::CustomMapping& mapping);
+
+    /**
+     * @brief Compatibility wrapper around configureCustomPDO().
+     *
+     * New code should build a PDO::CustomMapping explicitly and call
+     * configureCustomPDO().  This wrapper writes the PDO mapping object (SDO)
+     * on the slave and stores the field layout for later buffer registration
+     * and data extraction.
      *
      * @param pdo_index   PDO mapping object index (e.g. 0x1601)
      * @param entries     Initializer list of CustomPDOMappingEntry (register pointers)
@@ -501,9 +516,12 @@ public:
         std::initializer_list<CustomPDOMappingEntry> entries);
 
     /**
-     * @brief Define a custom TxPDO/RxPDO mapping from a span of register
-     * entries (same as the initializer-list overload, but accepts
-     * dynamically-built entry tables — e.g. generated from an ESI).
+     * @brief Compatibility wrapper for dynamically-built entry spans.
+     *
+     * Despite the historical TxPDO name, @p direction selects the actual
+     * direction.  New code should use PDO::CustomMapping and
+     * configureCustomPDO(), which make the direction part of the mapping
+     * object instead of an overload suffix.
      *
      * @param pdo_index   PDO mapping object index (e.g. 0x1A01)
      * @param entries     Span of CustomPDOMappingEntry (register pointers)
@@ -963,7 +981,7 @@ protected:
         uint16_t pdo_index,
         PDO::PDODirection direction,
         uint16_t total_size,
-        std::vector<CustomPDOFieldLayout>&& fields);
+        std::vector<PDO::FieldLayout>&& fields);
 
     SlaveError registerExistingPDO(uint16_t pdo_index,
                                    PDO::PDODirection direction);

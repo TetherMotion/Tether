@@ -30,6 +30,7 @@ extensions = [
     'breathe',
     'exhale',
     'myst_parser',
+    'sphinx.ext.mathjax',
 ]
 
 templates_path = ['_templates']
@@ -155,8 +156,10 @@ exhale_args = {
 
 # MyST configuration
 myst_enable_extensions = [
+    'amsmath',
     'colon_fence',
     'deflist',
+    'dollarmath',
     'fieldlist',
     'html_admonition',
     'html_image',
@@ -250,11 +253,14 @@ def setup(app):
             r'|Error in postfix expression'
             r'|Parsing of expression failed'
             r'|duplicate label'
+            # Sphinx's cfamily parser cannot handle adjacent string-literal
+            # concatenation ("a" "b") in variable initializers — perfectly
+            # valid C++ that Doxygen renders verbatim into the decl.
+            r'|Invalid C\+\+ declaration'
         )
 
         def filter(self, record):
             if (record.levelno == logging.WARNING
-                    and getattr(record, 'type', None) is None
                     and self._pattern.search(record.getMessage())):
                 record.type = 'doxygen_artifact'
             return True

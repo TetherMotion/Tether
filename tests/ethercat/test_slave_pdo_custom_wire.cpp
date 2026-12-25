@@ -209,11 +209,14 @@ TEST_F(CustomPdoWireTest, RegisterExistingPDOErrors) {
     EXPECT_EQ(slave.registerExistingTxPDO(0x1A00),
               SlaveError::PDOMappingFailed);
 
-    // Non-byte-aligned bit length → unsupported.
+    // Bit-level mappings are valid CiA 301 mappings.  They occupy whole
+    // process-data bytes rounded up, even though typed field accessors only
+    // work for byte-aligned fields.
+    addOD(slave_, 0x1A00, 0, 0x0005, 8, 0x03, {1});
     addOD(slave_, 0x1A00, 1, 0x0007, 32, 0x03,
-          {0x03, 0x00, 0x41, 0x60});        // 3 bits — not aligned
-    EXPECT_EQ(slave.registerExistingTxPDO(0x1A00),
-              SlaveError::PDOMappingFailed);
+          {0x03, 0x00, 0x41, 0x60});        // 3 bits
+    EXPECT_EQ(slave.registerExistingTxPDO(0x1A00), SlaveError::Ok);
+    EXPECT_EQ(slave.customPDOSize(0x1A00), 1);
 }
 
 TEST_F(CustomPdoWireTest, AccessorsAndClear) {

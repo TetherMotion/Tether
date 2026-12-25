@@ -44,10 +44,13 @@
 
 #include "slave/profiles/ProfileSlave.hpp"
 #include "profiles/cia401/CiA401Defs.hpp"
+#include "tether/slave/BeckhoffExactEmulator.hpp"
 
 #include <array>
 #include <atomic>
 #include <functional>
+
+namespace EtherCAT::Beckhoff::Esi { struct DeviceDef; }
 
 namespace EtherCAT {
 namespace slave {
@@ -90,6 +93,12 @@ struct CiA401SlaveConfig {
     bool supportsDC = true;
     uint32_t defaultCycleTime = 1000000;  // 1ms
     
+    // Exact Beckhoff ESI device description.  When non-null the slave
+    // serves the device's real SII category data and maps the simple
+    // CiA401-style simulation signals into the bit-exact process-data
+    // positions instead of the legacy packed CiA401 layout.
+    const EtherCAT::Beckhoff::Esi::DeviceDef* esiDevice = nullptr;
+
     // Logging
     SlaveLogConfig logConfig;
 };
@@ -306,6 +315,24 @@ public:
      */
     using InterruptCallback = std::function<void(size_t group, uint8_t changedBits)>;
     void setInterruptCallback(InterruptCallback callback);
+
+    // ========================================================================
+    // Exact-device simulation variables
+    // ========================================================================
+
+    using SimulationVariable = BeckhoffExactEmulator::Variable;
+
+    /**
+     * Simulation variables exposed by the exact Beckhoff device behavior
+     * (encoder position/velocity, drive digital inputs/faults, serial peer
+     * bytes, power measurements, safe inputs, ...).  Empty for devices that
+     * only have plain digital/analog channels.
+     */
+    const std::vector<SimulationVariable>& simulationVariables() const;
+    /**Write one simulation variable.  Returns false for unknown/read-only keys. */
+    bool setSimulationVariable(const std::string& key, double value);
+    /**Read one simulation variable (0 for unknown keys). */
+    double simulationVariable(const std::string& key) const;
     
     // ========================================================================
     // Error Handling
@@ -348,21 +375,21 @@ private:
     CiA401SlaveConfig ioConfig_;
     
     // Digital I/O storage (max 32 bytes each = 256 bits)
-    std::array<uint8_t, 32> digitalInputs_;
-    std::array<uint8_t, 32> digitalOutputs_;
-    std::array<uint8_t, 32> digitalInputPolarity_;
-    std::array<uint8_t, 32> digitalOutputPolarity_;
-    std::array<uint8_t, 32> digitalOutputErrorMode_;
-    std::array<uint8_t, 32> digitalOutputErrorValue_;
-    std::array<uint8_t, 32> digitalInterruptMask_;
-    std::array<uint8_t, 32> previousDigitalInputs_;  // For interrupt detection
+    std::array<uint8_t, 64> digitalInputs_;
+    std::array<uint8_t, 64> digitalOutputs_;
+    std::array<uint8_t, 64> digitalInputPolarity_;
+    std::array<uint8_t, 64> digitalOutputPolarity_;
+    std::array<uint8_t, 64> digitalOutputErrorMode_;
+    std::array<uint8_t, 64> digitalOutputErrorValue_;
+    std::array<uint8_t, 64> digitalInterruptMask_;
+    std::array<uint8_t, 64> previousDigitalInputs_;  // For interrupt detection
     
     // Analog I/O storage (max 8 channels each)
-    std::array<int16_t, 8> analogInputs_;
-    std::array<int16_t, 8> analogOutputs_;
-    std::array<int16_t, 8> analogInputOffset_;
-    std::array<float, 8> analogInputGain_;
-    std::array<int16_t, 8> analogOutputErrorValue_;
+    std::array<int16_t, 32> analogInputs_;
+    std::array<int16_t, 32> analogOutputs_;
+    std::array<int16_t, 32> analogInputOffset_;
+    std::array<float, 32> analogInputGain_;
+    std::array<int16_t, 32> analogOutputErrorValue_;
     
     // Interrupt configuration
     bool interruptGlobalEnable_ = false;
@@ -387,6 +414,22 @@ private:
         size_t analogOutputSize = 0;
     } pdoLayout_;
     
+    // Exact Beckhoff process-data mapping (active when
+    // ioConfig_.esiDevice is non-null).  Positions are bit offsets in
+    // SlaveCore::processDataRAM_, not byte offsets in a concatenated PDO.
+    struct ExactBitEntry {
+        size_t channel = 0;
+        uint32_t ram_bit = 0;
+    };
+    std::vector<ExactBitEntry> exactDi_;
+    std::vector<ExactBitEntry> exactDo_;
+    std::vector<ExactBitEntry> exactAi_;
+    std::vector<ExactBitEntry> exactAo_;
+    bool exactEsi_ = false;
+    std::unique_ptr<BeckhoffExactEmulator> exactBehavior_;
+
+    void buildExactEsiLayout();
+
     // SDO handlers
     SDOAbortCode readDigitalInput(uint16_t index, uint8_t subindex,
                                    uint8_t* data, size_t& len);

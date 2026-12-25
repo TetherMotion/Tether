@@ -1,3 +1,4 @@
+#include <format>
 #include "logging/DeduplicatingLogger.hpp"
 
 namespace Tether {

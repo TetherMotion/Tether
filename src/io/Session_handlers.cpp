@@ -56,6 +56,22 @@ void validateFunctionReturn(const SchemaCatalog* catalog, const FunctionReturn& 
     }
 }
 #endif // TETHER_IO_FUNCTIONS_ENABLED
+/** Current catalog slot for an entry's schema, falling back to the slot
+ * captured at registration time. Slots are dense indices into the catalog's
+ * key-sorted vector, so install() renumbers them whenever the key set
+ * changes (e.g. a second schema group merging into a shared server graph).
+ * Entries registered before such a merge would otherwise report stale slots
+ * in their descriptors. */
+uint32_t currentSchemaSlot(const SchemaCatalog* catalog, const EntryView& entry) {
+#if TETHER_IO_SCHEMA_ENABLED
+    if (catalog && entry.schemaRef().key != SchemaKey{}) {
+        if (const auto slot = catalog->slotForKey(entry.schemaRef().key)) return *slot;
+    }
+#else
+    (void)catalog;
+#endif
+    return entry.schemaSlot();
+}
 
 } // namespace
 
@@ -70,11 +86,11 @@ namespace {
  *            [element_type U8][value_size U8][max_value_size U16].
  * Used only when ENCODING_FEATURE_TYPED_DESCRIPTORS was negotiated.
  */
-void putEntryType(BufWriter& w, const EntryView& e) {
+void putEntryType(BufWriter& w, const EntryView& e, const SchemaCatalog* catalog) {
     const bool schemaTyped = e.schemaRef().key != SchemaKey{};
     w.putU8(static_cast<uint8_t>(
         schemaTyped ? EntryTypeTag::Schema : EntryTypeTag::Flat));
-    w.putU32(schemaTyped ? e.schemaSlot() : 0);
+    w.putU32(schemaTyped ? currentSchemaSlot(catalog, e) : 0);
     w.putU8(schemaTyped ? 0 : static_cast<uint8_t>(e.valueType()));
     w.putU8(schemaTyped ? 0 : static_cast<uint8_t>(e.elementType()));
     w.putU8(schemaTyped ? 0 : e.valueSize());
@@ -82,6 +98,54 @@ void putEntryType(BufWriter& w, const EntryView& e) {
 }
 
 } // namespace
+
+SchemaSlot Session::effectiveSchemaSlot(SchemaSlot slot, const SchemaRef& schema,
+                                        ValueType type) {
+    if (slot != 0 || !schemaCatalog_ || !schemaCatalog_->graph()) return slot;
+    if (schema.key != SchemaKey{}) {
+        if (const auto resolved = schemaCatalog_->slotFor(schema)) return *resolved;
+    }
+    const uint64_t cacheKey = (static_cast<uint64_t>(schemaEpoch_) << 8) |
+                              static_cast<uint8_t>(type);
+    if (const auto it = legacyTypeSlots_.find(cacheKey); it != legacyTypeSlots_.end()) {
+        return it->second;
+    }
+    SchemaSlot resolved = 0;
+    const auto manifests = schemaCatalog_->manifest();
+    for (size_t i = 0; i < manifests.size(); ++i) {
+        const auto* node = schemaCatalog_->graph()->find(manifests[i].ref.key);
+        if (!node) continue;
+        bool match = false;
+        switch (node->kind) {
+        case SchemaKind::Scalar:
+        case SchemaKind::Enum:
+            match = node->scalarType == type;
+            break;
+        case SchemaKind::String:
+            match = type == ValueType::String;
+            break;
+        case SchemaKind::Bytes:
+            match = type == ValueType::Binary;
+            break;
+        case SchemaKind::Struct:
+            match = type == ValueType::Struct;
+            break;
+        case SchemaKind::FixedArray:
+        case SchemaKind::DynamicArray:
+        case SchemaKind::Map:
+            match = type == ValueType::Array;
+            break;
+        default:
+            break;
+        }
+        if (match) {
+            resolved = static_cast<SchemaSlot>(i);
+            break;
+        }
+    }
+    legacyTypeSlots_[cacheKey] = resolved;
+    return resolved;
+}
 
 void Session::handleListParamsReq(const uint8_t* body, size_t len) {
     if (len < 8) { sendError(ErrorCode::InvalidMessage, "ListParamsReq too short"); return; }
@@ -111,8 +175,9 @@ void Session::handleListParamsReq(const uint8_t* body, size_t len) {
     w.putU64(schemaEpoch_);
     for (const auto& e : entries) {
         w.putU64(e.id());
-        if (typed) putEntryType(w, e);
-        else       w.putU32(e.schemaSlot());
+        if (typed) putEntryType(w, e, schemaCatalog_);
+        else       w.putU32(effectiveSchemaSlot(e.schemaSlot(), e.schemaRef(),
+                                                e.valueType()));
         w.putU32(e.flags());
         w.putStr16(e.name().data(), e.name().size());
         w.putStr16(e.description().data(), e.description().size());
@@ -148,8 +213,9 @@ void Session::handleListSignalsReq(const uint8_t* body, size_t len) {
     w.putU64(schemaEpoch_);
     for (const auto& e : entries) {
         w.putU64(e.id());
-        if (typed) putEntryType(w, e);
-        else       w.putU32(e.schemaSlot());
+        if (typed) putEntryType(w, e, schemaCatalog_);
+        else       w.putU32(effectiveSchemaSlot(e.schemaSlot(), e.schemaRef(),
+                                                e.valueType()));
         w.putU32(e.flags());
         w.putStr16(e.name().data(), e.name().size());
         w.putStr16(e.description().data(), e.description().size());
@@ -375,7 +441,11 @@ void Session::handleConfigureStreamReq(const uint8_t* body, size_t len) {
     }
 
     triggerMode_      = static_cast<TriggerMode>(trigMode);
-    const uint64_t intervalUs = static_cast<uint64_t>(intervalMs) * 1000ULL;
+    // High-bit tagged intervals are microsecond-resolution (sub-ms cadences
+    // for high-rate state streaming); plain values stay milliseconds.
+    const uint64_t intervalUs = (intervalMs & 0x80000000u)
+        ? static_cast<uint64_t>(intervalMs & 0x7fffffffu)
+        : static_cast<uint64_t>(intervalMs) * 1000ULL;
     intervalUs_       = static_cast<uint32_t>(std::min<uint64_t>(
         std::max<uint64_t>(1, intervalUs), std::numeric_limits<uint32_t>::max()));
     chunkSize_        = chunk;
@@ -419,11 +489,12 @@ void Session::handleConfigureStreamReq(const uint8_t* body, size_t len) {
             const bool schemaTyped = slot.entry.schemaRef().key != SchemaKey{};
             w.putU8(static_cast<uint8_t>(
                 schemaTyped ? EntryTypeTag::Schema : EntryTypeTag::Flat));
-            w.putU32(schemaTyped ? slot.entry.schemaSlot() : 0);
+            w.putU32(schemaTyped ? currentSchemaSlot(schemaCatalog_, slot.entry) : 0);
             w.putU8(schemaTyped ? 0 : static_cast<uint8_t>(slot.entry.valueType()));
             w.putU8(schemaTyped ? 0 : static_cast<uint8_t>(slot.entry.elementType()));
         } else {
-            w.putU32(slot.entry.schemaSlot());
+            w.putU32(effectiveSchemaSlot(slot.entry.schemaSlot(), slot.entry.schemaRef(),
+                                        slot.entry.valueType()));
         }
         w.putU8(slot.valueSize);
     }
@@ -633,7 +704,9 @@ void Session::handleSnapshotParamsReq(const uint8_t* body, size_t len) {
         value.id = id;
         value.typeTag = static_cast<uint8_t>(
             schemaTyped ? EntryTypeTag::Schema : EntryTypeTag::Flat);
-        value.schemaSlot = schemaTyped ? e.schemaSlot() : 0;
+        value.schemaSlot = schemaTyped ? currentSchemaSlot(schemaCatalog_, e)
+            : (typed ? 0u : effectiveSchemaSlot(e.schemaSlot(), e.schemaRef(),
+                                                e.valueType()));
         value.valueType = schemaTyped ? 0 : static_cast<uint8_t>(e.valueType());
         value.elementType = schemaTyped ? 0 : static_cast<uint8_t>(e.elementType());
         value.valueSize = e.valueSize();
@@ -725,7 +798,9 @@ void Session::handleSnapshotSignalsReq(const uint8_t* body, size_t len) {
         value.id = id;
         value.typeTag = static_cast<uint8_t>(
             schemaTyped ? EntryTypeTag::Schema : EntryTypeTag::Flat);
-        value.schemaSlot = schemaTyped ? e.schemaSlot() : 0;
+        value.schemaSlot = schemaTyped ? currentSchemaSlot(schemaCatalog_, e)
+            : (typed ? 0u : effectiveSchemaSlot(e.schemaSlot(), e.schemaRef(),
+                                                e.valueType()));
         value.valueType = schemaTyped ? 0 : static_cast<uint8_t>(e.valueType());
         value.elementType = schemaTyped ? 0 : static_cast<uint8_t>(e.elementType());
         value.valueSize = e.valueSize();
@@ -981,7 +1056,8 @@ void Session::handleListFunctionsReq(const uint8_t* body, size_t len) {
             writeString(parameter.name);
             writeString(parameter.description);
             w.putU32(functionParameterKey(parameter, position));
-            w.putU32(parameter.schemaSlot);
+            w.putU32(effectiveSchemaSlot(parameter.schemaSlot, parameter.schema,
+                                        parameter.type));
             w.putU32(parameter.flags());
             if (parameter.hasDefault) {
                 w.putVarint(static_cast<uint32_t>(parameter.defaultValue.size()));
@@ -998,7 +1074,7 @@ void Session::handleListFunctionsReq(const uint8_t* body, size_t len) {
         if (result.present) {
             writeString(result.name);
             writeString(result.description);
-            w.putU32(result.schemaSlot);
+            w.putU32(effectiveSchemaSlot(result.schemaSlot, result.schema, result.type));
             w.putU32(result.enumReference != 0 ? FunctionParameterFlags::HasEnum : 0);
             w.putU32(static_cast<uint32_t>(result.metadata.size()));
             for (const auto& [key, value] : result.metadata) {

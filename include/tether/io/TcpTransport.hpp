@@ -33,6 +33,7 @@ public:
 
     bool send(const uint8_t* data, size_t len) override;
     size_t receive(uint8_t* buf, size_t maxLen, uint32_t timeoutMs) override;
+    size_t receiveUs(uint8_t* buf, size_t maxLen, uint32_t timeoutUs) override;
     void close() override;
     bool isConnected() const override;
 
@@ -54,6 +55,12 @@ private:
  */
 std::unique_ptr<TcpTransport> tcpConnect(const char* host, uint16_t port,
                                          uint32_t timeoutMs = 5000);
+
+/** Connect to a Unix-domain SOCK_STREAM path.  Returns a transport
+ *  wrapping the connected fd (the TcpTransport byte-stream ops work
+ *  unchanged on UDS), or nullptr on failure. */
+std::unique_ptr<TcpTransport> unixConnect(const char* path,
+                                          uint32_t timeoutMs = 5000);
 
 /**
  * @class TcpTransportServer
@@ -79,6 +86,25 @@ public:
 private:
     uint16_t port_;
     std::string bindAddress_;
+    int backlog_;
+    std::atomic<int> listenFd_{-1};
+    std::atomic<bool> listening_{false};
+};
+
+/** Unix-domain SOCK_STREAM listener.  The path is unlinked on start
+ *  (stale socket) and on stop. */
+class UnixTransportServer : public ITransportServer {
+public:
+    explicit UnixTransportServer(std::string path, int backlog = 4);
+    ~UnixTransportServer() override;
+
+    bool start() override;
+    void stop() override;
+    std::unique_ptr<ITransport> accept() override;
+    bool isListening() const override;
+
+private:
+    std::string path_;
     int backlog_;
     std::atomic<int> listenFd_{-1};
     std::atomic<bool> listening_{false};

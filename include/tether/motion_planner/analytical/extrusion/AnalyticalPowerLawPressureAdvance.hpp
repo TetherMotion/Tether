@@ -24,7 +24,8 @@
  *     Gauss-Legendre quadrature (non-integer n)
  *
  * With smoothing, the offset uses the continuous-time smoothed velocity
- * v_e_smooth(t) (rectangular-window convolution, see AnalyticalExtrusionTypes).
+ * v_e_smooth(t) (Klipper triangular-kernel convolution, see
+ * AnalyticalExtrusionTypes).
  *
  * Newtonian limit: n=1, K_base = PressureAdvance/A_f → δe = PressureAdvance · v_e (linear PressureAdvance).
  *

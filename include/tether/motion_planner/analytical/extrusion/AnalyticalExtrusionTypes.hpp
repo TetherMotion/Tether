@@ -421,16 +421,95 @@ private:
 };
 
 // ============================================================================
-// Continuous-time smoothing (rectangular window convolution)
+// Continuous-time smoothing (Klipper triangular kernel convolution)
 // ============================================================================
 
+namespace detail {
+
+/// Antiderivative ∫₀^τ v(s) ds for power-basis v(s) = c0 + c1·s + c2·s² + c3·s³.
+inline double velAntideriv0(double c0, double c1, double c2, double c3,
+                            double tau) {
+    return tau * (c0 + tau * (0.5 * c1
+                  + tau * ((1.0 / 3.0) * c2 + tau * 0.25 * c3)));
+}
+
+/// Antiderivative ∫₀^τ s·v(s) ds for the same power-basis velocity.
+inline double velAntideriv1(double c0, double c1, double c2, double c3,
+                            double tau) {
+    return tau * tau * (0.5 * c0 + tau * ((1.0 / 3.0) * c1
+                        + tau * (0.25 * c2 + tau * 0.2 * c3)));
+}
+
 /**
- * @brief Continuous-time centered moving average of the path velocity.
+ * @brief Klipper triangular-kernel smoothed velocity, closed form.
  *
- * Computes v_smooth(t) = (1/T_s) ∫_{t-T_s/2}^{t+T_s/2} v(τ) dτ
+ * Implements the upstream kin_extruder.c smoothing exactly:
  *
- * Since v(τ) is piecewise polynomial, this integral is evaluated in closed
- * form by splitting at arc boundaries within the window.
+ *   v_smooth(t) = ∫_{t-hst}^{t+hst} v(x)·(hst − |t−x|) dx / hst²,
+ *   hst = smoothTime/2
+ *
+ * — a triangular (not rectangular) weighting normalized by the fixed
+ * hst², never renormalized by coverage: velocity outside the loaded
+ * trajectory contributes zero, matching upstream's null-move semantics at
+ * motion boundaries.  The triangular kernel reproduces linear velocity
+ * ramps exactly in the interior; the quadratic residual moment is hst²/6
+ * (a rectangular kernel of the same width would give hst²/3).
+ *
+ * The weight w(x) = hst − |t−x| is piecewise linear with a kink at x = t,
+ * so each arc overlap is split at x = t and integrated in closed form:
+ * with τ = x − t0 the weight becomes (w0 + w1·τ), and since v is
+ * polynomial in τ the integrand moments are polynomial antiderivatives.
+ */
+template<size_t Dim, typename T>
+double triangularSmoothedVelocity(const ExtrusionTrajectory<Dim, T>& traj,
+                                  double t, double smoothTime,
+                                  bool useExtrusionRatio) {
+    const double hst = smoothTime * 0.5;
+    const double tLo = t - hst;
+    const double tHi = t + hst;
+    const auto& arcs = traj.arcs();
+    if (arcs.empty()) return 0.0;
+
+    double integral = 0.0;
+    for (const auto& a : arcs) {
+        const double arcStart = a.t0;
+        const double arcEnd = a.t0 + a.duration;
+        const double xs = std::max(arcStart, tLo);
+        const double xe = std::min(arcEnd, tHi);
+        if (xe <= xs) continue;
+        const double ratio = useExtrusionRatio ? a.extrusionRatio : 1.0;
+        // Split the overlap at x = t (kernel kink).  Left side:
+        // w(x) = hst − (t − x) = (hst − t + t0) + τ; right side:
+        // w(x) = hst − (x − t) = (hst + t − t0) − τ.
+        struct Side { double x1, x2, w0, w1; };
+        const double lxe = std::min(xe, t);
+        const double rxs = std::max(xs, t);
+        const Side sides[2] = {
+            {xs, lxe, hst - t + a.t0, 1.0},
+            {rxs, xe, hst + t - a.t0, -1.0},
+        };
+        for (const Side& sd : sides) {
+            if (sd.x2 <= sd.x1) continue;
+            const double tau1 = sd.x1 - a.t0;
+            const double tau2 = sd.x2 - a.t0;
+            const double i0 = velAntideriv0(a.c0, a.c1, a.c2, a.c3, tau2)
+                            - velAntideriv0(a.c0, a.c1, a.c2, a.c3, tau1);
+            const double i1 = velAntideriv1(a.c0, a.c1, a.c2, a.c3, tau2)
+                            - velAntideriv1(a.c0, a.c1, a.c2, a.c3, tau1);
+            integral += ratio * (sd.w0 * i0 + sd.w1 * i1);
+        }
+    }
+    return integral / (hst * hst);
+}
+
+} // namespace detail
+
+/**
+ * @brief Continuous-time triangular-kernel smoothed path velocity.
+ *
+ * v_smooth(t) = ∫ v(x)·(hst − |t−x|) dx / hst² over [t−hst, t+hst],
+ * hst = smoothTime/2 — the upstream Klipper smoothing kernel, evaluated
+ * in closed form over the piecewise-polynomial arcs.
  *
  * @param traj The extrusion trajectory
  * @param t Query time
@@ -443,97 +522,29 @@ double smoothedPathVelocity(const ExtrusionTrajectory<Dim, T>& traj,
     if (smoothTime <= 0.0) {
         return traj.pathVelocityAtTime(t);
     }
-    const double halfWin = smoothTime * 0.5;
-    const double tLo = t - halfWin;
-    const double tHi = t + halfWin;
-    const auto& arcs = traj.arcs();
-    if (arcs.empty()) return 0.0;
-
-    double integral = 0.0;
-    double coveredTime = 0.0;
-
-    // Find arcs overlapping [tLo, tHi]
-    for (const auto& a : arcs) {
-        double arcStart = a.t0;
-        double arcEnd = a.t0 + a.duration;
-        double overlapStart = std::max(arcStart, tLo);
-        double overlapEnd = std::min(arcEnd, tHi);
-        if (overlapEnd <= overlapStart) continue;
-
-        // Local time within this arc
-        double tauStart = overlapStart - a.t0;
-        double tauEnd = overlapEnd - a.t0;
-
-        // ∫_{tauStart}^{tauEnd} v(τ) dτ = V(tauEnd) - V(tauStart)
-        // where V(τ) = c0·τ + ½·c1·τ² + ⅓·c2·τ³ + ¼·c3·τ⁴
-        double intEnd = a.c0 * tauEnd + 0.5 * a.c1 * tauEnd * tauEnd
-                        + (1.0 / 3.0) * a.c2 * tauEnd * tauEnd * tauEnd
-                        + 0.25 * a.c3 * tauEnd * tauEnd * tauEnd * tauEnd;
-        double intStart = a.c0 * tauStart + 0.5 * a.c1 * tauStart * tauStart
-                          + (1.0 / 3.0) * a.c2 * tauStart * tauStart * tauStart
-                          + 0.25 * a.c3 * tauStart * tauStart * tauStart * tauStart;
-        integral += intEnd - intStart;
-        coveredTime += overlapEnd - overlapStart;
-    }
-
-    if (coveredTime <= 0.0) return 0.0;
-    return integral / coveredTime;
+    return detail::triangularSmoothedVelocity(traj, t, smoothTime, false);
 }
 
 /**
- * @brief Continuous-time centered moving average of the extruder velocity.
+ * @brief Continuous-time triangular-kernel smoothed extruder velocity.
  *
- * v_e_smooth(t) = α_e · v_smooth(t)  (computed per-arc with correct α_e)
+ * v_e_smooth(t) — same Klipper triangular kernel as smoothedPathVelocity
+ * but with the per-arc extrusion ratio applied inside the integral, so
+ * per-segment ratios are weighted correctly (for a uniform ratio this is
+ * exactly ratio · smoothedPathVelocity).
  *
- * For uniform extrusion ratio, this is just α_e · smoothedPathVelocity.
- * For per-segment ratios, the integral is split at segment boundaries.
- */
-template<size_t Dim, typename T>
-/**
  * @param traj Trajectory providing the per-arc extrusion ratios.
  * @param t Time at which the smoothed velocity is evaluated [s].
- * @param smoothTime Averaging window width [s] (0 = no smoothing).
- * @return Window-averaged extruder velocity [mm/s].
+ * @param smoothTime Smoothing window width T_s [s] (0 = no smoothing).
+ * @return Triangular-smoothed extruder velocity [mm/s].
  */
+template<size_t Dim, typename T>
 double smoothedExtruderVelocity(const ExtrusionTrajectory<Dim, T>& traj,
                                 double t, double smoothTime) {
     if (smoothTime <= 0.0) {
         return traj.extruderVelocityAtTime(t);
     }
-    const double halfWin = smoothTime * 0.5;
-    const double tLo = t - halfWin;
-    const double tHi = t + halfWin;
-    const auto& arcs = traj.arcs();
-    if (arcs.empty()) return 0.0;
-
-    double integral = 0.0;
-    double coveredTime = 0.0;
-
-    for (const auto& a : arcs) {
-        double arcStart = a.t0;
-        double arcEnd = a.t0 + a.duration;
-        double overlapStart = std::max(arcStart, tLo);
-        double overlapEnd = std::min(arcEnd, tHi);
-        if (overlapEnd <= overlapStart) continue;
-
-        double tauStart = overlapStart - a.t0;
-        double tauEnd = overlapEnd - a.t0;
-
-        // ∫ v_e(τ) dτ = α_e · ∫ v(τ) dτ
-        double intEnd = a.extrusionRatio * (a.c0 * tauEnd
-                        + 0.5 * a.c1 * tauEnd * tauEnd
-                        + (1.0 / 3.0) * a.c2 * tauEnd * tauEnd * tauEnd
-                        + 0.25 * a.c3 * tauEnd * tauEnd * tauEnd * tauEnd);
-        double intStart = a.extrusionRatio * (a.c0 * tauStart
-                          + 0.5 * a.c1 * tauStart * tauStart
-                          + (1.0 / 3.0) * a.c2 * tauStart * tauStart * tauStart
-                          + 0.25 * a.c3 * tauStart * tauStart * tauStart * tauStart);
-        integral += intEnd - intStart;
-        coveredTime += overlapEnd - overlapStart;
-    }
-
-    if (coveredTime <= 0.0) return 0.0;
-    return integral / coveredTime;
+    return detail::triangularSmoothedVelocity(traj, t, smoothTime, true);
 }
 
 // ============================================================================

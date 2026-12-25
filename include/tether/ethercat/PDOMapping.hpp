@@ -26,11 +26,13 @@ public:
      */
     int  add_rxpdo(uint16_t slave_index, uint16_t size,
                    uint16_t pdo_index = 0x1600,
-                   PDOAddressMode mode = PDOAddressMode::Position);
+                   PDOAddressMode mode = PDOAddressMode::Position,
+                   uint8_t sync_manager = 0xff);
 
     int  add_txpdo(uint16_t slave_index, uint16_t size,
                    uint16_t pdo_index = 0x1A00,
-                   PDOAddressMode mode = PDOAddressMode::Position);
+                   PDOAddressMode mode = PDOAddressMode::Position,
+                   uint8_t sync_manager = 0xff);
 
     int  add_broadcast_rxpdo(uint16_t size, uint16_t physical_offset);
     int  add_broadcast_txpdo(uint16_t size, uint16_t physical_offset);

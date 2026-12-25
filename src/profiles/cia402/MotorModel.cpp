@@ -613,8 +613,8 @@ void MotorModel::checkFaults() {
     // Following error fault (position mode only)
     if (controlMode_ == ControlMode::Position) {
         int32_t followingError = std::abs(getFollowingError());
-        // Check against configurable window (not implemented here, using 10000)
-        if (followingError > 10000) {
+        const int32_t window = motorParams_.followingErrorWindow;
+        if (window > 0 && followingError > window) {
             if (!state_.followingErrorFault) {
                 state_.followingErrorFault = true;
                 triggerFault(0x8611);  // Following error

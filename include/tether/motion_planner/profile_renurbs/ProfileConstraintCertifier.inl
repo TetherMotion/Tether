@@ -32,9 +32,11 @@ ProfileConstraintCertificate certifyReNURBSProfile(
     auto genericConfig = detail::toGenericConfig<Dim, T>(defaultCfg, limits);
     genericConfig.certificationEpsilon = epsilon;
 
+    auto pts = detail::sampleProfileToPoints(profile);
+    const std::vector<std::vector<double>> noSplits;
     std::vector<GenericSample> samples;
     std::vector<SegmentInfo> segments;
-    detail::toGenericSamples(profile, path, samples, segments);
+    detail::toGenericSamples<Dim, T>(pts, path, noSplits, samples, segments);
 
     // Convert the ReNURBSProfile to a GenericReNURBSProfile
     auto genericProfile = fromVelocityProfile(renurbs);

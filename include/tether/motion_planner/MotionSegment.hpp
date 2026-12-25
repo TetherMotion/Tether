@@ -441,7 +441,9 @@ struct MotionSegment {
         seg.type = MotionSegmentType::ArcCCW;
         // Recompute with the correct direction. (Negating the CW sweep does
         // NOT yield the CCW sweep — the two are complementary angles, not
-        // sign-flips of each other.)
+        // sign-flips of each other: a 90° CW arc and the 90° CCW arc with
+        // the same endpoints have sweeps of -270° and +90°, and negating
+        // either one lands at the wrong endpoint.)
         seg.computeArcParameters();
         return seg;
     }
@@ -644,8 +646,8 @@ private:
      */
     void computeArcParameters() {
         // Idempotent: reset the active-axis bookkeeping this function
-        // maintains, so calling it twice (e.g. after a type change) does
-        // not double-count.
+        // maintains, so calling it twice (e.g. after a type change or from
+        // the radius overloads) does not double-count numActiveAxes.
         activeAxes.fill(false);
         numActiveAxes = 0;
 
@@ -656,18 +658,18 @@ private:
             case ArcPlane::XZ: i1 = 0; i2 = 2; break;
             case ArcPlane::YZ: i1 = 1; i2 = 2; break;
         }
-
+        
         // Compute radius from start to center
         double dx1 = startPosition[i1] - arcCenter[i1];
         double dy1 = startPosition[i2] - arcCenter[i2];
         arcRadius = std::sqrt(dx1*dx1 + dy1*dy1);
-
+        
         // Compute angles
         double startAngle = std::atan2(dy1, dx1);
         double dx2 = endPosition[i1] - arcCenter[i1];
         double dy2 = endPosition[i2] - arcCenter[i2];
         double endAngle = std::atan2(dy2, dx2);
-
+        
         // Compute sweep (CW = negative)
         arcSweep = endAngle - startAngle;
         if (type == MotionSegmentType::ArcCW) {
@@ -686,7 +688,7 @@ private:
                            ? -2.0 * MathConstants::PI
                            :  2.0 * MathConstants::PI;
         }
-
+        
         // Arc length = |sweep| * radius
         segmentLength = std::abs(arcSweep) * arcRadius;
 

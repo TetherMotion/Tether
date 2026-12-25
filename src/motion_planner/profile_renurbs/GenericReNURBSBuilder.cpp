@@ -138,6 +138,73 @@ inline SegmentQuantitySamples collectSegmentQuantitySamples(
         }
     }
 
+    // Degenerate piece: no sample falls inside [paramStart, paramEnd]
+    // (narrow blend/dwell path pieces are smaller than the profile
+    // sample spacing). Emit the two boundary-interpolated values so the
+    // quantity gets a meaningful linear curve — a constant-0 curve here
+    // would fabricate a zero (e.g. v = 0 mid-motion) and break C⁰
+    // continuity with the neighbouring pieces.
+    if (seg.q.empty() && allSamples.size() >= 2) {
+        auto interpQuantity = [&](double p) {
+            if (p <= allSamples.front().parameter) {
+                return allSamples.front().quantities[quantityIndex];
+            }
+            if (p >= allSamples.back().parameter) {
+                return allSamples.back().quantities[quantityIndex];
+            }
+            auto it = std::upper_bound(
+                allSamples.begin(), allSamples.end(), p,
+                [](double v, const GenericSample& s) {
+                    return v < s.parameter;
+                });
+            const auto& hi = *it;
+            const auto& lo = *(it - 1);
+            const double denom = hi.parameter - lo.parameter;
+            if (denom <= 0.0) {
+                return hi.quantities[quantityIndex];
+            }
+            const double alpha = (p - lo.parameter) / denom;
+            return lo.quantities[quantityIndex] * (1.0 - alpha) +
+                   hi.quantities[quantityIndex] * alpha;
+        };
+        auto interpLimit = [&](double p) {
+            constexpr double kNoLimit =
+                std::numeric_limits<double>::infinity();
+            auto limAt = [&](const GenericSample& s) {
+                return quantityIndex < s.limits.size()
+                           ? s.limits[quantityIndex]
+                           : kNoLimit;
+            };
+            if (p <= allSamples.front().parameter) {
+                return limAt(allSamples.front());
+            }
+            if (p >= allSamples.back().parameter) {
+                return limAt(allSamples.back());
+            }
+            auto it = std::upper_bound(
+                allSamples.begin(), allSamples.end(), p,
+                [](double v, const GenericSample& s) {
+                    return v < s.parameter;
+                });
+            const auto& hi = *it;
+            const auto& lo = *(it - 1);
+            const double loLim = limAt(lo), hiLim = limAt(hi);
+            const double denom = hi.parameter - lo.parameter;
+            if (denom <= 0.0 || !std::isfinite(loLim) ||
+                !std::isfinite(hiLim)) {
+                return hiLim;
+            }
+            const double alpha = (p - lo.parameter) / denom;
+            return loLim * (1.0 - alpha) + hiLim * alpha;
+        };
+
+        seg.u = {0.0, 1.0};
+        seg.q = {interpQuantity(paramStart), interpQuantity(paramEnd)};
+        if (hasPerSampleLimits) {
+            seg.limit = {interpLimit(paramStart), interpLimit(paramEnd)};
+        }
+    }
+
     return seg;
 }
 
@@ -220,6 +287,71 @@ inline GenericQuantityCurve makeConstantCurve(double val) {
     return q;
 }
 
+/**
+ * @brief Make a degree-1 B-spline interpolating the segment samples
+ *        exactly (control points = sample values, interior knots =
+ *        interior sample parameters). Used for quantities flagged via
+ *        SegmentInfo::piecewiseLinearQuantities.
+ *
+ * Exact by construction — no refinement, no control-point cap — so it
+ * cannot trip residualBudgetExhausted in the certifier.
+ */
+inline GenericQuantityCurve makePiecewiseLinearCurve(
+    const SegmentQuantitySamples& seg) {
+
+    GenericQuantityCurve q;
+
+    // Collect strictly-increasing (u, q) pairs; duplicate parameters
+    // (boundary interpolation) keep the first value.
+    std::vector<double> u, v;
+    u.reserve(seg.u.size());
+    v.reserve(seg.q.size());
+    for (std::size_t i = 0; i < seg.u.size() && i < seg.q.size(); ++i) {
+        const double uu = std::clamp(seg.u[i], 0.0, 1.0);
+        if (!u.empty() && uu <= u.back()) continue;
+        u.push_back(uu);
+        v.push_back(seg.q[i]);
+    }
+    if (u.size() < 2) {
+        return makeConstantCurve(v.empty() ? 0.0 : v.back());
+    }
+    // Ensure the curve spans the full [0,1] domain.
+    if (u.front() > 0.0) {
+        u.insert(u.begin(), 0.0);
+        v.insert(v.begin(), v.front());
+    }
+    if (u.back() < 1.0) {
+        u.push_back(1.0);
+        v.push_back(v.back());
+    }
+    if (u.size() < 2) {
+        return makeConstantCurve(v.front());
+    }
+
+    // Degree-1 B-spline: n+2 knots = {0,0} + interior sample params + {1,1}.
+    std::vector<RVec> cps;
+    cps.reserve(u.size());
+    for (double val : v) cps.push_back(RVec{val});
+    std::vector<double> weights(u.size(), 1.0);
+    std::vector<double> knots = {0.0, 0.0};
+    for (std::size_t i = 1; i + 1 < u.size(); ++i) knots.push_back(u[i]);
+    knots.push_back(1.0);
+    knots.push_back(1.0);
+
+    try {
+        q.curve = NurbsCurve(std::move(cps), std::move(weights),
+                             std::move(knots), 1);
+    } catch (const std::exception&) {
+        q.curve = std::nullopt;
+        return q;
+    }
+    q.maxResidual = 0.0;
+    q.withinEpsilon = true;
+    q.achievedContinuity = ContinuityClass::C0;
+    q.numControlPoints = u.size();
+    return q;
+}
+
 } // namespace detail
 
 // ===========================================================================
@@ -286,6 +418,8 @@ ProfileConstraintCertificate toVelocityCertificate(
     cert.compliant = generic.compliant;
     cert.lipschitzWidth = generic.lipschitzWidth;
     cert.residualBudgetExhausted = generic.residualBudgetExhausted;
+    cert.maxInterpolationError = generic.maxInterpolationError;
+    cert.interpolationCompliant = generic.interpolationCompliant;
 
     for (const auto& gv : generic.violations) {
         SegmentViolation v;
@@ -396,6 +530,16 @@ GenericReNURBSProfile buildGenericReNURBSProfile(
                 seg.quantities.push_back(
                     detail::makeConstantCurve(
                         segSamples.q.empty() ? 0.0 : segSamples.q[0]));
+                continue;
+            }
+
+            // E5-style quantities flagged for exact piecewise-linear
+            // interpolation (e.g. t(s) across a zero-velocity dwell).
+            if (std::find(si.piecewiseLinearQuantities.begin(),
+                          si.piecewiseLinearQuantities.end(), qi)
+                != si.piecewiseLinearQuantities.end()) {
+                seg.quantities.push_back(
+                    detail::makePiecewiseLinearCurve(segSamples));
                 continue;
             }
 

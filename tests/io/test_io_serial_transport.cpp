@@ -229,7 +229,7 @@ TEST(PosixSerialDriver, ReadTimeoutReturnsZero) {
     EXPECT_EQ(driver.read(buf, sizeof(buf), 20), 0u);
 }
 
-TEST(PosixSerialDriver, UnsupportedBaudFallsBackToDefault) {
+TEST(PosixSerialDriver, CustomBaudRateOpensThroughTermios2) {
     auto pty = PtyPair::create();
     ASSERT_GE(pty.masterFd, 0);
 

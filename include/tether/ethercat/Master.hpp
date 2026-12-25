@@ -25,6 +25,7 @@
  */
 
 #include <atomic>
+#include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <deque>
@@ -34,6 +35,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <type_traits>
 #include <array>
 #include <vector>
@@ -65,6 +67,7 @@
 #include "tether/ethercat/ESIFile.hpp"
 #include "tether/platform/MessageQueue.hpp"
 #include "tether/platform/EspCompat.hpp"
+#include "tether/platform/PiMutex.hpp"
 
 namespace EtherCAT {
 
@@ -106,6 +109,7 @@ namespace Raw {
 class IMotionControlLoop;
 class CyclicDatapath;
 class SlaveRegistry;
+class ProxyForwarder;
 
 class Master;
 
@@ -213,6 +217,15 @@ public:
         config_.preop_backoff_ms     = backoff_ms;
     }
 
+    /** Override the BRD scan wall-clock budget for discoverSlaves()
+     *  [ms].  Present slaves answer within milliseconds; this only
+     *  bounds how long a dead link is probed.  Default 2000 — raise
+     *  for slow-booting chains after power-on.
+     *  @param ms scan budget in milliseconds (0 = single attempt) */
+    void setDiscoveryTimeoutMs(uint32_t ms) {
+        config_.discovery_timeout_ms = ms;
+    }
+
     /** @return true if EtherCAT-over-UDP encapsulation is enabled. */
 #if TETHER_ENABLE_UDP_ENCAPSULATION
     bool isUdpEncapsulationEnabled() const { return config_.udp_encapsulation.enabled; }
@@ -246,6 +259,68 @@ public:
      * @param fd File descriptor of the socket carrying EtherCAT frames.
      */
     void setWireFd(int fd) { config_.wire_fd = fd; }
+
+    // ---- External-source PDO forwarding (EtherCAT proxy) -------------------
+
+    using ProxyForwardConfig = ::EtherCAT::ProxyForwardConfig;
+    using ProxyForwardStats  = ::EtherCAT::ProxyForwardStats;
+
+    /**
+     * @brief Configure the external-source PDO forwarding path at runtime.
+     *
+     * When enabled, the datagram-index band
+     * `[idx_base, idx_base+idx_count-1]` is reserved for a foreign EtherCAT
+     * master reachable over `ifname`: packet sockets on the proxy
+     * interface and the bus interface forward in-band PDO frames in both
+     * directions, EtherCAT frames outside the band are ignored and
+     * reported as errors, and the master's own index allocator plus the
+     * wire-socket BPF stay disjoint from the band.  An optional
+     * `ProxyPdoFilter` on the config further whitelists which logical
+     * addresses the injected datagrams may read/write and which values
+     * writes may carry — unset, only the PDO-command/index checks apply.
+     *
+     * Safe to call while running — the forwarder (re)starts and the wire
+     * socket's BPF is rewritten in place.  Disabled (the default) nothing
+     * changes: no sockets, no thread, identical frame handling.
+     *
+     * Requires a direct-EtherCAT AF_PACKET wire (not the UDP-encapsulated
+     * or stub-interface paths).  The band must lie entirely below the
+     * cyclic fastpath band (0x9C) and leave async indexes for the master.
+     *
+     * @param cfg Proxy configuration; cfg.enabled=false disables.
+     * @return true when the configuration was accepted.
+     */
+    bool setProxyForwarding(const ProxyForwardConfig& cfg);
+    /**Disable the proxy path (equivalent to setProxyForwarding({})). */
+    void clearProxyForwarding() { setProxyForwarding(ProxyForwardConfig{}); }
+    /**True while a forwarder is actively pumping frames. */
+    bool isProxyForwardingEnabled() const;
+    /**The configured (requested) proxy settings — enabled may be true
+     * even when the forwarder failed to start; check
+     * isProxyForwardingEnabled() for the live state. */
+    ProxyForwardConfig proxyForwardingConfig() const {
+        std::lock_guard<std::mutex> lk(proxy_mtx_);
+        return config_.proxy;
+    }
+    /**Forwarder counters — all zero while disabled/not running. */
+    ProxyForwardStats proxyForwardingStats() const;
+
+    /**
+     * @brief Generate the proxy access whitelist from the configured PDO
+     *        map — one window per PDO region of every slave covered by
+     *        the default and group LogicalAddressManagers.
+     *
+     * Called automatically at forwarder start when
+     * ProxyForwardConfig::filter is unset; exposed so applications can
+     * inspect the generated windows, amend them (extra rules, value
+     * constraints), and hand the result back via `cfg.filter`.
+     *
+     * The result snapshots the map at call time — slaves (re)configured
+     * afterwards require a proxy re-enable to regenerate.
+     *
+     * @param sel Which PDOs to include — empty selection covers all.
+     */
+    ProxyPdoFilter buildProxyPdoFilter(const ProxyPdoSelection& sel = {});
 
     /** Set a callback invoked when the master attempts the mailbox fallback for a slave.
      *  @param cb Called with the slave address whose mailbox fell back to defaults. */
@@ -286,7 +361,9 @@ public:
 
     /** Start master task using hardware-independent NetworkInterface.
      *  @param iface Wire interface (send/receive hooks) to use.
-     *  @param src_mac 6-byte source MAC address for outgoing frames. */
+     *  @param src_mac 6-byte source MAC address for outgoing frames.
+     *  @note Calling start() while the master is already running is a
+     *        no-op (a warning is logged); call stop() first to restart. */
     void start(const NetworkInterface& iface, const uint8_t src_mac[6]);
 
     /** Stop the master task and shut down all sub-systems. */
@@ -445,6 +522,30 @@ public:
     CyclicHealth cyclicHealth() const;
 
     /**
+     * @brief Shared realtime latency histogram pair (opt-in).
+     *
+     * Two log2-scaled nanosecond histograms instrumenting the cyclic fast
+     * path:
+     *   - tx_thread_jitter — cyclic-thread wake lateness per cycle
+     *     (woke − deadline), the dominant component of TX timing jitter;
+     *   - tx_to_rx_delay — same-packet send→kernel-RX-stamp round trip of
+     *     each in-generation cyclic LRW datagram.  EtherCAT slaves forward
+     *     frames in hardware, so this is an imperfect but useful proxy for
+     *     host kernel TX + NIC + RX-path latency (it includes neither the
+     *     RX thread's scheduling latency past the kernel stamp nor the
+     *     slave processing time, which is sub-µs per slave).
+     *
+     * Recording is enabled via rtHistograms().setEnabled(true) — when
+     * disabled the instrumented sites cost one atomic load each.  Export
+     * with rtHistograms().writeCsv(path) and visualize with
+     * tools/plot_rt_histograms.py.
+     */
+    Tether::Utils::RtHistogramPair& rtHistograms() { return rt_histograms_; }
+    const Tether::Utils::RtHistogramPair& rtHistograms() const {
+        return rt_histograms_;
+    }
+
+    /**
      * @brief Quiesce the wire exchange for mid-loop mapping mutation.
      *
      * Slave recovery re-registers PDO entries while a cyclic or async
@@ -529,6 +630,18 @@ public:
      */
     int lastTxErrno() const {
         return last_tx_errno_.load(std::memory_order_relaxed);
+    }
+
+    /**
+     * @return true while transmission is paused because the non-RT link
+     * monitor positively detects the wire carrier as down.
+     *
+     * RT-safe: one cached atomic load.  The monitor thread performs the
+     * ioctl/sysfs probing; unknown/indeterminate link state never pauses,
+     * and a paused master resumes only on a positive link-up reading.
+     */
+    bool wireTxPaused() const {
+        return wire_tx_paused_.load(std::memory_order_relaxed);
     }
 
     /**
@@ -1482,6 +1595,9 @@ private:
 
     void ensureRxQueues();
     void flushRxQueue();
+    /**Start/stop the non-RT wire-carrier monitor feeding wire_tx_paused_. */
+    void startWireLinkMonitor();
+    void stopWireLinkMonitor();
     void parseEtherCATFrame(const uint8_t* frame, size_t length);
     /**
      * Deposit a fastpath response (cyclic slot OR PDO-slice idx) into
@@ -1528,6 +1644,14 @@ private:
 #else
     /**Without UDP encapsulation, sendWithEncapsulation delegates to transport_. */
     bool sendWithEncapsulation(const uint8_t* frame, size_t len) {
+        if (wireTxPaused()) {
+#ifdef ENETDOWN
+            errno = ENETDOWN;
+#else
+            errno = EIO;
+#endif
+            return false;
+        }
         if (!transport_) return iface_.send ? iface_.send(frame, len) : false;
         return transport_->send(frame, len);
     }
@@ -1546,6 +1670,12 @@ private:
 
 #ifdef __linux__
     /**
+     * Frames pulled per recvmmsg() call in drainWireBatch — shared with
+     * CyclicDatapath::setup(), which pre-sizes/pins drain_buf_ so the
+     * first drain on the cyclic path never allocates or faults.
+     */
+    static constexpr size_t kDrainBatchFrames = 32;
+    /**
      * Batched backlog dequeue for drainWire() — see drainWireBatch().
      * Returns frames drained, or -1 when the fd cannot be drained this
      * way (caller falls back to the per-frame receive path).
@@ -1553,7 +1683,7 @@ private:
     int drainWireBatch(int fd, int max_frames);
     /**
      * Receive scratch for drainWireBatch — sized lazily on first use
-     * (recovery path, not per-cycle).  kDrainBatch × kMaxJumboFrameSize.
+     * (recovery path, not per-cycle).  kDrainBatchFrames × kMaxJumboFrameSize.
      */
     std::vector<uint8_t> drain_buf_;
 #endif
@@ -1575,9 +1705,28 @@ private:
     // public/test surface is unchanged.
     std::unique_ptr<CyclicDatapath> datapath_;
 
+    // ---- External-source PDO forwarding (EtherCAT proxy) ----
+    // See Master_proxy.cpp.  proxy_mtx_ serialises enable/disable races
+    // with start()/stop(); proxy_idx_band_ feeds allocIdx() — packed
+    // (hi<<8)|lo with kProxyBandEmpty (lo > hi) disabling the check.
+    static constexpr uint16_t kProxyBandEmpty = 0x00FF;
+    mutable std::mutex proxy_mtx_;
+    std::unique_ptr<ProxyForwarder> proxy_forwarder_;
+    std::atomic<uint16_t> proxy_idx_band_{kProxyBandEmpty};
+    void applyProxyConfigLocked();   // requires proxy_mtx_
+    void applyProxyConfig();         // locks, then applies
+    void stopProxyForwarder();       // locks, stops, clears the band
+    /**Rewrite the wire socket's BPF — `active` = forwarder actually
+     * running, so a failed start restores the no-proxy program. */
+    void attachProxyWireFilter(bool active);
+    int  proxyWireFd() const;        // config_.wire_fd or native handle
+
     std::unique_ptr<CyclicExecutive> cyclic_loop_;
     /**Async send-on-change loop — mutually exclusive with cyclic_loop_. */
     std::unique_ptr<AsyncCyclicLoop> async_loop_;
+
+    /**Shared realtime latency histograms — see rtHistograms(). */
+    Tether::Utils::RtHistogramPair rt_histograms_;
 
     /**
      * CPU claims held while the cyclic loop runs (CpuIsolationConfig);
@@ -1609,6 +1758,12 @@ private:
     std::atomic<bool>     running_{false};
     std::atomic<bool>     cancel_requested_{false};
     std::atomic<bool>     cancel_warn_logged_{false};  // log cancellation only once
+
+    // Cached wire-carrier pause state.  Written only by the non-RT
+    // monitor thread; read on the RT send path as one atomic load.
+    std::atomic<bool>     wire_tx_paused_{false};
+    std::atomic<bool>     wire_link_monitor_stop_{false};
+    std::thread           wire_link_monitor_thread_;
     // (discovered slave count lives on slaves_ — SlaveRegistry::discovered_count)
     MotionControlCallback motion_control_callback_;
     std::unique_ptr<IMotionControlLoop> motion_control_loop_;
@@ -1729,7 +1884,9 @@ private:
     // not guaranteed to be thread-safe, so all sends are serialised here.
     // The mutex is held only for the actual transmit; callers wait on their
     // own slot condition variable in parallel after releasing it.
-    mutable std::mutex send_mutex_;
+    // Priority-inheriting on Linux: an RT sender blocked behind a non-RT
+    // transmit lends its priority to the holder.
+    mutable Tether::Platform::PiMutex send_mutex_;
 };
 
 // ============================================================================

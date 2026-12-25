@@ -493,6 +493,7 @@ public:
      * @return Pointer to the process-data RAM region (from 0x1000)
      */
     const uint8_t* getProcessDataRAM() const { return processDataRAM_.data(); }
+    uint8_t* getProcessDataRAM() { return processDataRAM_.data(); }
     
 private:
     // ========================================================================
@@ -513,9 +514,6 @@ private:
     
     // State machine
     bool canTransition(SlaveState from, SlaveState to);
-    void doStateTransition(SlaveState newState);
-    void onEnterState(SlaveState state);
-    void onExitState(SlaveState state);
     void setErrorLocked(ALStatusCode code); /**< setError without locking stateMutex_ */
     void clearErrorLocked(); /**< clearError without locking stateMutex_ */
     
@@ -531,6 +529,7 @@ private:
     // Mailbox processing
     void processMailboxOut();
     void processMailboxIn();
+    void drainPendingMailboxResponses();
     
     // Initialize SII from config
     void initializeSII();

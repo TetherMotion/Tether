@@ -19,6 +19,8 @@
 #include "tether/ethercat/DC.hpp"
 #include "tether/ethercat/EtherCATTransport.hpp"
 #include "tether/ethercat/ProcessImage.hpp"
+#include "tether/ethercat/ProxyForwardConfig.hpp"
+#include "tether/platform/CpuIsolation.hpp"
 #include "tether/ethercat/Types.hpp"
 
 namespace EtherCAT {
@@ -40,6 +42,18 @@ struct MasterConfig {
     uint16_t preop_backoff_ms     = 200; /**< Base backoff before retry (scaled by attempt index) */
 
     /**
+     * Wall-clock budget for the BRD scan in discoverSlaves() [ms].
+     * Slaves that are present answer the broadcast read within a few
+     * milliseconds, so this timeout only governs how long the scan
+     * keeps retrying against a dead/unwired/powered-down link before
+     * giving up.  Was a hardcoded 200-attempt loop (~80 s) — far too
+     * long to distinguish a slow boot from a missing chain.
+     * Default 2000 ms; raise for slow-booting slave chains (some
+     * hardware needs seconds after power-on before answering BRD).
+     */
+    uint32_t discovery_timeout_ms = 2000;
+
+    /**
      * Maximum Ethernet frame size excluding FCS (default 1514).
      * Raise for jumbo links to carry larger LRW slices per frame —
      * a single datagram still caps at 2047 B (11-bit length field),
@@ -47,6 +61,17 @@ struct MasterConfig {
      * Requires NIC MTU and slave support.  Clamped to [1514, 9014].
      */
     uint32_t max_frame_size = 1514;
+
+    /**
+     * Pause wire transmission while Linux positively reports the interface
+     * carrier as down (default true).  A non-RT monitor polls the bound
+     * AF_PACKET interface at 20 Hz and updates a cached atomic flag, so the
+     * cyclic path pays only one atomic load.  Transmission resumes
+     * automatically when the carrier returns.  Disable only for drivers that
+     * report carrier state incorrectly; the legacy behavior then is to keep
+     * transmitting into ENOBUFS/drop errors.
+     */
+    bool pause_tx_when_link_down = true;
 
     /**
      * Wire encapsulation the cyclic datapath must honour — see
@@ -62,6 +87,15 @@ struct MasterConfig {
      * iface_.native_handle (direct EtherCAT path).
      */
     int wire_fd = -1;
+
+    /**
+     * External-source PDO forwarding ("EtherCAT proxy") — disabled by
+     * default.  Set via Master::setProxyForwarding(); when enabled the
+     * named interface carries foreign-master PDO frames whose datagram
+     * indexes lie inside the configured band to/from the bus.  Read by
+     * Master::start()/stop() and CyclicDatapath::setup().
+     */
+    ProxyForwardConfig proxy;
 
 #if TETHER_ENABLE_UDP_ENCAPSULATION
     /**
@@ -84,6 +118,10 @@ struct RealtimeMotionLoopConfig {
     uint32_t cycle_period_us{1000};
     uint32_t sync_interval_cycles{10};
     bool enable_dc_synchronization{false};
+    /**Optional affinity for the PDO exchange thread (-1 = unpinned). */
+    int pdo_cpu_affinity{-1};
+    /**Optional affinity for the DC sync thread (-1 = unpinned). */
+    int dc_cpu_affinity{-1};
 };
 
 struct PollingMotionLoopConfig {
@@ -100,21 +138,53 @@ struct CpuIsolationConfig {
     bool prefer_isolated = true; /**< prefer /sys-isolated CPUs */
     bool avoid_cpu0      = true; /**< CPU0 handles most default IRQs */
     /**
-     * Q8 (root, opt-in): create a cgroup2 cpuset partition covering
-     * the claimed CPUs — real isolation without isolcpus=.  Best-
-     * effort: failure degrades to the plain affinity pin + a warning.
+     * Q8 (privileged, opt-in): create a cpuset partition covering the claimed
+     * CPUs — cgroup v2 isolated partition by default, legacy v1 fallback.
+     * Best-effort: failure degrades to the plain affinity pin + a warning.
      */
     bool create_cpuset = false;
     /**
-     * Q9 (root, opt-in): steer /proc/irq/N/smp_affinity_list off the
-     * claimed CPUs; original masks restored on releaseAll().
+     * cpuset implementation for create_cpuset.  Auto (default) prefers a
+     * cgroup v2 threaded isolated partition and falls back to legacy v1;
+     * the strict values select exactly one backend.
      */
-    bool steer_irqs    = false;
+    Tether::Platform::CpuIsolation::CpusetBackend cpuset_backend =
+        Tether::Platform::CpuIsolation::CpusetBackend::Auto;
+    /**
+     * Q9: automatically steer /proc/irq/N/smp_affinity_list off the claimed
+     * CPUs when permitted.  This is best-effort — missing privileges or
+     * per-IRQ restrictions only warn/degrade coverage, never fail the loop.
+     * Original masks are restored on final claim release/normal exit;
+     * Direct-mode SIGKILL cannot run that restoration; brokered wrapper mode
+     * can clean up after the child dies.  Set false to opt out.
+     */
+    bool steer_irqs    = true;
+    /**
+     * Opt-in: reserve the selected logical CPU's online hyperthread siblings
+     * as part of the same claim.  Auto-selection prefers completely
+     * reservable physical cores; with create_cpuset the sibling CPUs are
+     * included in the cpuset partition and excluded by IRQ steering.  The RT
+     * thread itself still runs only on cyclic_cpu/dc_cpu.  Best-effort:
+     * unavailable siblings only produce a warning/degraded claim; without
+     * create_cpuset the reservation is process-local rather than a hard
+     * systemwide sibling shield.  The cost is that sibling logical CPUs are
+     * removed from general system capacity while the cpuset claim is active.
+     */
+    bool isolate_siblings = false;
 };
 
 struct MemoryLockConfig {
     bool lock_all_process = false; /**< mlockall(CURRENT|FUTURE) — most */
                                     /**< thorough, least selective */
+    /**
+     * With lock_all_process: pass MCL_ONFAULT (Linux ≥ 4.4) — pages are
+     * pinned against eviction/refault but only faulted in on first
+     * touch instead of populating the whole address space up-front.
+     * Keeps the startup fault storm small; the first touch of each
+     * page still faults (cheap — it cannot go to storage), so the
+     * strictest setups keep this false.
+     */
+    bool lock_on_fault    = false;
     bool lock_image       = true; /**< ProcessImage buffers */
     bool lock_slots       = true; /**< cyclic slot bank + TX staging */
     bool prefault_stack   = true; /**< pre-touch cyclic thread stack */
@@ -252,14 +322,18 @@ struct CyclicLoopConfig {
      * Conservative low-latency preset: Split exchange placement (the
      * wire round-trip overlaps the phases between send and collect),
      * Auto wire mode (kernel ring when available), runtime CPU
-     * isolation opt-in, default granular memory locking.  Everything
-     * degrades gracefully on hosts without the capabilities.
+     * isolation opt-in, and whole-process memory locking — code,
+     * libraries and heap are pinned and populated up-front so nothing
+     * the cyclic path touches can page-fault back in from slow storage
+     * mid-cycle.  Everything degrades gracefully on hosts without the
+     * capabilities.
      */
     static CyclicLoopConfig lowLatency(uint32_t cycle_period_us = 1000) {
         CyclicLoopConfig c;
         c.cycle_period_us     = cycle_period_us;
         c.exchange_placement  = ExchangePlacement::Split;
         c.cpu_isolation.enabled = true;
+        c.memory_lock.lock_all_process = true;
         return c;
     }
 };

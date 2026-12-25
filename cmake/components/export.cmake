@@ -5,6 +5,21 @@ set(TETHER_EXPORT_SOURCES
     ${TETHER_ROOT}/src/export/CSVExporter.cpp
     ${TETHER_ROOT}/src/export/SVGExporter.cpp
     ${TETHER_ROOT}/src/export/TrajectoryAnalyzer.cpp
+    ${TETHER_ROOT}/src/export/GCodeCompressionTypes.cpp
+    ${TETHER_ROOT}/src/export/GCodePrimitive.cpp
+    ${TETHER_ROOT}/src/export/GCodePathInterval.cpp
+    ${TETHER_ROOT}/src/export/GCodeDeviationCertifier.cpp
+    ${TETHER_ROOT}/src/export/GCodePrimitiveFitter.cpp
+    ${TETHER_ROOT}/src/export/GCodeOptimalCompressor.cpp
+    ${TETHER_ROOT}/src/export/GCodeExecutionModel.cpp
+    ${TETHER_ROOT}/src/export/GCodeFeedMapper.cpp
+    ${TETHER_ROOT}/src/export/GCodeEmitter.cpp
+    ${TETHER_ROOT}/src/export/GCodeKlipperCompliance.cpp
+    ${TETHER_ROOT}/src/export/GCodePaNeutralization.cpp
+    ${TETHER_ROOT}/src/export/GCodeAuxSegmentation.cpp
+    ${TETHER_ROOT}/src/export/GCodeCompensationBaking.cpp
+    ${TETHER_ROOT}/src/export/MotionIRCompiler.cpp
+    ${TETHER_ROOT}/src/export/MotionIRCodec.cpp
 )
 
 # Filter to only existing files
@@ -48,7 +63,6 @@ foreach(_tgt IN LISTS _variants)
         PUBLIC
             tether_common
             tether_gcode
-        PRIVATE
             tether_motion_geometry
     )
 

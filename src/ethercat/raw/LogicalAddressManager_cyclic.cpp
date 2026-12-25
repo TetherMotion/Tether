@@ -45,6 +45,18 @@ bool LogicalAddressManager::cyclicSend(const PDO::PDOMapping& mapping,
     if (total_rxpdo_bytes_ + total_txpdo_bytes_ == 0 &&
         slices_.empty()) return true;
 
+    if (transport_.wireTxPaused()) {
+        // Fail closed without touching the wire.  The link monitor logs
+        // the carrier outage/recovery once; per-cycle silence here is
+        // deliberate (the RT path must not log).
+        stats_.send_errors++;
+        cyclic_pending_count_ = 0;
+        pending_image_ = nullptr;
+        cnt_pending_ = false;
+        dc_pending_  = false;
+        return false;
+    }
+
     // Whole-image decimation: with image_every_n_ > 1 the full exchange
     // runs only every Nth cycle — user PDO slices carry the hot bytes on
     // the in-between cycles (10 kHz slice / 1 kHz image, e.g.).
@@ -532,6 +544,13 @@ bool LogicalAddressManager::cyclicCollect(const PDO::PDOMapping& mapping,
                 stats_.rtt_ns_min = r;
             if (r > stats_.rtt_ns_max) stats_.rtt_ns_max = r;
             ++stats_.rtt_samples;
+            // Opt-in same-packet TX→RX latency histogram — because the
+            // slaves forward frames in hardware, this round trip is an
+            // (imperfect) proxy for host kernel TX + NIC + RX-path latency.
+            if (rt_histograms_ &&
+                rt_histograms_->enabled.load(std::memory_order_relaxed)) {
+                rt_histograms_->tx_to_rx_delay.record(rtt);
+            }
         }
         const uint16_t exp = expected_wkc_[s];
         if (resp.wkc == 0 ||

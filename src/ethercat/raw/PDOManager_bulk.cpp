@@ -19,7 +19,7 @@
 namespace EtherCAT {
 
 bool PDOManager::sendAll() {
-    std::lock_guard<std::recursive_mutex> lk(exchange_mutex_);
+    std::lock_guard lk(exchange_mutex_);
     // LRW path: atomic exchange, can't be split
     if (logical_addr_mgr_ && logical_addr_mgr_->isInitialized()) {
         split_state_.lrw_mode = true;
@@ -201,7 +201,7 @@ bool PDOManager::sendAll() {
 }
 
 bool PDOManager::receiveAll() {
-    std::lock_guard<std::recursive_mutex> lk(exchange_mutex_);
+    std::lock_guard lk(exchange_mutex_);
     // LRW path: already done in sendAll(), nothing to receive
     if (split_state_.lrw_mode) {
         return split_state_.send_phase_ok;
@@ -271,8 +271,11 @@ bool PDOManager::receiveAll() {
             case PDO::PDOAddressMode::Position:
                 cmd = Command::APRD;
                 adp = transport_.adpForSlaveIndex(e->slave_index);
-                idx = IPDOTransport::kFireAndForgetIdx;
-                roundtrip = true;  // APRD always roundtrip
+                // APRD is a roundtrip: the response carries the TxPDO
+                // payload, so it needs a real index for demux.  A
+                // fire-and-forget index would drop the data.
+                idx = transport_.allocIdx();
+                roundtrip = true;
                 break;
             case PDO::PDOAddressMode::ConfiguredAddress:
                 cmd = Command::FPRD;
@@ -347,14 +350,22 @@ bool PDOManager::receiveAll() {
                 PDO::PDOEntry* e = mapping_.get_entry_mut(entry_i);
                 RxDatagram resp;
                 bool got;
-                if (tx_slots[j] != IPDOTransport::kPreRegInvalid) {
+                const bool used_slot =
+                    tx_slots[j] != IPDOTransport::kPreRegInvalid;
+                if (used_slot) {
                     got = transport_.waitForPreRegistered(tx_slots[j], 5, resp);
                 } else {
                     got = transport_.waitForResponseIdx(tx_idxs[j], 5, resp);
                 }
+                // Pre-registered waiters deposit the payload into
+                // tx_responses[j].data; waitForResponseIdx fills
+                // resp.data.  resp itself only carries datagram metadata
+                // on the slot path.
+                const uint8_t* rx_data =
+                    used_slot ? tx_responses[j].data : resp.data;
                 if (got &&
                     resp.wkc > 0 && resp.datalen >= e->data_size) {
-                    std::memcpy(e->storage, resp.data, e->data_size);
+                    std::memcpy(e->storage, rx_data, e->data_size);
                     e->success_count++;
                     stats_.txpdo_frames_recv++;
                     if (e->slave_index < PDO::kMaxPDOSlaves)
@@ -402,7 +413,7 @@ bool PDOManager::receiveAll() {
 }
 
 bool PDOManager::exchangeAll() {
-    std::lock_guard<std::recursive_mutex> lk(exchange_mutex_);
+    std::lock_guard lk(exchange_mutex_);
     if (!sendAll()) {
         // Even if send phase fails, still try to receive
         // (receiveAll handles the split_state_ correctly)

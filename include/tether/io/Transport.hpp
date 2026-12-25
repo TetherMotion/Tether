@@ -54,6 +54,22 @@ public:
     virtual size_t receive(uint8_t* buf, size_t maxLen, uint32_t timeoutMs) = 0;
 
     /**
+     * Microsecond-resolution variant of receive() for latency-critical
+     * timing loops (e.g. streaming cadences below 1 ms).  The default
+     * implementation rounds the timeout up to whole milliseconds and
+     * forwards to receive() — transports with finer-grained waits
+     * (TcpTransport uses select(), which is microsecond-resolution)
+     * should override it.
+     * @param buf Destination buffer.
+     * @param maxLen Capacity of @p buf in bytes.
+     * @param timeoutUs Maximum wait time [us]; 0 polls without blocking.
+     * @return same contract as receive().
+     */
+    virtual size_t receiveUs(uint8_t* buf, size_t maxLen, uint32_t timeoutUs) {
+        return receive(buf, maxLen, (timeoutUs + 999) / 1000);
+    }
+
+    /**
      * Receive a complete message into `out`.
      *
      * For message-oriented transports (e.g. WebSocket), this returns one

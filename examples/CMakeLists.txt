@@ -49,6 +49,11 @@ if(Drogon_FOUND AND TARGET tether_io_protocol AND TARGET Drogon::Drogon)
         web_dashboard_example.cpp
         TetherIOWebSocketController.cpp)
     list(APPEND TETHER_EXAMPLE_TARGETS web_dashboard_example)
+    if(TARGET tether_servo)
+        target_link_libraries(web_dashboard_example PRIVATE tether_servo)
+        target_compile_definitions(web_dashboard_example PRIVATE
+            TETHER_EXAMPLE_HAS_SERVO=1)
+    endif()
     target_link_libraries(web_dashboard_example PRIVATE
         tether_io_protocol Drogon::Drogon)
     target_include_directories(web_dashboard_example PRIVATE
@@ -65,8 +70,8 @@ target_compile_features(tether_examples_common PRIVATE cxx_std_20)
 # Helper function to create an example executable
 function(add_tether_example name)
     set(options)
-    set(oneValueArgs SOURCE)
-    set(multiValueArgs LIBRARIES)
+    set(oneValueArgs)
+    set(multiValueArgs SOURCE LIBRARIES)
     cmake_parse_arguments(EX "${options}" "${oneValueArgs}" "${multiValueArgs}" ${ARGN})
 
     if(NOT EX_SOURCE)
@@ -129,10 +134,43 @@ add_tether_example(g64_demo_export
 add_tether_example(gcode_path_compare
     LIBRARIES tether_gcode tether_motion_planner tether_motion_geometry tether_export tether_common)
 
+# --- G-code IR compiler example ---
+# Compiles a whole print file into timed-motion IR using windowed planning.
+add_tether_example(gcode_ir_compile
+    LIBRARIES tether_motion_planner tether_export tether_motion_geometry tether_gcode tether_common)
+
+# --- G-code statistics example ---
+# Single-pass print-file statistics: segments, extrusion, path, plan duration
+# and timed-motion IR size estimation.
+add_tether_example(gcode_statistics
+    LIBRARIES tether_motion_planner tether_export tether_motion_geometry tether_gcode tether_common)
+
+# --- G-code geometry/velocity comparison example ---
+# Compares two G-code files independently of their segmentation: ordered
+# traversal matching for the toolpath distance plus a feed-rate comparison at
+# corresponding positions. All logic lives in gcode_compare_core so the tests
+# can link it directly (see tests/examples/).
+add_executable(gcode_compare
+    gcode_compare.cpp
+    gcode_compare_core.cpp)
+set(TETHER_EXAMPLE_TARGETS ${TETHER_EXAMPLE_TARGETS} gcode_compare PARENT_SCOPE)
+target_link_libraries(gcode_compare PRIVATE
+    tether_motion_planner tether_motion_geometry tether_gcode tether_common)
+target_include_directories(gcode_compare PRIVATE
+    ${PROJECT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_features(gcode_compare PRIVATE cxx_std_20)
+
 # --- WSS Velocity/Acceleration Plot Example ---
 # Parses a G-code file, runs the Pareto time-energy optimal velocity planner,
 # and exports velocity and acceleration curves as SVG plots from the WSS arcs.
 add_tether_example(wss_velocity_plot
+    LIBRARIES tether_gcode tether_motion_planner tether_motion_geometry tether_common)
+
+# --- ReNURBS Profile Plot Example ---
+# Parses a G-code file, builds a MotionPlan with the ReNURBS profile
+# enabled, and exports the analytical v(s)/a(s)/j(s)/t(s) NURBS curves
+# as an SVG plot (exact cubic-Bézier paths).
+add_tether_example(renurbs_profile_plot
     LIBRARIES tether_gcode tether_motion_planner tether_motion_geometry tether_common)
 
 # ---AS715N Sine Motion Native Example ---
@@ -154,6 +192,12 @@ add_tether_example(synapticon_cst
 # Two drives through synchronised group AL transitions (SlaveGroup),
 # identical CSP sine on both, motor 2 phase-shifted.
 add_tether_example(synapticon_csp_2motors
+    LIBRARIES tether_ethercat_master tether_cia_profiles tether_device_drivers tether_ethercat_common tether_hal tether_common tether_examples_common)
+
+# Two-motor CSP variant that authors compact 0x1600/0x1A00 contents with
+# descriptor-driven PDO::CustomMapping entries instead of using the factory
+# 19/13-byte layouts.
+add_tether_example(synapticon_csp_custom_pdo
     LIBRARIES tether_ethercat_master tether_cia_profiles tether_device_drivers tether_ethercat_common tether_hal tether_common tether_examples_common)
 
 # Single-motor CSP sine with periodic CSV decel + brake toggled through a
@@ -228,6 +272,13 @@ add_tether_example(list_slaves
 # Resets selected slaves to a target ESM state via AL Control
 add_tether_example(reset_slaves_al
     LIBRARIES tether_ethercat_master tether_ethercat_common tether_hal tether_common tether_examples_common)
+
+# --- EtherCAT proxy external-source client ---
+# Standalone client for the PDO proxy forwarder: injects proxy-band LRW
+# datagrams as raw EtherCAT frames or ETG.1000.3 UDP datagrams.  POSIX
+# sockets only — deliberately independent of the Tether libraries.
+add_tether_example(ecat_proxy_external_source
+    LIBRARIES tether_common)
 
 # --- Beckhoff digital output terminal demo ---
 # Auto-detects all EL200x terminals (EL2002/2004/2008 — x = channel count)
@@ -467,6 +518,24 @@ endif()
 add_tether_example(slave_emulator
     LIBRARIES tether_ethercat_slave tether_ethercat_common tether_hal tether_common tether_examples_common)
 
+# --- Emulated Beckhoff I/O fleet (UDP virtual interface) ---
+# Two EK1100 couplers with EL1004/EL2004/EL3104/EL4104 behind each, served
+# as a 10-node EtherCAT chain over UDP-carried Ethernet frames.  Exposes
+# the fleet I/O over Tether IO for stimulus/observation.
+if(TARGET tether_io_protocol)
+add_tether_example(beckhoff_slave_chain
+    LIBRARIES tether_ethercat_slave tether_ethercat_common tether_hal
+            tether_io_protocol tether_common tether_examples_common)
+endif()
+
+# --- EtherCAT master for the emulated Beckhoff fleet ---
+# Probe mode verifies discovery/AL/PDO bring-up against
+# beckhoff_slave_chain; --simdir pump mode bridges PDO entries to files.
+add_tether_example(ethercat_fleet_probe
+    LIBRARIES tether_ethercat_master tether_ethercat_slave
+            tether_ethercat_common tether_hal tether_common
+            tether_examples_common)
+
 # --- Kinco RP20 I/O module initialization demo ---
 # Auto-discovers RP20 I/O modules across all slaves/slots, initializes via CoE,
 # and runs a cyclic I/O loop. Supports --interactive ncurses UI.
@@ -497,59 +566,14 @@ add_tether_example(ph_benchmark
     SOURCE PHBenchmark.cpp
     LIBRARIES tether_motion_planner tether_motion_geometry tether_common tether_gcode)
 
+# --- Servo Magician trajectory test-vector exporter ---
+# Emits JSON (config, tau, pos, vel) samples for every catalog TestKind;
+# consumed by TetherWebUI's trajectory.ts parity vitest.
+add_tether_example(servo_trajectory_vectors
+    SOURCE servo_trajectory_vectors.cpp
+    LIBRARIES tether_motion_planner tether_common)
+
 message(STATUS "Examples configured")
-
-# --- Klipper protocol examples ---
-if(TETHER_BUILD_KLIPPER)
-    add_tether_example(klipper_loopback_demo
-        SOURCE klipper_loopback_demo.cpp
-        LIBRARIES Tether::Klipper tether_common tether_motion_planner tether_gcode tether_export)
-    add_tether_example(klipper_motion_blocks
-        SOURCE klipper_motion_blocks.cpp
-        LIBRARIES Tether::Klipper tether_common)
-    add_tether_example(klipper_clock_sync
-        SOURCE klipper_clock_sync.cpp
-        LIBRARIES Tether::Klipper tether_common)
-    add_tether_example(klipper_gpio_pwm
-        SOURCE klipper_gpio_pwm.cpp
-        LIBRARIES Tether::Klipper tether_common)
-    add_tether_example(klipper_klippy_instance
-        SOURCE klipper_klippy_instance.cpp
-        LIBRARIES Tether::Klipper tether_common)
-    add_tether_example(klipper_delta_kinematics
-        SOURCE klipper_delta_kinematics.cpp
-        LIBRARIES Tether::Klipper tether_common)
-    add_tether_example(klipper_thermal_control
-        SOURCE klipper_thermal_control.cpp
-        LIBRARIES Tether::Klipper tether_common)
-    add_tether_example(klipper_multi_mcu
-        SOURCE klipper_multi_mcu.cpp
-        LIBRARIES Tether::Klipper tether_common)
-    add_tether_example(klipper_gcode_commands
-        SOURCE klipper_gcode_commands.cpp
-        LIBRARIES Tether::Klipper tether_common)
-    add_tether_example(klipper_bed_leveling
-        SOURCE klipper_bed_leveling.cpp
-        LIBRARIES Tether::Klipper tether_common)
-    add_tether_example(klipper_moonraker_api
-        SOURCE klipper_moonraker_api.cpp
-        LIBRARIES Tether::Klipper tether_common)
-    add_tether_example(klipper_printer_objects
-        SOURCE klipper_printer_objects.cpp
-        LIBRARIES Tether::Klipper tether_common)
-    add_tether_example(klipper_config_macros
-        SOURCE klipper_config_macros.cpp
-        LIBRARIES Tether::Klipper tether_common)
-
-    # HTTP example requires the optional HTTP component
-    if(TETHER_ENABLE_KLIPPER_HTTP AND TARGET Tether::KlipperHttp)
-        add_tether_example(klipper_http
-            SOURCE klipper_http.cpp
-            LIBRARIES Tether::KlipperHttp Tether::Klipper tether_common tether_simulation)
-    else()
-        message(STATUS "TETHER_ENABLE_KLIPPER_HTTP is OFF; skipping klipper_http example")
-    endif()
-endif()
 
 # --- Tether IO simulator server ---
 # Serves the simulated CiA 402 fleet + writable demo params over TCP/SLIP
@@ -557,6 +581,34 @@ endif()
 if(TARGET tether_io_protocol)
 add_tether_example(tether_io_sim
     LIBRARIES tether_io_protocol tether_common)
+
+# Simulated CiA402 drives as cyclic IO params (mc.<slave>.<index>) for
+# PLC-runtime motion clients; SimulatedCiA402Drive backend.
+add_tether_example(tether_io_motion_server
+    LIBRARIES tether_io_protocol tether_gcode tether_motion_planner
+              tether_motion_geometry tether_kinematics tether_common)
+
+# Optional OPC UA endpoint for the motion server via libopen62541
+# (opt-in: -DTETHER_ENABLE_OPCUA=ON, or auto when the dev package is
+# installed; like Drogon/jsoncpp it is silently skipped when missing).
+option(TETHER_ENABLE_OPCUA
+    "Enable the optional OPC UA endpoint on tether_io_motion_server (needs libopen62541-dev)"
+    ON)
+if(TETHER_ENABLE_OPCUA)
+    find_path(OPEN62541_INCLUDE_DIR NAMES open62541/server.h)
+    find_library(OPEN62541_LIBRARY NAMES open62541)
+    if(OPEN62541_INCLUDE_DIR AND OPEN62541_LIBRARY)
+        target_include_directories(tether_io_motion_server
+            PRIVATE ${OPEN62541_INCLUDE_DIR})
+        target_link_libraries(tether_io_motion_server
+            PRIVATE ${OPEN62541_LIBRARY})
+        target_compile_definitions(tether_io_motion_server
+            PRIVATE TETHER_HAVE_OPCUA=1)
+        message(STATUS "tether_io_motion_server: OPC UA endpoint enabled (libopen62541)")
+    else()
+        message(STATUS "tether_io_motion_server: libopen62541 not found; OPC UA endpoint disabled")
+    endif()
+endif()
 
 # Client-hosted processing function (peer RPC): a client publishes `scale`
 # via RegisterFunctionsReq, an embedded server invokes it back over the
@@ -617,6 +669,25 @@ add_tether_example(tether_io_machine_profile
     LIBRARIES tether_io_protocol tether_common)
 add_tether_example(tether_io_machine_auth
     LIBRARIES tether_io_protocol tether_common)
+# EtherCAT/CoE (CANopen) surface: machine.sdo.*/pdo.map/supervisor/
+# diagnostics over a simulated fleet (--simulate) or a live master
+# (--master-iface/--master-udp via EtherCatSdoAccess & friends).
+add_tether_example(tether_io_ec_server
+    LIBRARIES tether_io_protocol tether_ethercat_master
+            tether_ethercat_common tether_hal tether_common
+            tether_examples_common)
+endif()
+
+# --- Multi-zone oven gradient controller TUI ---
+# Interactive ncurses UI: OvenGradientController supervising the
+# MultiZoneOven benchmark plant (3 coupled heater zones).
+if(TARGET tether_terminal_ui)
+    add_tether_example(oven_gradient_tui
+        LIBRARIES tether_controls tether_simulation
+                tether_terminal_ui ${CURSES_LIBRARIES})
+    target_include_directories(oven_gradient_tui PRIVATE ${CURSES_INCLUDE_DIRS})
+else()
+    message(STATUS "tether_terminal_ui unavailable; skipping oven_gradient_tui")
 endif()
 
 add_custom_target(examples DEPENDS ${TETHER_EXAMPLE_TARGETS})

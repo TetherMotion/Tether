@@ -112,6 +112,9 @@ struct MotorParams {
     uint32_t encoderResolution = 131072; /**< Encoder counts per revolution */
     bool hasIndexPulse = true; /**< Encoder has index pulse */
     int32_t indexPulsePosition = 0; /**< Index pulse position (counts) */
+
+    // Fault monitoring
+    int32_t followingErrorWindow = 10000; /**< Following-error fault threshold (counts); <=0 disables */
     
     // Gearing
     double gearRatio = 1.0; /**< Gear ratio (motor:load) */

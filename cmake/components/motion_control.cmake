@@ -8,6 +8,11 @@ set(TETHER_MOTION_CONTROL_SOURCES
     # Motion generators and profiles
     ${TETHER_ROOT}/src/motion/MotionGenerator.cpp
 
+    # Servo-test primitives: unit scaling, trajectory clock, stall detection
+    ${TETHER_ROOT}/src/motion/AxisScaling.cpp
+    ${TETHER_ROOT}/src/motion/TrajectoryClock.cpp
+    ${TETHER_ROOT}/src/motion/StallDetector.cpp
+
     # CiA 402 motion control (not drive protocol, but motion logic)
     ${TETHER_ROOT}/src/motion/Cia402MotionController.cpp
     ${TETHER_ROOT}/src/profiles/cia402/MultiAxisPath.cpp

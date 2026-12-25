@@ -357,8 +357,10 @@ TEST_F(AS715NExposerTest, RingProduceDrainRoundtrip) {
     sent.tx_position_actual = 777;
     exposer_->produceRow([&](AS715NPdoRow& r) { r = sent; });
 
-    std::vector<uint8_t> rows(src.rowSize());
-    ASSERT_EQ(src.drainRows(rows.data(), 1), 1u);
+    std::vector<uint8_t> rows;
+    ASSERT_EQ(src.drainRows([&](const uint8_t* row, size_t len) {
+        rows.assign(row, row + len);
+    }, 1), 1u);
     const auto* got = reinterpret_cast<const AS715NPdoRow*>(rows.data());
     EXPECT_EQ(got->ts_us, 4242u);
     EXPECT_EQ(got->rx_controlword, 0x000F);

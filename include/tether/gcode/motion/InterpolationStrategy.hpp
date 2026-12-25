@@ -258,6 +258,7 @@ struct PlanningSegment {
     double segmentTime = 0.0; /**< Segment duration (seconds) */
 
     int32_t blockIndex = -1; /**< Source G-code block */
+    int32_t sourceLineNumber = -1; /**< 1-based source line number, -1 if unknown */
     bool isRapid = false; /**< True for G0 moves */
 
     /**
@@ -275,6 +276,9 @@ struct PlanningSegment {
     double entryVelocity = 0.0; /**< Planned entry velocity (mm/s) */
     double exitVelocity = 0.0; /**< Planned exit velocity (mm/s) */
     double maxVelocity = 0.0; /**< Maximum velocity in segment */
+
+    /** mm of filament commanded by this segment (nominal, not PA-compensated). */
+    double extrusionDelta = 0.0;
 
     /**Default constructor */
     PlanningSegment() = default;

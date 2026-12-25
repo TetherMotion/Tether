@@ -183,16 +183,22 @@ void Server::acceptLoop() {
             continue;
         }
 
+        bool reject = false;
         {
             std::lock_guard<std::mutex> lock(sessionsMutex_);
-            if (sessions_.size() >= config_.maxClients) {
-                if (config_.logFn) {
-                    config_.logFn("TetherIOServer",
-                                  "Max clients reached, rejecting");
-                }
-                transport->close();
-                continue;
+            reject = sessions_.size() >= config_.maxClients;
+        }
+        // Log and close OUTSIDE sessionsMutex_: logFn may route back into
+        // this Server (the log-subscription handler calls publishLog,
+        // which takes sessionsMutex_) — logging under the lock self-
+        // deadlocks the accept thread and wedges every session.
+        if (reject) {
+            if (config_.logFn) {
+                config_.logFn("TetherIOServer",
+                              "Max clients reached, rejecting");
             }
+            transport->close();
+            continue;
         }
 
         auto session = std::make_shared<Session>(
@@ -216,6 +222,13 @@ void Server::acceptLoop() {
             nullptr,
 #endif
             config_.schemaCatalog);
+
+        session->setServerIdentification({config_.serverName,
+                                          config_.serverVersion,
+                                          config_.connectionType});
+
+        if (config_.sessionInitFn)
+            config_.sessionInitFn(*session);
 
         std::shared_ptr<Session> sessionPtr = session;
 

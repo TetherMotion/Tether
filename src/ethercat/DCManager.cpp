@@ -26,6 +26,7 @@ static EtherCAT::DCConfig convertConfig(const DC::DCConfig& dc_config) {
         .enable_sync0 = dc_config.enable_sync0,
         .enable_sync1 = dc_config.enable_sync1,
         .sync_disabled_slaves = dc_config.sync_disabled_slaves,
+        .sync0_cycle_time_ns_overrides = dc_config.sync0_cycle_time_ns_overrides,
         .pdo_cpu_affinity = dc_config.pdo_cpu_affinity,
         .dc_cpu_affinity  = dc_config.dc_cpu_affinity
     };

@@ -5,23 +5,13 @@
 
 #include <gtest/gtest.h>
 #include "tether/motion_planner/profile_renurbs/ProfileSplineFitter.hpp"
+#include "ReNURBSTestHelpers.hpp"
 
 #include <cmath>
 #include <random>
 
 using namespace tether::motion::profile_renurbs;
-
-namespace {
-
-// Generate strictly-increasing u in [0,1] with n points.
-std::vector<double> linspace(std::size_t n) {
-    std::vector<double> u(n);
-    for (std::size_t i = 0; i < n; ++i)
-        u[i] = static_cast<double>(i) / (n - 1);
-    return u;
-}
-
-} // anonymous namespace
+using namespace renurbs_test;
 
 // ============================================================================
 // Basic interpolation

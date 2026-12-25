@@ -384,6 +384,7 @@ approximation** that is:
 On element $[s_k, s_{k+1}]$ with length $h_k = s_{k+1} - s_k$:
 
 **Reference mapping**:
+
 $$
 \xi = \frac{2(s - s_k)}{h_k} - 1, \quad \xi \in [-1, 1]
 \tag{A.19}
@@ -534,6 +535,7 @@ The solver uses a forward-backward integration approach in arc-length space:
 - Record $v_{\text{bwd}}(s)$
 
 **Phase 3 — Merge**:
+
 $$
 v(s) = \min(v_{\text{fwd}}(s),\; v_{\text{bwd}}(s),\; v_{\text{lim}}(s))
 \tag{A.33}

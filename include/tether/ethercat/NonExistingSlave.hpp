@@ -40,6 +40,7 @@ public:
     SlaveError assignPDOs(const SIIPDOConfig&) override;
     SlaveError registerFixedPDOs(const SIIPDOConfig&) override;
 
+    SlaveError configureCustomPDO(const PDO::CustomMapping&) override;
     SlaveError configureCustomRxPDO(uint16_t, std::initializer_list<CustomPDOMappingEntry>) override;
     SlaveError configureCustomTxPDO(uint16_t, std::initializer_list<CustomPDOMappingEntry>) override;
     SlaveError configureCustomTxPDO(uint16_t, std::span<const CustomPDOMappingEntry>,

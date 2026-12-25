@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <format>
 #include <thread>
 
 namespace EtherCAT {

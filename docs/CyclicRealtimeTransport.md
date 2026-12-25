@@ -797,18 +797,30 @@ copies the view out — legacy callers keep working.
 1. **CPU claims** (`cpu_isolation.enabled`, opt-in): the runtime allocator
    claims `cyclic_cpu`/`dc_cpu` (explicit or auto-selected, preferring
    kernel-isolated CPUs and never taking the last CPU).  With root +
-   `create_cpuset`, a shared cgroup2 partition (`/sys/fs/cgroup/tether_rt`)
-   is extended to cover every claimed CPU — real isolation without
-   `isolcpus=`; `steer_irqs` rewrites `/proc/irq/*/smp_affinity_list` away
-   from claimed CPUs (originals restored on release).  Both are best
-   effort: failure degrades to affinity-only with a warning — claims are
-   never denied.  Selected CPUs become the executive/DC affinities — §8.
+   `create_cpuset`, auto selection prefers a cgroup **v2 threaded isolated
+   partition** covering every claimed CPU and migrates RT threads through
+   its `cgroup.threads` file; ordinary threads stay in a sibling
+   housekeeping cgroup.  Legacy cgroup **v1** (`/sys/fs/cgroup/cpuset/
+   tether_rt`, `cpu_exclusive=1`) remains available as the fallback/strict
+   backend, but v1 is weaker because `cpu_exclusive` does not fully fence
+   tasks already in the parent/root cpuset.  Opt-in `isolate_siblings`
+   reads hyperthread topology, prefers completely reservable physical cores
+   during auto-selection, and includes sibling CPUs in the cpuset/IRQ
+   exclusion set while the RT thread remains pinned to the primary logical
+   CPU.  `steer_irqs` is enabled by
+   default and rewrites `/proc/irq/*/smp_affinity_list` away from claimed
+   CPUs when permitted (originals restored on release).  Both cpuset
+   creation and IRQ steering are best effort: failures only degrade coverage
+   and log warnings — claims are never denied.  Selected CPUs become the
+   executive/DC affinities — §8.
 2. **Realtime scheduling**: `SchedClass::Deadline` → `sched_setattr`
    `SCHED_DEADLINE`.  With `dl_runtime_ns == 0` and `dl_auto_measure`
    (default) the thread first runs `dl_measure_cycles` (512) on
    SCHED_FIFO, takes the **P99 work duration × (1 + dl_margin_pct/100)**
    as the CBS runtime (clamped below the deadline), then switches —
-   stats report `deadline_active` + the applied `dl_runtime_ns`.  Any
+   stats report `deadline_active` (kernel accepted CBS) +
+   `dl_runtime_ns` (the computed/requested budget — nonzero even when
+   admission failed, so a rejected budget stays diagnosable).  Any
    failure logs and falls back to `SCHED_FIFO`; FIFO failure logs and
    runs unprivileged — never silent.
 3. **Memory hardening** (`memory_lock` opt-outs, all independent):
@@ -930,17 +942,26 @@ remaining jitter sources — all degrade loudly, never silently.
 
 | Config | Effect |
 |---|---|
-| `sleep_mode = Nanosleep` | `clock_nanosleep(TIMER_ABSTIME)` to the next tick — baseline |
-| `sleep_mode = HybridSpin` | sleep until `spin_window_us` before the tick, then busy-poll — wake jitter ≈ 0 at the cost of the spin window's CPU |
-| `sched_class = Fifo` | `SCHED_FIFO` at `priority`; failure logged, thread runs on |
-| `sched_class = Deadline` | `sched_setattr(SCHED_DEADLINE)`: period = cycle, deadline = `dl_deadline_ns` (default period), runtime = `dl_runtime_ns` — or **auto-measured** (`dl_auto_measure`, default on): N=`dl_measure_cycles` cycles on FIFO, runtime = P99_work × (1 + `dl_margin_pct`/100), clamped below deadline.  Failure → FIFO fallback (logged); `deadline_active` in stats |
+| `sleep_mode = Nanosleep` | `clock_nanosleep(TIMER_ABSTIME)` to the next tick — baseline, and the right choice on shared/contended CPUs (a spinning RT thread can itself be preempted) |
+| `sleep_mode = HybridSpin` | sleep until `spin_window_us` before the tick, then busy-poll — wake jitter ≈ 0 at the cost of the spin window's CPU.  **Isolated CPUs only**: under SCHED_DEADLINE the tail is charged to the CBS budget (folded into the auto-measured runtime); on a contended CPU it pays the burn and still gets preempted |
+| `sched_class = Auto` (default) | resolved once at thread start: **Fifo** on a hard-isolated cyclic CPU (`isolcpus=`, own isolated cgroup2 partition, or the exclusive v1 cpuset from `create_cpuset`), **Deadline** elsewhere — a shared CPU exposes FIFO to `sched_rt_runtime_us` (~50 ms RT-group dequeues); the resolution is logged |
+| `sched_class = Fifo` | `SCHED_FIFO` at `priority`; failure logged, thread runs on.  On a non-isolated CPU with the RT throttle armed the exec warns — see `disable_rt_throttle` |
+| `sched_class = Deadline` | `sched_setattr(SCHED_DEADLINE)`: period = cycle, deadline = `dl_deadline_ns` (default period), runtime = `dl_runtime_ns` (+ the HybridSpin tail when configured) — or **auto-measured** (`dl_auto_measure`, default on): N=`dl_measure_cycles` cycles on FIFO, runtime = P99_work × (1 + `dl_margin_pct`/100) + spin tail, clamped below deadline.  Failure → FIFO fallback (logged); `deadline_active` in stats |
+| `disable_rt_throttle` | root: `sched_rt_runtime_us = -1` at thread start, removing the ~50 ms RT-group dequeue risk for FIFO — **isolated CPUs only** (a runaway RT task on a shared CPU then starves the core; warned when written non-isolated) |
 | `low_timer_slack` | `PR_SET_TIMERSLACK=1ns` — removes the ~50 µs default slack on `nanosleep`/`ppoll` timeouts that dominates 250 µs cycles under non-RT scheduling |
 | `stack_prefault_bytes` | per-thread stack pre-touch before the loop starts |
 
 `SCHED_DEADLINE` is the notable option: CBS reserves the cyclic thread's
 budget on a **vanilla** kernel — no PREEMPT_RT needed — and bounds the
 damage if the RT thread itself overruns (it gets throttled, not the
-system).  `HostDeadlineTimer` implements the hybrid sleep/spin boundary.
+system).  `sched_class = Auto` (the default) picks it automatically on
+non-isolated CPUs and picks FIFO on isolated ones.  `HostDeadlineTimer`
+implements the hybrid sleep/spin boundary — note busy-waiting is a
+dedicated-CPU tool: under CBS every spin nanosecond is charged against
+the thread's own runtime, and on a contended CPU the spinner can be
+preempted anyway.  `Stats::max_wake_overshoot_ns`/`avg_wake_overshoot_ns`
+measure the sleep path directly (woke − deadline), separating wake
+latency from work overrun.
 
 ### 8.2 `RtMemory` — granular memory locking
 
@@ -984,16 +1005,41 @@ claiming** for systems without boot-time `isolcpus`:
   double-assigning.  It detects *kernel* isolation; without it a claimed
   CPU still runs other tasks' spillover unless the opt-in hardening
   below is used.  Degraded claims are logged as such.
-* **cgroup2 cpuset** (`create_cpuset`, root only): creates one
-  `/sys/fs/cgroup/tether_rt` partition covering *all* claimed CPUs —
-  later claims extend the same group rather than competing partitions —
-  and moves the cyclic threads in.  Real isolation without a reboot.
-* **IRQ steering** (`steer_irqs`, root only): rewrites
-  `/proc/irq/*/smp_affinity_list` to exclude claimed CPUs; the original
-  masks are saved and restored on release.
+* **cpuset hardening** (`create_cpuset`, root only): the default `Auto`
+  backend first creates a per-process cgroup **v2** topology: a threaded
+  housekeeping cgroup for ordinary threads and a threaded isolated
+  partition covering all claimed CPUs.  RT threads are moved individually
+  through the partition's `cgroup.threads` file; later claims extend the
+  partition, partial releases shrink it, and final release tears it down.
+  Because cross-domain thread migration is invalid in cgroup v2, the whole
+  process is first moved from its original domain cgroup into the
+  root-level housekeeping cgroup.  Tether moves it back when possible, but
+  systemd may garbage-collect an emptied service/scope cgroup, in which
+  case the process is restored to the cgroup root.  This can bypass
+  systemd cgroup accounting/limits while active and is an explicit
+  deployment trade-off.
+* **Legacy cgroup v1 cpuset**: on hybrid systems auto selection falls back
+  to `/sys/fs/cgroup/cpuset/tether_rt` with `cpu_exclusive=1`, and v1 can
+  also be requested explicitly.  It supports per-thread `tasks` migration
+  but is weaker than v2: `cpu_exclusive` constrains sibling cpusets, not
+  the parent/root cpuset, so it is not a complete systemwide shield by
+  itself.
+* **IRQ steering** (`steer_irqs`, default-on automatic best effort):
+  rewrites `/proc/irq/*/smp_affinity_list` to exclude claimed CPUs when root
+  permissions allow it; the original masks are saved and restored on release.
+  Missing privileges or per-IRQ restrictions only produce warnings/degraded
+  coverage, never a loop-start failure.  Set it to `false` to opt out.
 * `stopCyclicLoop` releases claims (plus cpuset teardown + IRQ restore);
   an `atexit` handler releases everything the process still holds on
-  abnormal exit.
+  normal exit and handled abnormal-exit paths.  In direct/unbrokered mode a
+  `SIGKILL` cannot run that handler, so the now-empty v2 cgroups may keep
+  CPUs isolated until the next privileged Tether cpuset setup reaps them
+  (they carry unique per-process names and are removed only when empty) or
+  an administrator removes them.  IRQ affinity restoration also cannot run
+  after a direct-mode SIGKILL; because IRQ masks are global and have no
+  per-process ownership, they may need administrator restoration in that
+  crash path.  Brokered wrapper mode avoids both crash-cleanup problems
+  because the broker parent performs final cleanup after the child dies.
 
 ```cpp
 cfg.cpu_isolation.enabled       = true;
@@ -1001,8 +1047,98 @@ cfg.cpu_isolation.cyclic_cpu    = 3;      // or -1 → auto
 cfg.cpu_isolation.dc_cpu        = -1;     // auto, prefer isolated
 cfg.cpu_isolation.prefer_isolated = true;
 cfg.cpu_isolation.avoid_cpu0    = true;
-cfg.cpu_isolation.create_cpuset = true;   // root: cgroup2 partition
-cfg.cpu_isolation.steer_irqs    = true;   // root: IRQ affinity away
+cfg.cpu_isolation.create_cpuset = true;   // root/CAP_DAC_OVERRIDE: v2 isolated cpuset, v1 fallback
+cfg.cpu_isolation.isolate_siblings = true; // opt-in: reserve the whole SMT core
+// Optional strict backend selection:
+// cfg.cpu_isolation.cpuset_backend =
+//     Tether::Platform::CpuIsolation::CpusetBackend::CgroupV2;  // or CgroupV1
+cfg.cpu_isolation.steer_irqs    = true;   // default: best-effort IRQ affinity away
+```
+
+#### Direct versus brokered capability mode
+
+The two supported launch forms are:
+
+```bash
+# Direct mode: the application itself performs scoped privileged operations.
+runec-cpuisolate ./your_tether_program
+
+# Brokered high-security mode: only the small wrapper parent retains DAC.
+runec-cpuisolate tether-cpuisolate-wrapper -- ./your_tether_program
+```
+
+Direct mode keeps `CAP_DAC_OVERRIDE` permitted because teardown must restore
+IRQ affinities, migrate the process back, and remove root-level cgroup
+directories.  Tether minimises exposure by clearing the effective, inheritable, and
+ambient bits on threads entering CpuIsolation outside scoped cpuset/IRQ
+operations.  That is useful hardening, but not
+a security boundary — code in the same process can re-enable a permitted
+capability.
+
+In brokered mode `tether-cpuisolate-wrapper` pre-creates the per-process
+cgroup-v2 housekeeping/isolated pair and remains alive as a small broker.
+The real Tether executable runs with `CAP_DAC_OVERRIDE` removed from all
+capability sets and `no_new_privs=1`, so later execs cannot reacquire it.
+The broker accepts only validated high-level requests: process enter/restore,
+RT-thread adoption for threads belonging to the application, partition
+release, and IRQ steering/restoration.  IRQ masks overlapping the isolated
+cpuset are rejected.  `CAP_NET_RAW`, `CAP_NET_ADMIN`, and `CAP_SYS_NICE` are
+passed to the application by default and can be removed with the wrapper's
+`--no-net-raw`, `--no-net-admin`, and `--no-sys-nice` options.  The broker
+itself keeps those target capabilities permitted because kernel cpuset
+migration security checks require a privilege superset, but enables them
+only around operations.  Because the broker outlives the application, it
+also restores IRQ masks and removes the cgroup pair even when the application
+dies with `SIGKILL`.  This mode is cgroup-v2-only; strict cgroup-v1 backend
+selection is a direct-privilege path.  It is narrower than root or direct DAC
+override, but still not a complete same-user sandbox.
+
+`tools/cpu_isolation_test.cpp` builds the Linux-only
+`cpu_isolation_test` executable.  It performs the adversarial scheduler
+experiment directly: claim a CPU, pin a worker, start an independent
+external process that explicitly requests the same CPU, count the CPUs on
+which both tasks actually execute, and measure worker throughput before,
+during, and after contention.  The external process runs separate
+CPU-load and memory-bandwidth proofs, each at 0%, 50% and 100% generated
+load; the memory-bandwidth mode ping-pongs large buffers with non-temporal
+stores to pressure CPU-to-DRAM bandwidth while using little CPU.  Independent
+of throughput, each load phase additionally switches the worker into the same
+cyclic realtime loop primitives as the production execution path
+(`Platform::createDeadlineTimer()` absolute-deadline sleeps, optionally
+`createHybridDeadlineTimer()` with `--cyclic-spin-us`) and measures wake
+latency plus period jitter at 1 kHz, 4 kHz and 10 kHz under the
+`RealtimeJitterMonitor` criteria (warning = 50% of period, critical = 200%);
+`--cyclic-ms` sizes each window (500 ms default, `--no-cyclic` disables).
+With
+`--isolate-siblings` the adversary rotates through the primary CPU and
+every reserved hyperthread sibling.  It reports backend selection, cgroup
+membership, readback state, automatic IRQ steering state, per-phase CPU
+placement/throughput metrics, cyclic latency/jitter statistics, and
+post-release cleanup.  Exit status 0
+means the external noise process executed zero times on the claimed
+CPU/reservation group; status 2 means interference or no hard isolation.
+Typical use:
+
+```bash
+# automatic backend (v2 preferred, v1 fallback), exact CPU, direct mode
+runec-cpuisolate ./build/bin/cpu_isolation_test --cpu 7
+
+# same isolation with the real test process stripped of CAP_DAC_OVERRIDE
+runec-cpuisolate ./build/bin/tether-cpuisolate-wrapper -- \
+    ./build/bin/cpu_isolation_test --cpu 7
+
+# reserve/isolate CPU 7's hyperthread sibling as well (for example 3,7)
+runec-cpuisolate ./build/bin/cpu_isolation_test --cpu 7 --isolate-siblings
+
+# compare affinity-only degradation without needing privileges
+./build/bin/cpu_isolation_test --cpu 7 --no-cpuset --report-only
+
+# run only the memory-bandwidth proof (CPU-to-DRAM pressure)
+./build/bin/cpu_isolation_test --cpu 7 --mode memory --no-cpuset --report-only
+
+# force/validate one backend
+runec-cpuisolate ./build/bin/cpu_isolation_test --cpu 7 --backend v2
+runec-cpuisolate ./build/bin/cpu_isolation_test --cpu 7 --backend v1 --report-only
 ```
 
 ### 8.4 What this buys at 4 kHz
@@ -1012,7 +1148,9 @@ SCHED_DEADLINE fallback, claimed/isolated core, IRQs steered away,
 performance governor):
 
 ```
-wake:     HybridSpin / deadline      ~0–2 µs   (vs 5–50 µs nanosleep)
+wake:     HybridSpin / deadline      ~0–2 µs   (vs 5–50 µs nanosleep,
+                                               higher under contention —
+                                               see max_wake_overshoot_ns)
 TX:       1 syscall (ring kick/sendmsg)         irreducible
 RX wait:  spin on rxPending          ~0        (vs 2–15 µs sched wake)
 notify:   gated eventfd              0         (vs 1 write per publish)
@@ -1109,8 +1247,11 @@ Invariants that hold on *every* level:
   deadline event worth alarming on.
 * **RX spin window burns CPU.**  `rx_spin_ns` is a busy-poll inside the
   deadline budget — it trades idle CPU for wake latency.  On a shared
-  (non-isolated) core it can starve the very threads you need; pair it
-  with CPU claiming.
+  (non-isolated) core it can starve the very threads you need — and
+  under `SCHED_DEADLINE` (what `sched_class=Auto` picks there) every
+  spin ns is charged against the loop's own CBS runtime, so it can
+  throttle the loop it's meant to help.  Keep spins at 0 unless the
+  CPU is isolated; the exec warns when spins meet a Deadline class.
 
 ### 10.3 Application contract hazards
 
@@ -1139,11 +1280,14 @@ Invariants that hold on *every* level:
 
 * **CPU claims are reservations unless hardened.**  `CpuIsolation` pins
   threads via affinity and tracks process-local claims; with
-  `create_cpuset`/`steer_irqs` + root it *creates* real isolation
-  (cgroup2 partition + IRQ steering, torn down on release).  Without
-  root those opt-ins degrade to affinity-only with a warning — the
-  allocator always detects and prefers kernel-isolated CPUs when they
-  exist.  Every degraded claim is logged.
+  `create_cpuset` + root it *creates* scheduler isolation
+  (cgroup v2 isolated partition by default, legacy v1 fallback, plus
+  automatic IRQ steering, torn down on final release).  Without root,
+  cpuset creation and IRQ steering degrade with warnings — the allocator
+  always detects and prefers kernel-isolated CPUs when they exist.  Every degraded claim
+  is logged.  cgroup v2 isolation moves the process into a root-level
+  housekeeping cgroup while active; see §8.3 for the systemd-cgroup
+  accounting/restoration caveat.
 * **`SCHED_DEADLINE` needs kernel support** (`CONFIG_SCHED_DEADLINE`,
   and admission control must accept the runtime/period — a `runtime`
   near `period` on a busy CPU fails `sched_setattr` with `EBUSY`).
@@ -1297,7 +1441,12 @@ runec ./build/bin/tests/tether_ethercat_rt_privileged_tests
 `runec` is a setuid helper that launches the binary with
 `CAP_NET_RAW + CAP_NET_ADMIN + CAP_SYS_NICE` while keeping the caller's
 uid — enough for AF_PACKET/TPACKET/cBPF, veth creation, `SCHED_FIFO`,
-`SCHED_DEADLINE`, and CPU affinity.  The suite proves on a **real `veth`
+`SCHED_DEADLINE`, and CPU affinity.  It deliberately does not grant
+`CAP_DAC_OVERRIDE`; use `runec-cpuisolate` (or root/equivalent deployment
+capabilities) for tests that must create cgroup cpusets or rewrite
+`/proc/irq` affinities.  For high-security CPU-isolation runs use
+`runec-cpuisolate tether-cpuisolate-wrapper -- <test-or-app>` so the actual
+test/application process does not carry `CAP_DAC_OVERRIDE`.  The suite proves on a **real `veth`
 pair** (created and torn down by the test):
 
 - `createCyclicChannel` socket/ring/auto backends on a live ifindex.
@@ -1351,8 +1500,9 @@ cfg.shm_image_name = "printer0";                 // export to motion proc
 
 cfg.cpu_isolation.enabled   = true;              // opt-in CPU claiming
 cfg.cpu_isolation.cyclic_cpu = -1;               // auto-select
-cfg.cpu_isolation.create_cpuset = true;          // root: cgroup2 partition
-cfg.cpu_isolation.steer_irqs    = true;          // root: IRQ steering
+cfg.cpu_isolation.create_cpuset = true;          // root/CAP_DAC_OVERRIDE: v2 isolated cpuset, v1 fallback
+cfg.cpu_isolation.isolate_siblings = true;         // opt-in: whole-SMT-core reservation
+cfg.cpu_isolation.steer_irqs    = true;          // default: best-effort IRQ steering
 cfg.memory_lock.lock_image  = true;              // per-section opt-out
 cfg.memory_lock.lock_all_process = false;        // heaviest, off default
 master.startCyclicLoop(cfg);
@@ -1436,7 +1586,7 @@ channel for diagnostics (`backendName()`, `zeroCopy()`, `droppedRx()`,
 | `src/ethercat/raw/Master.cpp` | `startCyclicLoop`/`stopCyclicLoop` + `startAsyncLoop`/`stopAsyncLoop` wiring: CPU claims, mlock sections, sched class, split placement, shm name, mutual exclusion, `MasterPDOTransport` forwards |
 | `src/ethercat/raw/LogicalAddressManager.cpp` | `computeImageOffsets`, `cyclicSend`/`cyclicCollect` (multi-slice, mask wait), `deriveExpectedWkc` + sentinel learn/`resetCyclicWkc`, `maxSliceLength` |
 | `include/tether/platform/RtMemory.hpp` / `src/platform/RtMemory.cpp` | `lockAllMemory`, `lockMemory`, `prefault*`, timer slack — best-effort RT hardening |
-| `include/tether/platform/CpuIsolation.hpp` / `src/platform/CpuIsolation.cpp` | runtime CPU claim allocator, RAII `Claim`, `atexit` release, cgroup2 `tether_rt` cpuset, IRQ affinity steering |
+| `include/tether/platform/CpuIsolation.hpp` / `src/platform/CpuIsolation.cpp` | runtime CPU claim allocator, RAII-style claim handles, `atexit` release, cgroup-v2 isolated cpuset default + legacy v1 backend, IRQ affinity steering |
 | `include/tether/platform/Platform.hpp` / `src/platform/Platform.cpp` | `setCurrentThreadDeadline` (`SCHED_DEADLINE` via `sched_setattr`) |
 | `include/tether/ethercat/CyclicExecutive.hpp` / `src/ethercat/CyclicExecutive.cpp` | `SleepMode`, `SchedClass`, phase tasks, prefault + slack at thread start |
 | `include/tether/ethercat/PDOManager.hpp` | `PDOEntry::image_exclude`, `IPDOTransport` cyclic API |

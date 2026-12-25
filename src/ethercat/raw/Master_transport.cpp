@@ -183,9 +183,18 @@ uint8_t Master::allocIdx()
     // Skip the entire cyclic band — the 100-index reservation at
     // 0x9C..0xFF (rotating pool + PDO-slice slots + 0xFE fire-and-forget
     // + 0xFF DC timepoint).  Async traffic keeps 0x00..0x9B.
+    //
+    // When the proxy-forwarding band is armed (setProxyForwarding), its
+    // indexes are reserved for foreign-master traffic and skipped too —
+    // the band packs (hi<<8)|lo; kProxyBandEmpty has lo>hi so the check
+    // never fires while disabled.  Validation guarantees the band leaves
+    // at least one async index, so the loop always terminates.
+    const uint16_t band = proxy_idx_band_.load(std::memory_order_relaxed);
+    const uint8_t lo = static_cast<uint8_t>(band & 0xFF);
+    const uint8_t hi = static_cast<uint8_t>(band >> 8);
     uint8_t idx;
     do { idx = next_idx_.fetch_add(1, std::memory_order_relaxed); }
-    while (idx >= kFastSlotBaseIdx);
+    while (idx >= kFastSlotBaseIdx || (idx >= lo && idx <= hi));
     return idx;
 }
 
@@ -225,6 +234,15 @@ void Master::setMailboxOverride(SlaveAddress slave_address, uint16_t wr_addr, ui
 
 bool Master::sendRawFrame(const void* buf, size_t len)
 {
+    if (wireTxPaused()) {
+#ifdef ENETDOWN
+        errno = ENETDOWN;
+#else
+        errno = EIO;
+#endif
+        last_tx_errno_.store(errno, std::memory_order_relaxed);
+        return false;
+    }
     if (debug_flags_.txPackets) {
         PacketDebugger::printEtherCATFrame(reinterpret_cast<const uint8_t*>(buf), len, true, false);
     }
@@ -237,6 +255,16 @@ bool Master::sendSingleDatagram(Command cmd, uint8_t idx,
                                          bool roundtrip)
 {
     using namespace Raw;
+
+    if (wireTxPaused()) {
+#ifdef ENETDOWN
+        errno = ENETDOWN;
+#else
+        errno = EIO;
+#endif
+        last_tx_errno_.store(errno, std::memory_order_relaxed);
+        return false;
+    }
 
     constexpr uint8_t dst_mac[6] = {0x01, 0x01, 0x05, 0x00, 0x00, 0x00};
     constexpr size_t kMinEthFrameNoFcs = 60;
@@ -388,6 +416,15 @@ size_t Master::sendMultiDatagram(const MultiDatagramSpec* specs, size_t count)
     using namespace Raw;
 
     if (count == 0 || !specs) return 0;
+    if (wireTxPaused()) {
+#ifdef ENETDOWN
+        errno = ENETDOWN;
+#else
+        errno = EIO;
+#endif
+        last_tx_errno_.store(errno, std::memory_order_relaxed);
+        return 0;
+    }
 
     // Test seam: without a live interface, drive the batch through the
     // register-level test callbacks — each datagram is answered by

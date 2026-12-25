@@ -207,7 +207,12 @@ PathAdapter<2, double> buildPathFromGcode(const GcodeParseResult& gcode,
     return std::move(result.path);
 }
 
-/// Extract per-segment extrusion ratios from G-code
+/// Extract per-segment extrusion ratios from G-code.
+///
+/// Must mirror buildPathFromGcode's move filtering exactly: the returned
+/// vector is indexed by *path segment*, and the path contains one segment
+/// per extruding move (travels are skipped). Emitting entries for
+/// non-extruding moves would misalign ratio[i] ↔ segment i.
 std::vector<double> extractExtrusionRatios(const GcodeParseResult& gcode,
                                              size_t maxMoves = 50) {
     std::vector<double> ratios;
@@ -216,34 +221,23 @@ std::vector<double> extractExtrusionRatios(const GcodeParseResult& gcode,
     size_t count = 0;
 
     for (const auto& move : gcode.moves) {
-        if (first) {
-            prevX = move.x;
-            prevY = move.y;
-            prevE = move.e;
-            first = false;
-            continue;
-        }
-
-        double dist = std::sqrt(
+        // Track position across every move (extruding or travel), same as
+        // buildPathFromGcode, so segment distances match.
+        double dist = first ? 0.0 : std::sqrt(
             (move.x - prevX) * (move.x - prevX) +
             (move.y - prevY) * (move.y - prevY));
-
-        if (dist < 0.001) {
-            prevX = move.x;
-            prevY = move.y;
-            prevE = move.e;
-            continue;
-        }
-
-        double dE = move.e - prevE;
-        double ratio = (dE > 0) ? dE / dist : 0.0;
-        ratios.push_back(ratio);
+        double dE = first ? 0.0 : move.e - prevE;
+        bool extruding = !first && move.extruding && dist >= 0.001;
 
         prevX = move.x;
         prevY = move.y;
         prevE = move.e;
-        ++count;
-        if (count >= maxMoves) break;
+        first = false;
+
+        if (!extruding) continue;
+
+        ratios.push_back(dE / dist);
+        if (++count >= maxMoves) break;
     }
 
     return ratios;
@@ -308,6 +302,14 @@ TEST(AnalyticalExtrusionGcodeTest, SyntheticGcode_AllAlgorithmsFinite) {
     ExtrusionTrajectory<2, double> traj(*wss, ratios);
     ASSERT_GT(traj.numArcs(), 0u);
     ASSERT_GT(traj.totalTime(), 0.0);
+
+    // Regression (endpoint boundary collapse): the blended corners produce
+    // high-curvature dips exactly at split points. The dip speed must be
+    // enforced by the boundary velocity only — if it leaks into a piece's
+    // interior bound, each ~100mm leg cruises at ~0.4mm/s (T ~ 713s).
+    // Correct plan finishes this square in ~7s.
+    EXPECT_LT(traj.totalTime(), 30.0)
+        << "boundary dip collapsed adjacent piece bounds";
 
     double totalT = traj.totalTime();
     std::vector<double> times = linspace(0, totalT, 100);
@@ -531,10 +533,24 @@ TEST(AnalyticalExtrusionGcodeTest, RealGcode_KissenPunctperi) {
     }
     EXPECT_GT(finiteCount, 180);
 
-    // Run thermal observer
+    // Run thermal observer. The three-state model has no ambient-loss
+    // term: the only heat sink is filament enthalpy, so a fixed PWM has
+    // no finite steady state — the only physically consistent fixed
+    // input is the holding power that balances the mean enthalpy drain,
+    // P_hold = rhoCp · Q̄ · (T_target - T_inlet). (50% duty was never a
+    // valid input here; it only stayed under the bound while the heat
+    // capacity was 1000x too large and flow arcs absorbed ~kW.)
     AnalyticalThermalParams thParams;
-    thParams.heaterPWM = 0.5;
     thParams.inletTempC = 25.0;
+    {
+        const double filamentArea = M_PI * 1.75 * 1.75 / 4.0;  // mm²
+        const double meanQ = filamentArea *
+            traj.totalExtrudedLength() / totalT;              // mm³/s
+        const double holdW = thParams.filamentHeatCapacity * 1e-3 *
+            meanQ * (230.0 - thParams.inletTempC);            // W
+        thParams.heaterPWM = std::clamp(
+            holdW / thParams.heaterPowerScale, 0.0, 1.0);
+    }
     AnalyticalMeltZoneThermalObserver<2> thermal(traj, thParams);
     thermal.initialize(230.0);  // TPU temp from gcode
 

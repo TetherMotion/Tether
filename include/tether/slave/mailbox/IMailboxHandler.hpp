@@ -324,6 +324,21 @@ public:
      */
     virtual bool getPDOMapping(uint16_t pdoIndex,
                                std::vector<ODEntryInfo>& entries) const = 0;
+
+    /**
+     * @brief List all registered object indices (for SDO Info GetODList)
+     *
+     * Fills @p indices with the sorted set of object indices that have at
+     * least one registered subindex.  The default implementation reports
+     * unsupported so dictionaries that cannot enumerate fail cleanly.
+     *
+     * @param indices Receives the list of object indices.
+     * @return true when the index list was produced.
+     */
+    virtual bool getIndices(std::vector<uint16_t>& indices) const {
+        indices.clear();
+        return false;
+    }
     
     // ========================================================================
     // Serialization
@@ -365,6 +380,14 @@ std::unique_ptr<IMailboxHandler> createCoEHandler(std::shared_ptr<IObjectDiction
 std::unique_ptr<IMailboxHandler> createFoEHandler(const std::string& rootPath);
 
 /**
+ * @brief Create FoE handler bound to a slave core (uses its logger)
+ * @param core Owning slave core (may be nullptr)
+ * @return FoE handler with the standard virtual files
+ *         (firmware.bin/config.bin/eeprom.bin).
+ */
+std::unique_ptr<IMailboxHandler> createFoEHandler(SlaveCore* core);
+
+/**
  * @brief Create EoE (Ethernet over EtherCAT) handler
  * @return EoE handler.
  */
@@ -381,6 +404,13 @@ std::unique_ptr<IMailboxHandler> createVoEHandler();
  * @return SoE handler.
  */
 std::unique_ptr<IMailboxHandler> createSoEHandler();
+
+/**
+ * @brief Create SoE handler bound to a slave core (uses its logger)
+ * @param core Owning slave core (may be nullptr)
+ * @return SoE handler with the standard SERCOS IDN set.
+ */
+std::unique_ptr<IMailboxHandler> createSoEHandler(SlaveCore* core);
 
 /**
  * @brief Create AoE (ADS over EtherCAT) handler

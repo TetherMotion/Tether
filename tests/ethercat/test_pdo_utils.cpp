@@ -105,20 +105,22 @@ TEST(PdoToStringCov, OddFieldSizePrintsRawOnly) {
 // ============================================================================
 
 TEST(PdoMappingToStringCov, EmptyList) {
-    std::string out = Utils::pdoMappingToString(true, 0x1A00, {});
+    std::string out = Utils::pdoMappingToString(PDO::CustomMapping::tx(0x1A00));
     EXPECT_NE(out.find("TxPDO 0x1A00"), std::string::npos);
-    EXPECT_NE(out.find("Total mapped: 0 bytes"), std::string::npos);
+    EXPECT_NE(out.find("Total mapped: 0 bits (0 bytes)"), std::string::npos);
 }
 
 TEST(PdoMappingToStringCov, EntriesFormat) {
-    std::vector<Utils::PDOMappingEntry> e(2);
-    e[0] = {0x6041, 0, 16, 0};
-    e[1] = {0x6064, 0, 32, 2};
-    std::string out = Utils::pdoMappingToString(false, 0x1600, e);
+    const auto mapping = PDO::CustomMapping::rx(0x1600, {
+        PDO::MappingEntry::raw(0x6041, 0, 16, "statusword"),
+        PDO::MappingEntry::raw(0x6064, 0, 32, "position actual"),
+    });
+    std::string out = Utils::pdoMappingToString(mapping);
     EXPECT_NE(out.find("RxPDO 0x1600"), std::string::npos);
     EXPECT_NE(out.find("0x6041"), std::string::npos);
     EXPECT_NE(out.find("0x6064"), std::string::npos);
-    EXPECT_NE(out.find("Total mapped: 6 bytes"), std::string::npos);  // 2+32/8
+    EXPECT_NE(out.find("statusword"), std::string::npos);
+    EXPECT_NE(out.find("Total mapped: 48 bits (6 bytes)"), std::string::npos);
 }
 
 // ============================================================================
@@ -181,15 +183,18 @@ TEST(ReadPdoMappingCov, ReadsCountThenEntries) {
     mgr.configureMailbox(0x1000, 128, 0x1400, 128);
     ASSERT_TRUE(mgr.init());
 
-    std::vector<Utils::PDOMappingEntry> entries;
-    ASSERT_TRUE(Utils::readPDOMapping(mgr, 0x1A00, entries));
-    ASSERT_EQ(entries.size(), 2u);
+    PDO::CustomMapping mapping;
+    ASSERT_TRUE(Utils::readPDOMapping(mgr, 0x1A00, mapping));
+    ASSERT_EQ(mapping.entryCount(), 2u);
+    const auto& entries = mapping.entries();
     EXPECT_EQ(entries[0].index, 0x6041);
     EXPECT_EQ(entries[0].bit_length, 16);
-    EXPECT_EQ(entries[0].byte_offset, 0);
     EXPECT_EQ(entries[1].index, 0x6064);
     EXPECT_EQ(entries[1].bit_length, 32);
-    EXPECT_EQ(entries[1].byte_offset, 2);        // ran after 16 bits
+    const auto layout = mapping.layout();
+    ASSERT_EQ(layout.size(), 2u);
+    EXPECT_EQ(layout[0].bit_offset, 0u);
+    EXPECT_EQ(layout[1].bit_offset, 16u);
     mgr.deinit();
 }
 
@@ -203,9 +208,9 @@ TEST(ReadPdoMappingCov, CountReadFails) {
     mgr.configureMailbox(0x1000, 128, 0x1400, 128);
     ASSERT_TRUE(mgr.init());
 
-    std::vector<Utils::PDOMappingEntry> entries;
-    EXPECT_FALSE(Utils::readPDOMapping(mgr, 0x1A00, entries));
-    EXPECT_TRUE(entries.empty());
+    PDO::CustomMapping mapping;
+    EXPECT_FALSE(Utils::readPDOMapping(mgr, 0x1A00, mapping));
+    EXPECT_TRUE(mapping.empty());
     mgr.deinit();
 }
 
@@ -224,9 +229,9 @@ TEST(ReadPdoMappingCov, EntryFailureKeepsPartial) {
     mgr.configureMailbox(0x1000, 128, 0x1400, 128);
     ASSERT_TRUE(mgr.init());
 
-    std::vector<Utils::PDOMappingEntry> entries;
-    ASSERT_TRUE(Utils::readPDOMapping(mgr, 0x1A00, entries));
-    EXPECT_EQ(entries.size(), 1u);
+    PDO::CustomMapping mapping;
+    ASSERT_TRUE(Utils::readPDOMapping(mgr, 0x1A00, mapping));
+    EXPECT_EQ(mapping.entryCount(), 1u);
     mgr.deinit();
 }
 
@@ -240,9 +245,9 @@ TEST(ReadPdoMappingCov, ZeroCountReturnsEmptySuccess) {
     mgr.configureMailbox(0x1000, 128, 0x1400, 128);
     ASSERT_TRUE(mgr.init());
 
-    std::vector<Utils::PDOMappingEntry> entries;
-    ASSERT_TRUE(Utils::readPDOMapping(mgr, 0x1A00, entries));
-    EXPECT_TRUE(entries.empty());
+    PDO::CustomMapping mapping;
+    ASSERT_TRUE(Utils::readPDOMapping(mgr, 0x1A00, mapping));
+    EXPECT_TRUE(mapping.empty());
     mgr.deinit();
 }
 
@@ -266,13 +271,13 @@ TEST(PrintPdoMappingCov, SuccessAndFailurePaths) {
                 {0, {1}},
                 {1, {uint8_t(e1), uint8_t(e1>>8), uint8_t(e1>>16), uint8_t(e1>>24)}},
             })));
-        Utils::printPDOMapping(mgr, true, 0x1A00, "pdo_test", 200);
+        Utils::printPDOMapping(mgr, 0x1A00, "pdo_test", 200);
     }
     // Then: failure path — all uploads fail → WARN branch.
     {
         ON_CALL(t, sdoUpload(_, _, _, _, _, _, _, _, _, _, _, _, _, _))
             .WillByDefault(::testing::Return(false));
-        Utils::printPDOMapping(mgr, false, 0x1600, "pdo_test", 200);
+        Utils::printPDOMapping(mgr, 0x1600, "pdo_test", 200);
     }
     mgr.deinit();
     SUCCEED();

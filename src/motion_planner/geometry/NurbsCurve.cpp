@@ -7,6 +7,8 @@
 
 #include "tether/motion_planner/geometry/NurbsCurve.hpp"
 
+#include <Eigen/Dense>
+
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -99,7 +101,8 @@ NurbsCurve NurbsCurve::fromLine(const RVec& a, const RVec& b) {
 
 NurbsCurve NurbsCurve::fromArc(const RVec& center, double radius,
                                const RVec& axis1, const RVec& axis2,
-                               double startAngle, double sweepAngle) {
+                               double startAngle, double sweepAngle,
+                               double maxSpanSweep) {
     const std::size_t d = center.dim();
     if (axis1.dim() != d || axis2.dim() != d) {
         throw std::invalid_argument("NurbsCurve::fromArc: dim mismatch");
@@ -118,13 +121,16 @@ NurbsCurve NurbsCurve::fromArc(const RVec& center, double radius,
             "NurbsCurve::fromArc: axis1/axis2 must be orthonormal");
     }
 
-    // One span covers at most 120° (2π/3): the middle weight is cos(span/2),
-    // which stays safely away from 0 (cos(60°) = 0.5). At 180° the weight
-    // would be cos(90°) ≈ 0 — numerically degenerate. The plan specifies
-    // ≤ 120° per span (§4.1.2, §M6).
-    constexpr double kMaxSpanSweep = 2.0 * kPi / 3.0;
+    // One span covers at most maxSpanSweep (default 120° = 2π/3): the
+    // middle weight is cos(span/2), which stays safely away from 0
+    // (cos(60°) = 0.5). At 180° the weight would be cos(90°) ≈ 0 —
+    // numerically degenerate, hence the π cap.
+    if (!(maxSpanSweep > 0.0) || maxSpanSweep > kPi) {
+        throw std::invalid_argument(
+            "NurbsCurve::fromArc: maxSpanSweep must be in (0, pi]");
+    }
     const int nSpans =
-        std::max(1, static_cast<int>(std::ceil(std::abs(sweepAngle) / kMaxSpanSweep)));
+        std::max(1, static_cast<int>(std::ceil(std::abs(sweepAngle) / maxSpanSweep)));
     const double spanSweep = sweepAngle / nSpans;
     const double half = spanSweep / 2.0;
     const double w = std::cos(half); // middle weight, proof P0
@@ -220,7 +226,19 @@ NurbsCurve::HomPoint NurbsCurve::evaluateHomogeneous(double u) const {
     const int p = degree_;
     const int span = findSpan(u);
 
-    std::vector<HomPoint> d(p + 1, HomPoint{});
+    // Stack storage for production degrees (≤ 10) — this function is on
+    // the hot query path (velocity limits, inversion, quadrature) and the
+    // per-call vector allocation dominated the planner's runtime cost.
+    constexpr int kStackDegree = 10;
+    HomPoint dStack[kStackDegree + 1];
+    std::vector<HomPoint> dHeap;
+    HomPoint* d = dStack;
+    if (p > kStackDegree) {
+        dHeap.assign(p + 1, HomPoint{});
+        d = dHeap.data();
+    } else {
+        for (int j = 0; j <= p; ++j) dStack[j] = HomPoint{};
+    }
     for (int j = 0; j <= p; ++j) {
         const int idx = span - p + j;
         const double w = weights_[idx];
@@ -263,79 +281,118 @@ RVec NurbsCurve::evaluate(double u) const {
 
 void NurbsCurve::homogeneousDerivatives(double u, int k,
                                         std::vector<HomPoint>& out) const {
+    out.assign(k + 1, HomPoint{});
+    homogeneousDerivatives(u, k, out.data());
+}
+
+void NurbsCurve::homogeneousDerivatives(double u, int k,
+                                        HomPoint* out) const {
     // Basis function derivatives, Piegl & Tiller Algorithm A2.3, applied to
     // the homogeneous control points. Orders above the degree are zero.
+    //
+    // All temporaries use fixed stack storage for degrees up to 10 — the
+    // vector-of-vectors formulation allocated ~10 heap blocks per call and
+    // dominated the velocity planner's runtime (quadrature/inversion call
+    // this at high frequency). Higher degrees fall back to heap storage.
     const int p = degree_;
     const int span = findSpan(u);
     const int nd = std::min(k, p);
 
-    // --- A2.3: ders[kk][j] = d^kk N_{span-p+j,p} / du^kk at u -------------
-    std::vector<std::vector<double>> ndu(p + 1, std::vector<double>(p + 1, 0.0));
-    std::vector<double> left(p + 1), right(p + 1);
+    constexpr int kStackDegree = 10;
+    const bool useStack = (p <= kStackDegree);
 
-    ndu[0][0] = 1.0;
+    // --- A2.3: ders[kk][j] = d^kk N_{span-p+j,p} / du^kk at u -------------
+    // ndu/partial indexing: [i*(p+1) + j], sizes (p+1)^2 etc.
+    double nduStack[(kStackDegree + 1) * (kStackDegree + 1)];
+    double lrStack[2 * (kStackDegree + 1)];
+    double dersStack[4 * (kStackDegree + 1)];
+    double aStack[2 * (kStackDegree + 1)];
+    std::vector<double> heap;
+    double* ndu = nduStack;
+    double* left = lrStack;
+    double* right = lrStack + (kStackDegree + 1);
+    double* ders = dersStack;
+    double* a = aStack;
+    const int stride = useStack ? (kStackDegree + 1) : (p + 1);
+    if (!useStack) {
+        const std::size_t row = static_cast<std::size_t>(p + 1);
+        heap.assign((p + 1) * row + 2 * row + 4 * row + 2 * row, 0.0);
+        ndu = heap.data();
+        left = ndu + (p + 1) * row;
+        right = left + row;
+        ders = right + row;
+        a = ders + 4 * row;
+    } else {
+        const std::size_t row = static_cast<std::size_t>(stride);
+        std::fill(ndu, ndu + (p + 1) * row, 0.0);
+        std::fill(ders, ders + 4 * row, 0.0);
+        std::fill(a, a + 2 * row, 0.0);
+    }
+    auto NDU = [&](int i, int j) -> double& { return ndu[i * stride + j]; };
+    auto DERS = [&](int i, int j) -> double& { return ders[i * stride + j]; };
+    auto AA = [&](int i, int j) -> double& { return a[i * stride + j]; };
+
+    NDU(0, 0) = 1.0;
     for (int j = 1; j <= p; ++j) {
         left[j] = u - knots_[span + 1 - j];
         right[j] = knots_[span + j] - u;
         double saved = 0.0;
         for (int r = 0; r < j; ++r) {
-            ndu[j][r] = right[r + 1] + left[j - r];
+            NDU(j, r) = right[r + 1] + left[j - r];
             const double temp =
-                (ndu[j][r] != 0.0) ? ndu[r][j - 1] / ndu[j][r] : 0.0;
-            ndu[r][j] = saved + right[r + 1] * temp;
+                (NDU(j, r) != 0.0) ? NDU(r, j - 1) / NDU(j, r) : 0.0;
+            NDU(r, j) = saved + right[r + 1] * temp;
             saved = left[j - r] * temp;
         }
-        ndu[j][j] = saved;
+        NDU(j, j) = saved;
     }
 
-    std::vector<std::vector<double>> ders(nd + 1, std::vector<double>(p + 1, 0.0));
-    for (int j = 0; j <= p; ++j) ders[0][j] = ndu[j][p];
+    for (int j = 0; j <= p; ++j) DERS(0, j) = NDU(j, p);
 
-    std::vector<std::vector<double>> a(2, std::vector<double>(p + 1, 0.0));
     for (int r = 0; r <= p; ++r) {
         int s1 = 0, s2 = 1;
-        a[0][0] = 1.0;
+        AA(0, 0) = 1.0;
         for (int kk = 1; kk <= nd; ++kk) {
             double d = 0.0;
             const int rk = r - kk;
             const int pk = p - kk;
             if (r >= kk) {
-                const double denom = ndu[pk + 1][rk];
-                a[s2][0] = (denom != 0.0) ? a[s1][0] / denom : 0.0;
-                d = a[s2][0] * ndu[rk][pk];
+                const double denom = NDU(pk + 1, rk);
+                AA(s2, 0) = (denom != 0.0) ? AA(s1, 0) / denom : 0.0;
+                d = AA(s2, 0) * NDU(rk, pk);
             }
             const int j1 = (rk >= -1) ? 1 : -rk;
             const int j2 = (r - 1 <= pk) ? kk - 1 : p - r;
             for (int j = j1; j <= j2; ++j) {
-                const double denom = ndu[pk + 1][rk + j];
-                a[s2][j] = (denom != 0.0)
-                               ? (a[s1][j] - a[s1][j - 1]) / denom
+                const double denom = NDU(pk + 1, rk + j);
+                AA(s2, j) = (denom != 0.0)
+                               ? (AA(s1, j) - AA(s1, j - 1)) / denom
                                : 0.0;
-                d += a[s2][j] * ndu[rk + j][pk];
+                d += AA(s2, j) * NDU(rk + j, pk);
             }
             if (r <= pk) {
-                const double denom = ndu[pk + 1][r];
-                a[s2][kk] = (denom != 0.0) ? -a[s1][kk - 1] / denom : 0.0;
-                d += a[s2][kk] * ndu[r][pk];
+                const double denom = NDU(pk + 1, r);
+                AA(s2, kk) = (denom != 0.0) ? -AA(s1, kk - 1) / denom : 0.0;
+                d += AA(s2, kk) * NDU(r, pk);
             }
-            ders[kk][r] = d;
+            DERS(kk, r) = d;
             std::swap(s1, s2);
         }
     }
 
     double factor = static_cast<double>(p);
     for (int kk = 1; kk <= nd; ++kk) {
-        for (int j = 0; j <= p; ++j) ders[kk][j] *= factor;
+        for (int j = 0; j <= p; ++j) DERS(kk, j) *= factor;
         factor *= static_cast<double>(p - kk);
     }
 
     // --- Combine with homogeneous control points ---------------------------
-    out.assign(k + 1, HomPoint{});
+    for (int kk = 0; kk <= k; ++kk) out[kk] = HomPoint{};
     for (int kk = 0; kk <= nd; ++kk) {
         for (int j = 0; j <= p; ++j) {
             const int idx = span - p + j;
             const double w = weights_[idx];
-            const double coeff = ders[kk][j];
+            const double coeff = DERS(kk, j);
             for (std::size_t c = 0; c < dim_; ++c) {
                 out[kk].c[c] += coeff * w * controlPoints_[idx].unchecked(c);
             }
@@ -359,7 +416,7 @@ RVec NurbsCurve::derivative(double u, int order) const {
     // (w ≡ 1) the quotient rule naturally yields zero, so removing the
     // check is safe for both cases.
 
-    std::vector<HomPoint> hd;
+    HomPoint hd[4];
     homogeneousDerivatives(u, order, hd);
 
     // Quotient rule on C = A/w with A = w·C, eq. (G.14)–(G.16).
@@ -384,6 +441,65 @@ RVec NurbsCurve::derivative(double u, int order) const {
                 C[0] * w(3)) /
                w0;
     return C[order];
+}
+
+double NurbsCurve::speed(double u) const {
+    u = clampToDomain(u);
+
+    // Hot path for independent quadratic Bézier spans — exactly the
+    // representation produced by fromArc() (including helically lifted
+    // arcs). The generic A2.3 derivative machinery is degree-independent
+    // and cost ~2 µs/evaluation in this Debug build; the direct rational
+    // quadratic quotient below is mathematically identical but more than
+    // an order of magnitude cheaper. Arc-length inversion evaluates speed
+    // millions of times during exact motion planning, so this hot path is
+    // load-bearing rather than a micro-optimization.
+    if (degree_ == 2) {
+        const int n = static_cast<int>(controlPoints_.size()) - 1;
+        const int span = findSpan(u);
+        const double u0 = knots_[span];
+        const double u1 = knots_[span + 1];
+        const bool leftBezier =
+            (span == degree_) || (span > 0 && knots_[span - 1] == u0);
+        const bool rightBezier =
+            (span == n) ||
+            (static_cast<std::size_t>(span + 2) < knots_.size() &&
+             knots_[span + 2] == u1);
+        if (leftBezier && rightBezier && u1 > u0) {
+            const double width = u1 - u0;
+            const double t = std::clamp((u - u0) / width, 0.0, 1.0);
+            const int i0 = span - degree_;
+            const double w0 = weights_[static_cast<std::size_t>(i0)];
+            const double w1 = weights_[static_cast<std::size_t>(i0 + 1)];
+            const double w2 = weights_[static_cast<std::size_t>(i0 + 2)];
+            const RVec& P0 = controlPoints_[static_cast<std::size_t>(i0)];
+            const RVec& P1 = controlPoints_[static_cast<std::size_t>(i0 + 1)];
+            const RVec& P2 = controlPoints_[static_cast<std::size_t>(i0 + 2)];
+
+            const double mt = 1.0 - t;
+            const double b0 = mt * mt;
+            const double b1 = 2.0 * t * mt;
+            const double b2 = t * t;
+            const double w = b0 * w0 + b1 * w1 + b2 * w2;
+            if (std::abs(w) >= std::numeric_limits<double>::min()) {
+                const double wp = 2.0 * (mt * (w1 - w0) + t * (w2 - w1));
+                double sumSq = 0.0;
+                for (std::size_t c = 0; c < dim_; ++c) {
+                    const double a0 = w0 * P0.unchecked(c);
+                    const double a1 = w1 * P1.unchecked(c);
+                    const double a2 = w2 * P2.unchecked(c);
+                    const double A = b0 * a0 + b1 * a1 + b2 * a2;
+                    const double Ap =
+                        2.0 * (mt * (a1 - a0) + t * (a2 - a1));
+                    const double dCdt = (Ap * w - A * wp) / (w * w);
+                    const double dCdu = dCdt / width;
+                    sumSq += dCdu * dCdu;
+                }
+                return std::sqrt(sumSq);
+            }
+        }
+    }
+    return derivative(u, 1).norm();
 }
 
 ArcDerivatives NurbsCurve::arcDerivatives(double u, int order) const {
@@ -473,47 +589,237 @@ double NurbsCurve::quadrature(double a, double b, double tol) const {
     ++arcLengthComputations_;
     if (!(b > a)) return 0.0;
 
-    // Split the integration at distinct interior knot values. The speed
-    // integrand is analytic within each knot span but only piecewise
-    // smooth across full-multiplicity internal knots (the standard
-    // piecewise-circular / clamped constructions). A single adaptive pass
-    // straddling such a kink forces the recursion to resolve it down to
-    // the tolerance — depth ~30+ of cascading tiny intervals around every
-    // internal knot — which made multi-span curves (arcs with sweep over
-    // 120 deg span several pieces) disproportionately expensive. Within
-    // one span the 8-point Gauss rule converges in one or two levels.
-    double points[64];
-    std::size_t nPts = 0;
-    points[nPts++] = a;
-    double lastKnot = a;
+    // Full-multiplicity knots are only C0 in the curve parameter (and
+    // lifting/blending can make speed genuinely non-smooth there). A
+    // Gauss rule straddling such a knot converges algebraically and the
+    // adaptive recursion explodes — measured ~700 µs versus ~16 µs per
+    // residual in Debug. Split exactly at knot discontinuities so every
+    // quadrature interval is smooth. This is not an approximation: the
+    // subintegrals sum to the same certified integral.
+    std::vector<double> cuts;
     for (double k : knots_) {
-        if (k > a + 1e-14 && k < b - 1e-14 && k > lastKnot + 1e-14) {
-            if (nPts < 62) {
-                points[nPts++] = k;
-                lastKnot = k;
-            }
+        if (k > a + 1e-14 && k < b - 1e-14 &&
+            (cuts.empty() || k != cuts.back())) {
+            cuts.push_back(k);
         }
     }
-    points[nPts++] = b;
-
-    if (nPts == 2) {
+    if (cuts.empty())
         return quadratureRecursive(a, b, tol, 0);
-    }
 
-    // Distribute the tolerance uniformly over the pieces so the total
-    // error stays bounded by tol. (Length-proportional distribution was
-    // tried and rejected: for the tiny tail pieces produced by incremental
-    // integration it shrinks the tolerance below what the error estimator
-    // can resolve, forcing the recursion to its depth cap on every call.)
-    const std::size_t nPieces = nPts - 1;
-    const double pieceTol = tol / static_cast<double>(nPieces);
     double result = 0.0;
-    for (std::size_t i = 0; i + 1 < nPts; ++i) {
-        if (points[i + 1] - points[i] <= 0.0) continue;
-        result += quadratureRecursive(points[i], points[i + 1], pieceTol, 0);
+    double lo = a;
+    const double partTol = tol / static_cast<double>(cuts.size() + 1);
+    for (double hi : cuts) {
+        result += quadratureRecursive(lo, hi, partTol, 0);
+        lo = hi;
     }
+    result += quadratureRecursive(lo, b, partTol, 0);
     return result;
 }
+
+// ============================================================================
+// Circular-arc fast path
+// ============================================================================
+
+void NurbsCurve::ensureCircularArc() const {
+    if (circArcState_ != 0) return;
+    circArcState_ = -1;
+
+    // Structural gate for the exact NurbsCurve::fromArc() representation:
+    // degree 2 with n independent rational-quadratic Bézier spans. Each
+    // span has three control points, single-multiplicity end weights and
+    // one shared shoulder weight; internal knots have multiplicity two
+    // and are uniformly spaced. Multi-span arcs are important in practice:
+    // fromArc() caps one span at 120°, so semicircles and full circles
+    // would otherwise fall back to quadrature inversion despite having a
+    // closed-form angle map on every span.
+    if (degree_ != 2 || dim_ < 2 || controlPoints_.size() < 3 ||
+        (controlPoints_.size() % 2) == 0 ||
+        weights_.size() != controlPoints_.size()) {
+        return;
+    }
+    const int nSpans =
+        static_cast<int>((controlPoints_.size() - 1) / 2);
+    if (knots_.size() != controlPoints_.size() +
+                            static_cast<std::size_t>(degree_) + 1) {
+        return;
+    }
+
+    const double u0 = knotMin();
+    const double u1 = knotMax();
+    if (!(u1 > u0)) return;
+    const double width = (u1 - u0) / nSpans;
+    const double knotTol =
+        1e-10 * std::max(1.0, std::abs(u1 - u0));
+    auto knotNear = [&](double a, double b) {
+        return std::abs(a - b) <= knotTol;
+    };
+    if (!knotNear(knots_[0], u0) || !knotNear(knots_[1], u0) ||
+        !knotNear(knots_[2], u0)) {
+        return;
+    }
+    for (int j = 1; j < nSpans; ++j) {
+        const std::size_t idx = 3 + 2 * static_cast<std::size_t>(j - 1);
+        const double expected = u0 + j * width;
+        if (idx + 1 >= knots_.size() ||
+            !knotNear(knots_[idx], expected) ||
+            !knotNear(knots_[idx + 1], expected)) {
+            return;
+        }
+    }
+    const std::size_t nk = knots_.size();
+    if (!knotNear(knots_[nk - 3], u1) ||
+        !knotNear(knots_[nk - 2], u1) ||
+        !knotNear(knots_[nk - 1], u1)) {
+        return;
+    }
+
+    // Uniform endpoint/shoulder weight pattern. The absolute scale of
+    // weights is irrelevant in a rational curve, so compare ratios.
+    const double wEnd0 = weights_[0];
+    if (!(wEnd0 > 0.0)) return;
+    const double wMidRatio0 = weights_[1] / wEnd0;
+    if (!(wMidRatio0 > 0.0)) return;
+    for (int j = 0; j < nSpans; ++j) {
+        const std::size_t base = static_cast<std::size_t>(2 * j);
+        const double wr0 = weights_[base] / wEnd0;
+        const double wr1 = weights_[base + 1] / weights_[base];
+        const double wr2 = weights_[base + 2] / wEnd0;
+        if (std::abs(wr0 - 1.0) > 1e-10 ||
+            std::abs(wr1 - wMidRatio0) > 1e-10 ||
+            std::abs(wr2 - 1.0) > 1e-10) {
+            return;
+        }
+    }
+
+    const int d = static_cast<int>(dim_);
+    using Vec = Eigen::Matrix<double, Eigen::Dynamic, 1>;
+    auto toEigen = [&](const RVec& X) {
+        Vec out(d);
+        for (int i = 0; i < d; ++i) out[i] = X.unchecked(i);
+        return out;
+    };
+    auto evalSpan = [&](int span, double t) {
+        const double g =
+            (static_cast<double>(span) + t) / nSpans;
+        return evaluate(u0 + g * (u1 - u0));
+    };
+
+    // Circumcenter of the first span's endpoints and true mid-arc point:
+    // O = P0 + x·a + y·b with a = M−P0, b = P2−P0 solving the 2×2 Gram
+    // system [a·a a·b; a·b b·b]·[x;y] = ½·[a·a; b·b].
+    const Vec p00 = toEigen(controlPoints_[0]);
+    const Vec p02 = toEigen(controlPoints_[2]);
+    const Vec pm0 = toEigen(evalSpan(0, 0.5));
+    const Vec a = pm0 - p00;
+    const Vec b = p02 - p00;
+    const double aa = a.squaredNorm();
+    const double bb = b.squaredNorm();
+    const double ab = a.dot(b);
+    const double det = aa * bb - ab * ab;
+    if (!(det > 1e-24 * aa * bb)) return;
+    const double x = bb * (aa - ab) / (2.0 * det);
+    const double y = aa * (bb - ab) / (2.0 * det);
+    const Vec O = p00 + x * a + y * b;
+
+    // In-plane orthonormal frame: axis1 radial at the start point and
+    // axis2 toward the direction of traversal. This absorbs the original
+    // sweep sign, so span angles below are always positive.
+    Vec e1 = p00 - O;
+    const double radius = e1.norm();
+    if (!(radius > 0.0) || !std::isfinite(radius)) return;
+    e1 /= radius;
+    const Vec m0 = pm0 - O;
+    Vec mPerp = m0 - m0.dot(e1) * e1;
+    const double mPerpN = mPerp.norm();
+    if (!(mPerpN > 0.0) || !std::isfinite(mPerpN)) return;
+    const Vec e2 = mPerp / mPerpN;
+
+    auto angleOf = [&](const Vec& X) {
+        const Vec q = X - O;
+        return std::atan2(q.dot(e2), q.dot(e1));
+    };
+    const double aMid = angleOf(pm0);
+    double spanSweep = angleOf(p02);
+    if (spanSweep < 0.0 && std::abs(spanSweep + 2.0 * kPi) < 1e-10)
+        spanSweep = 2.0 * kPi; // exact π endpoint can round-sign
+    if (!(aMid > 0.0) || !(spanSweep > 0.0) ||
+        spanSweep > kPi + 1e-9 ||
+        std::abs(spanSweep - 2.0 * aMid) > 1e-8) {
+        return;
+    }
+
+    // The shoulder weight fixes the sweep independently. This both
+    // validates the weight pattern and rejects rational quadratic curves
+    // that happen to pass through circular endpoints but use a different
+    // Bézier parameterization.
+    const double halfSweep = 0.5 * spanSweep;
+    const double tanQuarter = std::tan(0.25 * spanSweep);
+    if (!(tanQuarter > 0.0) ||
+        std::abs(wMidRatio0 - std::cos(halfSweep)) > 1e-8) {
+        return;
+    }
+
+    // Verify every span geometrically and parametrically. A helical or
+    // extrusion-lifted arc fails here because its full-dimensional radius
+    // is not constant; such curves correctly keep the general quadrature
+    // inverse. The angle check is the circular half-angle map
+    //   θ(t) = half + 2·atan((2t−1)·tan(span/4)).
+    constexpr double kTwoPi = 2.0 * kPi;
+    const double tolR = 1e-8 * std::max(radius, 1.0);
+    const double tolA = 1e-7;
+    auto angleError = [&](double actual, double expected) {
+        return std::abs(std::remainder(actual - expected, kTwoPi));
+    };
+
+    for (int j = 0; j < nSpans; ++j) {
+        const double baseAngle = j * spanSweep;
+        for (int endpoint = 0; endpoint <= 1; ++endpoint) {
+            const Vec p = toEigen(
+                controlPoints_[static_cast<std::size_t>(2 * j +
+                                                        2 * endpoint)]);
+            if (std::abs((p - O).norm() - radius) > tolR) return;
+            const double expected =
+                baseAngle + endpoint * spanSweep;
+            if (angleError(angleOf(p), expected) > tolA) return;
+        }
+
+        // Shoulder control point: same angular midpoint, radius r/cos(half).
+        const Vec sh = toEigen(
+            controlPoints_[static_cast<std::size_t>(2 * j + 1)]);
+        const double shoulderRadius = radius / std::cos(halfSweep);
+        if (std::abs((sh - O).norm() - shoulderRadius) >
+            tolR / std::max(0.2, std::cos(halfSweep))) {
+            return;
+        }
+        if (angleError(angleOf(sh), baseAngle + halfSweep) > tolA)
+            return;
+
+        for (double t : {0.19, 0.53, 0.81}) {
+            const Vec X = toEigen(evalSpan(j, t));
+            if (std::abs((X - O).norm() - radius) > tolR) return;
+            const double thetaLocal =
+                halfSweep +
+                2.0 * std::atan((2.0 * t - 1.0) * tanQuarter);
+            if (angleError(angleOf(X), baseAngle + thetaLocal) > tolA)
+                return;
+        }
+    }
+
+    CircArcParams c;
+    c.radius = radius;
+    c.halfSweep = halfSweep;
+    c.tanQuarter = tanQuarter;
+    c.uMin = u0;
+    c.uMax = u1;
+    c.numSpans = nSpans;
+    circArc_ = c;
+    circArcState_ = 1;
+}
+
+// ============================================================================
+// Arc length
+// ============================================================================
 
 double NurbsCurve::length() const {
     if (cachedLength_ >= 0.0) return cachedLength_;
@@ -521,16 +827,80 @@ double NurbsCurve::length() const {
     if (isPolyline()) {
         result = polylineArcLengthTo(knotMax()); // exact, no quadrature
     } else {
-        // Tolerance relative to the control-polygon scale.
-        double scale = 0.0;
-        for (std::size_t i = 1; i < controlPoints_.size(); ++i) {
-            scale += controlPoints_[i].distanceTo(controlPoints_[i - 1]);
+        ensureCircularArc();
+        if (circArcState_ == 1) {
+            result = circArc_.radius * 2.0 * circArc_.halfSweep *
+                   static_cast<double>(circArc_.numSpans);
+        } else {
+            // Tolerance relative to the control-polygon scale.
+            double scale = 0.0;
+            for (std::size_t i = 1; i < controlPoints_.size(); ++i) {
+                scale += controlPoints_[i].distanceTo(controlPoints_[i - 1]);
+            }
+            const double tol = 1e-11 * std::max(scale, 1.0);
+            result = quadrature(knotMin(), knotMax(), tol);
         }
-        const double tol = 1e-9 * std::max(scale, 1.0);
-        result = quadrature(knotMin(), knotMax(), tol);
     }
     cachedLength_ = result;
     return result;
+}
+
+void NurbsCurve::ensureArcLengthLut() const {
+    if (!lutU_.empty()) return;
+    // Table density ~4 entries per knot span, clamped to [16, 128]. A
+    // degree-p piece with few spans (e.g. a recompressor fit) needs far
+    // fewer quadrature intervals than a fixed 128 for a reliable Newton
+    // seed; complex pieces keep the historical 128-entry resolution.
+    int nSpan = 0;
+    for (std::size_t i = degree_;
+         i + 1 < knots_.size() && i < degree_ + controlPoints_.size(); ++i) {
+        if (knots_[i + 1] > knots_[i]) ++nSpan;
+    }
+    const int N = std::clamp(4 * nSpan, 16, 128);
+    const double u0 = knotMin(), u1 = knotMax();
+    lutU_.resize(N + 1);
+    lutS_.resize(N + 1);
+    lutU_[0] = u0;
+    lutS_[0] = 0.0;
+    double scale = 0.0;
+    for (std::size_t i = 1; i < controlPoints_.size(); ++i) {
+        scale += controlPoints_[i].distanceTo(controlPoints_[i - 1]);
+    }
+    // Per-interval tolerance, tightened so the cumulative table keeps
+    // the same absolute accuracy as one full-range quadrature call.
+    lutTol_ = 1e-11 * std::max(scale, 1.0) / N;
+    for (int i = 1; i <= N; ++i) {
+        lutU_[i] = u0 + (u1 - u0) * static_cast<double>(i) / N;
+        lutS_[i] = lutS_[i - 1] +
+                   quadrature(lutU_[i - 1], lutU_[i], lutTol_);
+    }
+    // The table's final entry is the best available total length.
+    if (cachedLength_ < 0.0) cachedLength_ = lutS_[N];
+
+    // Inverse-derivative samples for a cubic-Hermite Newton seed. The
+    // linear seed can be far enough from the root that the exact polish
+    // integrates a substantial residual interval on its first iteration;
+    // with derivatives the seed is usually accurate to ~1e-4 of the
+    // parameter, so the remaining exact quadrature is tiny. At domain
+    // ends (and at possible full-multiplicity knots) sample just inside
+    // the represented branch. This is seed data only — correctness still
+    // comes from the bracketed exact Newton iteration below.
+    lutDuDs_.assign(N + 1, 0.0);
+    const double edge = 1e-7 * (u1 - u0);
+    for (int i = 0; i <= N; ++i) {
+        double u = lutU_[i];
+        if (i == 0)
+            u = std::min(u1, u + edge);
+        else if (i == N)
+            u = std::max(u0, u - edge);
+        try {
+            const double sp = speed(u);
+            if (sp > 0.0 && std::isfinite(sp))
+                lutDuDs_[i] = 1.0 / sp;
+        } catch (...) {
+            // Degenerate parameterizations retain the linear fallback.
+        }
+    }
 }
 
 double NurbsCurve::arcLengthTo(double u) const {
@@ -539,37 +909,35 @@ double NurbsCurve::arcLengthTo(double u) const {
     if (u >= knotMax()) return length();
     if (isPolyline()) return polylineArcLengthTo(u);
 
-    double scale = 0.0;
-    for (std::size_t i = 1; i < controlPoints_.size(); ++i) {
-        scale += controlPoints_[i].distanceTo(controlPoints_[i - 1]);
+    // Closed form for detected circular arcs: the tangent half-angle is
+    // linear in the Bézier parameter, so θ(t) = aMid + 2·atan((2t−1)·k)
+    // and s = r·θ.
+    ensureCircularArc();
+    if (circArcState_ == 1) {
+        const CircArcParams& c = circArc_;
+        const double t = (u - c.uMin) / (c.uMax - c.uMin);
+        const double scaled = t * static_cast<double>(c.numSpans);
+        const int span = std::min(c.numSpans - 1,
+                                  static_cast<int>(std::floor(scaled)));
+        const double localT = scaled - span;
+        const double thetaLocal =
+            c.halfSweep +
+            2.0 * std::atan((2.0 * localT - 1.0) * c.tanQuarter);
+        const double thetaTotal =
+            span * 2.0 * c.halfSweep + thetaLocal;
+        return c.radius * thetaTotal;
     }
-    const double tol = 1e-9 * std::max(scale, 1.0);
 
-    // Incremental integration: when the query advances past the cached
-    // integration frontier (the common case for time-ordered motion
-    // sampling), integrate only [intCacheU_, u] and add. Error accumulation
-    // is bounded by tol per increment — negligible at this relative scale.
-    if (intCacheValid_ && u >= intCacheU_) {
-        const double result =
-            intCacheS_ + (u > intCacheU_ ? quadrature(intCacheU_, u, tol) : 0.0);
-        intCacheU_ = u;
-        intCacheS_ = result;
-        return result;
-    }
-
-    const double result = quadrature(knotMin(), u, tol);
-    intCacheU_ = u;
-    intCacheS_ = result;
-    intCacheValid_ = true;
-    return result;
+    // LUT acceleration: integrate only the residual sub-interval
+    // instead of the full [knotMin, u] range.
+    ensureArcLengthLut();
+    const auto it = std::lower_bound(lutU_.begin() + 1, lutU_.end(), u);
+    const std::size_t i = static_cast<std::size_t>(
+        std::distance(lutU_.begin(), it) - 1);
+    return lutS_[i] + quadrature(lutU_[i], u, lutTol_);
 }
 
 double NurbsCurve::invertLength(double s) const {
-    // Exact-match memo: one motion-state evaluation queries the same arc
-    // length repeatedly (position, curvature, source reference, ...).
-    if (lastInvValid_ && s == lastInvS_) {
-        return lastInvU_;
-    }
     const double L = length();
     if (!(L > 0.0)) {
         throw std::domain_error("NurbsCurve::invertLength: zero-length curve");
@@ -578,6 +946,27 @@ double NurbsCurve::invertLength(double s) const {
     if (s <= 0.0) return knotMin();
     if (s >= L) return knotMax();
     if (isPolyline()) return polylineInvertLength(s);
+
+    // Closed-form inverse for detected circular arcs:
+    // θ* = s/r, then t = ½·(1 + tan((θ*−aMid)/2)/tan(sweep/4)).
+    ensureCircularArc();
+    if (circArcState_ == 1) {
+        const CircArcParams& c = circArc_;
+        const double thetaTotal = s / c.radius;
+        const double spanSweep = 2.0 * c.halfSweep;
+        const int span = std::min(
+            c.numSpans - 1,
+            static_cast<int>(std::floor(thetaTotal / spanSweep)));
+        const double thetaLocal = thetaTotal - span * spanSweep;
+        const double localT = std::clamp(
+            0.5 * (1.0 +
+                   std::tan(0.5 * (thetaLocal - c.halfSweep)) /
+                       c.tanQuarter),
+            0.0, 1.0);
+        const double t =
+            (static_cast<double>(span) + localT) / c.numSpans;
+        return c.uMin + t * (c.uMax - c.uMin);
+    }
 
     // Newton–Raphson on f(u) = arcLengthTo(u) − s, f'(u) = |C'(u)| > 0,
     // bracketed by bisection (monotone, eq. (G.26)).
@@ -588,36 +977,65 @@ double NurbsCurve::invertLength(double s) const {
 
     double a = knotMin();
     double b = knotMax();
-    double u = a + (b - a) * (s / L);
-    // Warm start from the previous inversion: time-sampled motion
-    // evaluation queries s in nearly monotone order, so the last result is
-    // typically within one Newton step of the answer.
-    if (lastInvValid_ && lastInvU_ > a && lastInvU_ < b) {
-        u = lastInvU_;
+
+    // Seed u from the LUT's inverse linear interpolation — lands
+    // within one table interval of the root, so Newton converges in
+    // ~1 iteration instead of ~6.
+    ensureArcLengthLut();
+    const auto it = std::lower_bound(lutS_.begin(), lutS_.end(), s);
+    const std::size_t i0 = (it == lutS_.begin())
+        ? 0
+        : static_cast<std::size_t>(std::distance(lutS_.begin(), it) - 1);
+    const std::size_t i1 = std::min(i0 + 1, lutS_.size() - 1);
+    double u;
+    if (lutS_[i1] > lutS_[i0]) {
+        const double s0 = lutS_[i0];
+        const double s1 = lutS_[i1];
+        const double uA = lutU_[i0];
+        const double uB = lutU_[i1];
+        const double h = s1 - s0;
+        const double x = (s - s0) / h;
+        const double linear =
+            uA + x * (uB - uA);
+        u = linear;
+        if (i0 < lutDuDs_.size() && i1 < lutDuDs_.size() &&
+            lutDuDs_[i0] > 0.0 && lutDuDs_[i1] > 0.0) {
+            const double x2 = x * x;
+            const double x3 = x2 * x;
+            const double h00 = 2.0 * x3 - 3.0 * x2 + 1.0;
+            const double h10 = x3 - 2.0 * x2 + x;
+            const double h01 = -2.0 * x3 + 3.0 * x2;
+            const double h11 = x3 - x2;
+            const double hermite =
+                h00 * uA + h10 * lutDuDs_[i0] * h +
+                h01 * uB + h11 * lutDuDs_[i1] * h;
+            // Hermite seeds are interpolation only; clamp tiny endpoint
+            // ringing back into the bracketed LUT cell.
+            if (hermite >= std::min(uA, uB) &&
+                hermite <= std::max(uA, uB))
+                u = hermite;
+        }
+    } else {
+        u = a + (b - a) * (s / L);
     }
 
-    double result = 0.0;
     for (int iter = 0; iter < 60; ++iter) {
         const double f = arcLengthTo(u) - s;
-        if (std::abs(f) <= tolS) { result = u; break; }
+        if (std::abs(f) <= tolS) return u;
         if (f > 0.0) {
             b = u;
         } else {
             a = u;
         }
-        if (b - a <= tolU) { result = 0.5 * (a + b); break; }
+        if (b - a <= tolU) return 0.5 * (a + b);
 
         const double sp = speed(u);
         double un = u;
         if (sp > 0.0) un = u - f / sp; // Newton step
         if (!(un > a && un < b)) un = 0.5 * (a + b); // stay in bracket
         u = un;
-        result = u; // best effort if the iteration budget runs out
     }
-    lastInvU_ = result;
-    lastInvS_ = s;
-    lastInvValid_ = true;
-    return result;
+    return 0.5 * (a + b); // converged bracket (best effort)
 }
 
 double NurbsCurve::polylineArcLengthTo(double u) const {

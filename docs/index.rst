@@ -13,14 +13,23 @@ Welcome to the Tether library documentation. Tether is a modular C++ library for
    :maxdepth: 2
    :caption: EtherCAT & HAL
 
+   EtherCATStack
+   CiAProfiles
+   BeckhoffTerminals
+   Axia80Sensor
+   PlatformRT
+   SlaveEmulation
    EXTRACT_ESI
    HAL_PORTING_GUIDE
    PDOModes
    PDOAddressSpace
+   CustomPDOEntries
    MultiDriveInitialization
    CyclicRealtimeTransport
+   ReducingCyclicJitter
    EtherCATEncapsulation
    EtherCATBPFFiltering
+   FSoE
    FSoECrcResync
    IOProtocol
    IOProtocolWireFormat
@@ -33,11 +42,17 @@ Welcome to the Tether library documentation. Tether is a modular C++ library for
    IOProtocolTransports
    IOProtocolMachineProfile
    IOProtocolMachineControl
+   IOProtocolServoTest
+   ServoMagician
+   CyclicLatencyDiagnosis
+   AppProfileTrust
+   CommandSafetyMatrix
    WebInterfaceContract
    WebInterfaceDeployment
    WebInterfaceOperatorGuide
    CrossCompiling
    ModelIdentification
+   DevTools
 
 .. toctree::
    :maxdepth: 2
@@ -45,13 +60,20 @@ Welcome to the Tether library documentation. Tether is a modular C++ library for
 
    control/ControllerGuide
    control/AutotuningGuide
+   control/HInfinityControl
+   control/H2MuControl
+   control/OvenThermalControl
+   control/ServoAxisLQI
+   control/ThermocoupleConversion
 
 .. toctree::
    :maxdepth: 2
    :caption: Motion
 
-   MotionReplanner
+   LiveTune
    SnapSpaceVelocityProfiler
+   KINEMATIC_MODELS
+   CommonInterfaces
    motion/Architecture
    motion/GeometryFoundations
    motion/BlendingAlgorithm
@@ -67,25 +89,42 @@ Welcome to the Tether library documentation. Tether is a modular C++ library for
 
 .. toctree::
    :maxdepth: 2
-   :caption: G-Code
+   :caption: Mesh
 
-   gcode/GCodeInterpreterGuide
+   mesh/README
+   mesh/ExactPredicates
+   mesh/DelaunayMesh
+   mesh/Interpolation
+   mesh/RefinementValidation
+   mesh/OctreeGrid
+   mesh/DimensionReduction
 
 .. toctree::
    :maxdepth: 2
-   :caption: Klipper
+   :caption: Fieldbus & Industrial Protocols
 
-   KlipperArchitecture
-   KlipperProtocol
-   KlipperTerminology
-   KlipperGcodeCommands
-   KlipperPrinterObjects
-   KlipperMoonrakerApi
+   Modbus
+   Automation
+
+.. toctree::
+   :maxdepth: 2
+   :caption: G-Code
+
+   gcode/GCodeInterpreterGuide
+   GCodeExport
+   GCodeAnalysis
+
+.. toctree::
+   :maxdepth: 2
+   :caption: User Interface
+
+   TerminalUI
 
 .. toctree::
    :maxdepth: 2
    :caption: Extrusion
 
+   extrusion/PressureAdvance
    extrusion/NonNewtonianPressureAdvance
    extrusion/AnalyticalExtrusionCompensation
    extrusion/RheologyModels
@@ -97,6 +136,7 @@ Welcome to the Tether library documentation. Tether is a modular C++ library for
    :maxdepth: 2
    :caption: Simulation
 
+   Simulation
    simulation/aerospace_systems
    simulation/biological_systems
    simulation/chaotic_systems
@@ -105,6 +145,7 @@ Welcome to the Tether library documentation. Tether is a modular C++ library for
    simulation/electrical_systems
    simulation/fluid_systems
    simulation/mechanical_systems
+   simulation/optical_systems
    simulation/rotational_systems
    simulation/system_identification_benchmarks
    simulation/thermal_systems
@@ -118,7 +159,7 @@ The Tether library provides components for:
 - Control algorithms (PID, motion profiles)
 - G-code parsing and trajectory generation
 - EtherCAT master and slave implementations
-- Motion planning and replanning
+- Motion planning and feedback tuning
 - Simulation systems
 
 Indices and tables

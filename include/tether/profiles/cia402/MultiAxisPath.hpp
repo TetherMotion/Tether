@@ -697,6 +697,7 @@ private:
     };
     
     std::vector<SegmentInfo> m_segments;
+    std::vector<std::unique_ptr<MotionProfile>> m_profiles; /**< Per-segment time parameterization (plan()) */
     BlendMode m_blendMode{BlendMode::None};
     double m_blendTolerance{1.0};
     double m_totalDuration{0.0};

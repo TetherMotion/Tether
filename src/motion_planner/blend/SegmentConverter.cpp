@@ -67,13 +67,16 @@ NurbsCurve SegmentConverter::convertArc(const MotionSegment& seg) {
     // This must match the ordering convention used by extractActive()
     // for linear segments and by embedCurveInFullSpace() in the path
     // builder — otherwise curve components land on the wrong axes when
-    // out-of-plane axes move during the arc (helical motion).
+    // out-of-plane axes move during the arc (helical motion). In
+    // particular the YZ plane (i1=1, i2=2) with a moving X or E axis
+    // would otherwise permute the axis assignments.
     std::vector<std::size_t> activeIdx;
     for (std::size_t i = 0; i < MAX_MOTION_AXES; ++i) {
         if (i == i1 || i == i2 || seg.activeAxes[i]) activeIdx.push_back(i);
     }
     const std::size_t dim = activeIdx.size();
-    // Positions of the two plane axes within the active-axis subspace.
+    // Positions of the two plane axes within the active-axis subspace
+    // (no longer fixed at 0/1 now that the list is in ascending order).
     std::size_t sub1 = 0, sub2 = 1;
     for (std::size_t k = 0; k < dim; ++k) {
         if (activeIdx[k] == i1) sub1 = k;
@@ -103,8 +106,9 @@ NurbsCurve SegmentConverter::convertArc(const MotionSegment& seg) {
         sweep = -sweep;
     }
 
-    // Orthonormal axes in the active subspace: unit vectors along the
-    // two plane axes, at their positions within the subspace.
+    // Orthonormal axes in the active subspace. axis1 = e_{i1},
+    // axis2 = e_{i2} (unit vectors along the two plane axes), placed at
+    // their positions within the subspace.
     RVec axis1 = RVec::zero(dim);
     RVec axis2 = RVec::zero(dim);
     axis1[sub1] = 1.0;

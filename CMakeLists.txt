@@ -44,6 +44,26 @@ include(${CMAKE_CURRENT_LIST_DIR}/cmake/TetherVersion.cmake)
 project(Tether VERSION ${TETHER_VERSION} LANGUAGES C CXX)
 
 # =============================================================================
+# Compiler launcher (ccache)
+# =============================================================================
+# The test tree is header-heavy: a single header edit invalidates hundreds of
+# translation units. Routing compilations through ccache makes those rebuilds
+# near-instant when the preprocessed output is unchanged (the common case for
+# doc/comment edits, rebases and mtime churn). An explicitly provided launcher
+# (e.g. -DCMAKE_CXX_COMPILER_LAUNCHER=sccache) always wins.
+option(TETHER_USE_CCACHE "Use ccache as the compiler launcher when available" ON)
+if(TETHER_USE_CCACHE
+   AND NOT CMAKE_C_COMPILER_LAUNCHER
+   AND NOT CMAKE_CXX_COMPILER_LAUNCHER)
+    find_program(TETHER_CCACHE_PROGRAM ccache)
+    if(TETHER_CCACHE_PROGRAM)
+        set(CMAKE_C_COMPILER_LAUNCHER "${TETHER_CCACHE_PROGRAM}")
+        set(CMAKE_CXX_COMPILER_LAUNCHER "${TETHER_CCACHE_PROGRAM}")
+        message(STATUS "Using ccache: ${TETHER_CCACHE_PROGRAM}")
+    endif()
+endif()
+
+# =============================================================================
 # Git Submodule Check
 # =============================================================================
 set(MAGIC_ENUM_PATH "${CMAKE_CURRENT_SOURCE_DIR}/dependencies/magic_enum")
@@ -105,7 +125,7 @@ elseif(NOT EXISTS "${ATOMIC_QUEUE_PATH}/include/atomic_queue/atomic_queue.h")
 endif()
 include_directories("${ATOMIC_QUEUE_PATH}/include")
 
-# glaze (header-only JSON/BEVE/etc. serialization library, used by tether_klipper)
+# glaze (header-only JSON/BEVE/etc. serialization library, used by io_protocol)
 set(GLAZE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/dependencies/glaze")
 if(NOT EXISTS "${GLAZE_PATH}")
     message(FATAL_ERROR
@@ -338,7 +358,9 @@ option(TETHER_BUILD_GCODE "Build G-code interpreter" ON)
 option(TETHER_BUILD_EXPORT "Build export utilities" ON)
 option(TETHER_BUILD_MOTION_PLANNER "Build motion planner" ON)
 option(TETHER_BUILD_KINEMATICS "Build kinematics models (robotics + printer kinematics)" ON)
+option(TETHER_BUILD_MESH "Build adaptive scattered-data meshing and interpolation" ON)
 option(TETHER_BUILD_MOTION_CONTROL "Build motion control" ON)
+option(TETHER_BUILD_SERVO "Build servo testbench (Servo Magician)" ON)
 option(TETHER_BUILD_IDENTIFICATION "Build system identification" ON)
 option(TETHER_BUILD_ETHERCAT_COMMON "Build EtherCAT common" ON)
 option(TETHER_BUILD_ETHERCAT_MASTER "Build EtherCAT master core" ON)
@@ -364,6 +386,7 @@ option(TETHER_DRIVER_BECKHOFF         "Build Beckhoff terminal drivers (EL200x, 
 option(TETHER_DRIVE_PBLR81FGF        "Build PBLR81FGF drive helper"             ON)
 option(TETHER_DRIVE_SYNAPTICON       "Build Synapticon SOMANET drive helper"    ON)
 option(TETHER_BUILD_MODBUS "Build Modbus master/slave protocol stack" ON)
+option(TETHER_BUILD_AUTOMATION "Build reusable automation protocol/infrastructure stack" ON)
 # À-la-carte robust-strategy + protocol feature flags for tether_modbus
 # (independent; see include/tether/modbus/robust/Strategy.hpp). Each flag
 # compiles its strategy in/out; disabled strategies fail loudly.
@@ -410,18 +433,12 @@ set(TETHER_IO_MAX_MESSAGE_SIZE "" CACHE STRING "IO: max decoded message bytes")
 set(TETHER_IO_MAX_STREAM_ENTRIES "" CACHE STRING "IO: max entries per ConfigureStream")
 set(TETHER_IO_MAX_PENDING_INVOKES "" CACHE STRING "IO: max outstanding InvokeEx calls")
 set(TETHER_IO_MAX_LOG_SUBSCRIPTIONS "" CACHE STRING "IO: max log subscriptions per session")
-option(TETHER_BUILD_KLIPPER "Build Klipper protocol implementation" ON)
-option(TETHER_ENABLE_KLIPPER_CAN "Enable Klipper CAN transport (requires SocketCAN)" OFF)
 option(TETHER_ENABLE_PRESSURE_ADVANCE "Enable pressure advance for extruders (compile-time; runtime opt-in)" ON)
 option(TETHER_ENABLE_SII "Enable EtherCAT SII EEPROM support (CachedSIIReader, SIIManager)" ON)
 
-# Glaze-based JSON I/O for the Klipper data dictionary.  This is auto-detected
-# below; if Glaze cannot be compiled with the active C++23 toolchain it is
-# forced OFF, which in turn disables the optional Klipper HTTP server.
-option(TETHER_ENABLE_KLIPPER_JSON "Enable Glaze-based JSON I/O for tether_klipper (requires a C++23 capable Glaze)" ON)
-
-# Auto-detect usable Glaze support.  GCC 11 and other older toolchains cannot
-# compile glaze/glaze.hpp, so the JSON layer is disabled gracefully.
+# Glaze-based JSON I/O for io_protocol application profiles.  This is
+# auto-detected below; if Glaze cannot be compiled with the active C++23
+# toolchain the JSON validation layer is disabled gracefully.
 include(CheckCXXSourceCompiles)
 set(_tether_glaze_check_flags_backup "${CMAKE_REQUIRED_FLAGS}")
 set(_tether_glaze_check_includes_backup "${CMAKE_REQUIRED_INCLUDES}")
@@ -438,29 +455,25 @@ int main() {
     (void)r;
     return 0;
 }
-" TETHER_KLIPPER_HAS_GLAZE)
+" TETHER_HAS_GLAZE)
 set(CMAKE_REQUIRED_FLAGS "${_tether_glaze_check_flags_backup}")
 set(CMAKE_REQUIRED_INCLUDES "${_tether_glaze_check_includes_backup}")
 unset(_tether_glaze_check_flags_backup)
 unset(_tether_glaze_check_includes_backup)
 
-if(NOT TETHER_KLIPPER_HAS_GLAZE)
-    message(STATUS "Glaze not usable with this toolchain; disabling Klipper JSON and HTTP layers.")
-    set(TETHER_ENABLE_KLIPPER_JSON OFF CACHE BOOL "Enable Glaze-based JSON I/O for tether_klipper" FORCE)
-    set(TETHER_ENABLE_KLIPPER_HTTP OFF CACHE BOOL "Build native HTTP/WebSocket server for Mainsail/Fluidd" FORCE)
-else()
-    # Glaze compiles with this toolchain: also enable JSON-based server-side
+if(TETHER_HAS_GLAZE)
+    # Glaze compiles with this toolchain: enable JSON-based server-side
     # application-profile document validation (tether/io/ApplicationProfile.hpp).
     add_compile_definitions(TETHER_IO_HAS_GLAZE=1)
+else()
+    message(STATUS "Glaze not usable with this toolchain; disabling io_protocol JSON validation.")
 endif()
 
-# Native HTTP/WebSocket server for Mainsail/Fluidd (requires Drogon).
-# Default: ON only if both Drogon and jsoncpp are found on the system.
-# Hard error if user forces ON but Drogon is unavailable.
+# Drogon detection for the WebSocket UI/dashboard examples
+# (tether_io_drogon_websocket, web_dashboard_example, *_ui_backend).
 # Note: Drogon depends on jsoncpp. We do NOT vendor/fetch jsoncpp — if it
-# isn't installed system-wide, the Drogon-dependent features (klipper HTTP
-# server, Drogon-based examples) are simply disabled. Install jsoncpp-dev
-# (and libdrogon-dev) to enable them.
+# isn't installed system-wide, the Drogon-based examples are simply
+# disabled. Install jsoncpp-dev (and libdrogon-dev) to enable them.
 find_package(Jsoncpp QUIET)
 if(NOT Jsoncpp_FOUND)
     # Try pkg-config or manual detection as a fallback
@@ -485,12 +498,8 @@ if(Jsoncpp_FOUND)
     find_package(Drogon QUIET)
 endif()
 if(Drogon_FOUND)
-    set(TETHER_ENABLE_KLIPPER_HTTP_DEFAULT ON)
-else()
-    set(TETHER_ENABLE_KLIPPER_HTTP_DEFAULT OFF)
+    set(TETHER_DROGON_AVAILABLE ON)
 endif()
-option(TETHER_ENABLE_KLIPPER_HTTP "Build native HTTP/WebSocket server for Mainsail/Fluidd (requires Drogon)"
-       ${TETHER_ENABLE_KLIPPER_HTTP_DEFAULT})
 option(TETHER_BUILD_TESTS "Build tests" ON)
 option(TETHER_BUILD_EXAMPLES "Build examples" ON)
 option(TETHER_BUILD_BENCHMARKS "Build benchmarks" OFF)
@@ -520,6 +529,7 @@ if(DEFINED TETHER_COMPONENTS)
     set(_tether_component_deps_controls        "common")
     set(_tether_component_deps_autotuning      "common")
     set(_tether_component_deps_kinematics       "common")
+    set(_tether_component_deps_mesh             "common")
     set(_tether_component_deps_motion_control  "controls;common")
     set(_tether_component_deps_identification  "common")
     set(_tether_component_deps_ethercat_common "hal;common")
@@ -534,16 +544,16 @@ if(DEFINED TETHER_COMPONENTS)
     set(_tether_component_deps_export          "common")
     set(_tether_component_deps_motion_planner  "common")
     set(_tether_component_deps_simulation      "common")
-    set(_tether_component_deps_io_protocol     "common")
+    set(_tether_component_deps_io_protocol     "automation;common")
+    set(_tether_component_deps_automation      "common")
     set(_tether_component_deps_destabilizer    "simulation;common")
-    set(_tether_component_deps_klipper         "kinematics;motion_planner;gcode;export;common")
 
     # All valid component names
     set(_tether_all_components
         common hal pcap controls autotuning gcode export motion_planner
-        kinematics motion_control identification ethercat_common
+        kinematics mesh motion_control identification ethercat_common
         ethercat_master cia_profiles device_drivers fsoe ethercat_slave
-        simulation destabilizer io_protocol terminal_ui klipper)
+        simulation destabilizer automation io_protocol terminal_ui)
 
     # Resolve transitive closure of requested components
     set(_tether_enabled ${TETHER_COMPONENTS})
@@ -567,9 +577,9 @@ if(DEFINED TETHER_COMPONENTS)
     # Disable everything first
     set(_tether_build_vars
         COMMON HAL PCAP CONTROLS AUTOTUNING GCODE EXPORT MOTION_PLANNER
-        KINEMATICS MOTION_CONTROL IDENTIFICATION ETHERCAT_COMMON
+        KINEMATICS MESH MOTION_CONTROL IDENTIFICATION ETHERCAT_COMMON
         ETHERCAT_MASTER CIA_PROFILES DEVICE_DRIVERS FSOE ETHERCAT_SLAVE
-        SIMULATION DESTABILIZER IO_PROTOCOL TERMINAL_UI KLIPPER)
+        SIMULATION DESTABILIZER AUTOMATION IO_PROTOCOL TERMINAL_UI)
     foreach(_var ${_tether_build_vars})
         set(TETHER_BUILD_${_var} OFF CACHE BOOL "" FORCE)
     endforeach()
@@ -586,17 +596,6 @@ if(DEFINED TETHER_COMPONENTS)
     set(TETHER_BUILD_BENCHMARKS OFF CACHE BOOL "" FORCE)
     set(TETHER_BUILD_EXTRACT_ESI OFF CACHE BOOL "" FORCE)
     set(TETHER_BUILD_PYTHON_BINDINGS OFF CACHE BOOL "" FORCE)
-
-    # Disable Klipper-dependent feature toggles unless klipper was
-    # explicitly requested.  These default ON (or ON-when-Drogon-found)
-    # but are meaningless without the klipper component and would trip
-    # the validation checks below.
-    if(NOT klipper IN_LIST _tether_enabled)
-        set(TETHER_BUILD_KLIPPER OFF CACHE BOOL "" FORCE)
-        set(TETHER_ENABLE_KLIPPER_HTTP OFF CACHE BOOL "" FORCE)
-        set(TETHER_ENABLE_KLIPPER_CAN OFF CACHE BOOL "" FORCE)
-        set(TETHER_ENABLE_PRESSURE_ADVANCE OFF CACHE BOOL "" FORCE)
-    endif()
 
     message(STATUS "Tether: TETHER_COMPONENTS=${TETHER_COMPONENTS}")
     message(STATUS "Tether: resolved components (with deps): ${_tether_enabled}")
@@ -649,8 +648,8 @@ endif()
 # options above are named TETHER_BUILD_* for historical reasons. Map the
 # BUILD_* options onto the ENABLE_* names so the generated header reflects
 # what is actually being built. Options that already use the ENABLE_* name
-# (TETHER_ENABLE_CIA*, TETHER_ENABLE_SII, TETHER_ENABLE_KLIPPER_CAN/HTTP,
-# TETHER_ENABLE_PRESSURE_ADVANCE) are read by configure_file() directly.
+# (TETHER_ENABLE_CIA*, TETHER_ENABLE_SII, TETHER_ENABLE_PRESSURE_ADVANCE)
+# are read by configure_file() directly.
 set(TETHER_ENABLE_ETHERCAT   ${TETHER_BUILD_ETHERCAT_MASTER})
 set(TETHER_ENABLE_GCODE      ${TETHER_BUILD_GCODE})
 set(TETHER_ENABLE_MOTION     ${TETHER_BUILD_MOTION_CONTROL})
@@ -658,7 +657,6 @@ set(TETHER_ENABLE_CONTROL    ${TETHER_BUILD_CONTROLS})
 set(TETHER_ENABLE_FSOE       ${TETHER_BUILD_FSOE})
 set(TETHER_ENABLE_HAL        ${TETHER_BUILD_HAL})
 set(TETHER_ENABLE_KINEMATICS ${TETHER_BUILD_KINEMATICS})
-set(TETHER_ENABLE_KLIPPER    ${TETHER_BUILD_KLIPPER})
 # HAL backends: ESP32 builds never reach this file (ESP_PLATFORM returns
 # early); there is no STM32 HAL yet.
 set(TETHER_ENABLE_ESP32_HAL  OFF)
@@ -738,6 +736,11 @@ if(TETHER_BUILD_KINEMATICS)
     include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/components/kinematics.cmake)
 endif()
 
+# Mesh (header-only adaptive meshing/interpolation; depends on common)
+if(TETHER_BUILD_MESH)
+    include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/components/mesh.cmake)
+endif()
+
 # Motion Control
 if(TETHER_BUILD_MOTION_CONTROL)
     include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/components/motion_control.cmake)
@@ -760,34 +763,8 @@ if(TETHER_BUILD_ETHERCAT_MASTER)
     add_compile_definitions(TETHER_ENABLE_ETHERCAT=1)
 endif()
 
-# If we are building the Klipper component, enable the feature macro.
-if(TETHER_BUILD_KLIPPER)
-    add_compile_definitions(TETHER_ENABLE_KLIPPER=1)
-endif()
-
-# Validate and enable the Klipper HTTP server feature.
-if(TETHER_ENABLE_KLIPPER_HTTP)
-    if(NOT Drogon_FOUND)
-        message(FATAL_ERROR
-            "TETHER_ENABLE_KLIPPER_HTTP=ON but Drogon was not found.\n"
-            "Install Drogon (e.g. 'apt install libdrogon-dev', 'vcpkg install drogon', "
-            "or build from https://github.com/drogonframework/drogon) "
-            "or set -DTETHER_ENABLE_KLIPPER_HTTP=OFF.")
-    endif()
-    if(NOT TETHER_BUILD_KLIPPER)
-        message(FATAL_ERROR "TETHER_ENABLE_KLIPPER_HTTP requires TETHER_BUILD_KLIPPER=ON.")
-    endif()
-    if(NOT TETHER_ENABLE_KLIPPER_JSON)
-        message(FATAL_ERROR "TETHER_ENABLE_KLIPPER_HTTP requires TETHER_ENABLE_KLIPPER_JSON=ON.")
-    endif()
-    add_compile_definitions(TETHER_ENABLE_KLIPPER_HTTP=1)
-endif()
-
 # Validate and enable the pressure advance feature.
 if(TETHER_ENABLE_PRESSURE_ADVANCE)
-    if(NOT TETHER_BUILD_KLIPPER)
-        message(FATAL_ERROR "TETHER_ENABLE_PRESSURE_ADVANCE requires TETHER_BUILD_KLIPPER=ON.")
-    endif()
     add_compile_definitions(TETHER_ENABLE_PRESSURE_ADVANCE=1)
 endif()
 
@@ -861,23 +838,25 @@ if(TETHER_BUILD_DESTABILIZER AND TETHER_BUILD_SIMULATION)
     include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/components/destabilizer.cmake)
 endif()
 
+# Reusable automation protocol/infrastructure stack
+if(TETHER_BUILD_AUTOMATION)
+    include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/components/automation.cmake)
+endif()
+
 # IO Protocol (SLIP-based parameter/signal streaming)
 if(TETHER_BUILD_IO_PROTOCOL)
     include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/components/io_protocol.cmake)
 endif()
 
+# Servo testbench (Servo Magician): executor, rigs, run persistence, and the
+# machine.servo.* IO surface. Requires motion_planner (LiveTune trajectories)
+# + motion_control; the IO surface additionally links io_protocol when built.
+if(TETHER_BUILD_SERVO AND TETHER_BUILD_MOTION_PLANNER AND TETHER_BUILD_MOTION_CONTROL)
+    include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/components/servo.cmake)
+endif()
+
 # G-code / motion path analysis components (always built)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/components/analysis.cmake)
-
-# Klipper protocol implementation (clean-slate, Tether motion kernel)
-if(TETHER_BUILD_KLIPPER)
-    include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/components/klipper.cmake)
-endif()
-
-# Klipper native HTTP/WebSocket server (optional, requires Drogon)
-if(TETHER_BUILD_KLIPPER AND TETHER_ENABLE_KLIPPER_HTTP)
-    include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/components/klipper_http.cmake)
-endif()
 
 # Modbus master/slave protocol stack
 if(TETHER_BUILD_MODBUS)
@@ -911,6 +890,7 @@ tether_collect_targets(TETHER_EXPORT)
 tether_collect_targets(TETHER_MOTION_GEOMETRY)
 tether_collect_targets(TETHER_MOTION_PLANNER)
 tether_collect_targets(TETHER_KINEMATICS)
+tether_collect_targets(TETHER_MESH)
 tether_collect_targets(TETHER_MOTION_CONTROL)
 tether_collect_targets(TETHER_IDENTIFICATION)
 tether_collect_targets(TETHER_ETHERCAT_COMMON)
@@ -923,9 +903,9 @@ tether_collect_targets(TETHER_ETHERCAT_SLAVE)
 tether_collect_targets(TETHER_SIMULATION)
 tether_collect_targets(TETHER_DESTABILIZER)
 tether_collect_targets(TETHER_IO_PROTOCOL)
+tether_collect_targets(TETHER_AUTOMATION)
 tether_collect_targets(TETHER_ANALYSIS)
-tether_collect_targets(TETHER_KLIPPER)
-tether_collect_targets(TETHER_KLIPPER_HTTP)
+tether_collect_targets(TETHER_MODBUS)
 tether_collect_targets(TETHER_SLIPSPEED)
 
 # Aliases for consumer linking (shared preferred, then static)
@@ -953,6 +933,9 @@ if(TARGET tether_motion_planner)
 endif()
 if(TARGET tether_kinematics)
     list(APPEND TETHER_ALL_COMPONENTS tether_kinematics)
+endif()
+if(TARGET tether_mesh)
+    list(APPEND TETHER_ALL_COMPONENTS tether_mesh)
 endif()
 if(TARGET tether_motion_control)
     list(APPEND TETHER_ALL_COMPONENTS tether_motion_control)
@@ -993,11 +976,11 @@ endif()
 if(TARGET tether_analysis)
     list(APPEND TETHER_ALL_COMPONENTS tether_analysis)
 endif()
-if(TARGET tether_klipper)
-    list(APPEND TETHER_ALL_COMPONENTS tether_klipper)
+if(TARGET tether_automation)
+    list(APPEND TETHER_ALL_COMPONENTS tether_automation)
 endif()
-if(TARGET tether_klipper_http)
-    list(APPEND TETHER_ALL_COMPONENTS tether_klipper_http)
+if(TARGET tether_modbus)
+    list(APPEND TETHER_ALL_COMPONENTS tether_modbus)
 endif()
 if(TARGET slipspeed)
     list(APPEND TETHER_ALL_COMPONENTS slipspeed)
@@ -1052,6 +1035,32 @@ if(TETHER_BUILD_IO_CLIENT AND TETHER_BUILD_IO_PROTOCOL)
     add_subdirectory(tools/tether_io_client)
 endif()
 
+# Linux-only privilege-separation helper for CPU isolation.  It brokers the
+# narrow cgroup/IRQ operations that need CAP_DAC_OVERRIDE while the real
+# application executes without that broad capability.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(tether-cpuisolate-wrapper tools/tether_cpuisolate_wrapper.cpp)
+    set_target_properties(tether-cpuisolate-wrapper PROPERTIES
+        CXX_STANDARD 23
+        CXX_STANDARD_REQUIRED ON
+    )
+
+    # Empirical scheduler-isolation proof test.  It uses Linux scheduler and
+    # cgroup interfaces directly and needs no EtherCAT master, but shares the
+    # production cyclic primitives (IDeadlineTimer + RealtimeJitterMonitor).
+    if(TARGET tether_common)
+        add_executable(cpu_isolation_test
+            tools/cpu_isolation_test.cpp
+            src/ethercat/RealtimeJitterMonitor.cpp
+        )
+        target_link_libraries(cpu_isolation_test PRIVATE tether_common)
+        set_target_properties(cpu_isolation_test PROPERTIES
+            CXX_STANDARD 20
+            CXX_STANDARD_REQUIRED ON
+        )
+    endif()
+endif()
+
 
 # =============================================================================
 # Python Bindings
@@ -1078,6 +1087,28 @@ endif()
 # =============================================================================
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
+
+# Installed shared libraries reference each other (e.g. tether_io_protocol
+# -> slipspeed / tether_automation / tether_common). Without an $ORIGIN
+# rpath those transitive deps are unresolvable for external consumers of
+# the installed package (find_package(Tether) in a sibling project).
+# BUILD_RPATH is set too: leaf libs (no internal link deps) would
+# otherwise carry no rpath at all, and the install-time RPATH_CHANGE
+# cannot rewrite a missing entry — it errors out and aborts the install.
+foreach(_tgt IN LISTS TETHER_ALL_TARGETS)
+    if(TARGET ${_tgt})
+        get_target_property(_tgt_type ${_tgt} TYPE)
+        if(_tgt_type STREQUAL "SHARED_LIBRARY")
+            set_target_properties(${_tgt} PROPERTIES
+                BUILD_RPATH "$ORIGIN"
+                INSTALL_RPATH "$ORIGIN")
+        endif()
+    endif()
+endforeach()
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    install(TARGETS tether-cpuisolate-wrapper RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()
 
 # Install all component libraries (real targets only, aliases cannot be installed)
 foreach(component ${TETHER_ALL_TARGETS})
@@ -1132,6 +1163,22 @@ install(FILES
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Tether
 )
 
+# Build-tree export: lets sibling projects find_package(Tether) against
+# this build dir (Tether_DIR=<build-dir>) without installing — used e.g.
+# by TetherHMI's hmi_remote.
+export(EXPORT TetherTargets
+    FILE ${CMAKE_CURRENT_BINARY_DIR}/TetherTargets.cmake
+    NAMESPACE Tether::
+)
+
+# TetherModule.cmake — helpers for external module projects. Installed
+# next to TetherConfig.cmake and copied into the build tree root so
+# ${Tether_DIR}/TetherModule.cmake resolves identically for both layouts.
+file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/cmake/TetherModule.cmake
+     DESTINATION ${CMAKE_CURRENT_BINARY_DIR})
+install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/cmake/TetherModule.cmake
+        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Tether)
+
 # =============================================================================
 # Summary
 # =============================================================================
@@ -1151,6 +1198,7 @@ message(STATUS "    tether_gcode:          ${TETHER_BUILD_GCODE}")
 message(STATUS "    tether_export:         ${TETHER_BUILD_EXPORT}")
 message(STATUS "    tether_motion_planner: ${TETHER_BUILD_MOTION_PLANNER}")
 message(STATUS "    tether_kinematics:     ${TETHER_BUILD_KINEMATICS}")
+message(STATUS "    tether_mesh:           ${TETHER_BUILD_MESH}")
 message(STATUS "    tether_motion_control: ${TETHER_BUILD_MOTION_CONTROL}")
 message(STATUS "    tether_identification: ${TETHER_BUILD_IDENTIFICATION}")
 message(STATUS "    tether_ethercat_common: ${TETHER_BUILD_ETHERCAT_COMMON}")
@@ -1162,7 +1210,6 @@ message(STATUS "    tether_fsoe:           ${TETHER_BUILD_FSOE}")
 message(STATUS "    tether_ethercat_slave: ${TETHER_BUILD_ETHERCAT_SLAVE}")
 message(STATUS "    tether_simulation:    ${TETHER_BUILD_SIMULATION}")
 message(STATUS "    tether_io_protocol:   ${TETHER_BUILD_IO_PROTOCOL}")
-message(STATUS "    tether_klipper_http:  ${TETHER_ENABLE_KLIPPER_HTTP}")
 message(STATUS "")
 message(STATUS "  Optional:")
 message(STATUS "    Tests:           ${TETHER_BUILD_TESTS}")

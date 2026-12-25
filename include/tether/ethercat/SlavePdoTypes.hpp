@@ -15,7 +15,6 @@
 #include "tether/ethercat/Types.hpp"
 #include "tether/ethercat/PDOMappingConfig.hpp"
 #include "tether/ethercat/CustomPDOMapping.hpp"
-#include "tether/ethercat/ObjectDictionary.hpp"
 
 namespace EtherCAT {
 
@@ -42,14 +41,8 @@ struct CustomPDOInfo {
     uint16_t pdo_index = 0;
     PDO::PDODirection direction = PDO::PDODirection::TxPDO;
     uint16_t total_size = 0;
-    std::vector<CustomPDOFieldLayout> fields;
+    std::vector<PDO::FieldLayout> fields;
     int mapping_entry_index = -1;
-    /**
-     * OD entries synthesized from the slave's own PDO mapping by
-     * registerExistingPDO().  Owns the objects that fields[].entry
-     * points at so they stay valid for the lifetime of this info.
-     */
-    std::vector<ObjectDictionary::ObjectDictionaryEntry> owned_entries;
 };
 
 } // namespace EtherCAT

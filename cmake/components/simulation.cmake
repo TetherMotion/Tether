@@ -29,6 +29,8 @@ set(TETHER_SIMULATION_SOURCES
     ${TETHER_ROOT}/src/simulation/systems/mechanical/QuarterCarSuspension.cpp
     ${TETHER_ROOT}/src/simulation/systems/mechanical/HalfCarSuspension.cpp
     ${TETHER_ROOT}/src/simulation/systems/mechanical/VibrationIsolationPlatform.cpp
+    # Extrusion systems (71)
+    ${TETHER_ROOT}/src/simulation/systems/mechanical/ExtruderMeltZone.cpp
     # Rotational systems (20-27)
     ${TETHER_ROOT}/src/simulation/systems/rotational/DCMotorSpeed.cpp
     ${TETHER_ROOT}/src/simulation/systems/rotational/DCMotorPosition.cpp

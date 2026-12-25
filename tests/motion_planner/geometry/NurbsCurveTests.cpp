@@ -177,6 +177,47 @@ TEST(NurbsCurveGeom, ArcMultiSpanExactness) {
 // Arc-length derivatives vs circle closed form
 // ============================================================================
 
+TEST(NurbsCurveGeom, MultiSpanArcLengthInverseIsClosedForm) {
+    const double R = 30.0;
+    const RVec center{5.0, -2.0};
+    const RVec ax1{1.0, 0.0};
+    const RVec ax2{0.0, 1.0};
+    for (double sweep : {kPi, 1.5 * kPi, 2.0 * kPi,
+                         -kPi, -2.0 * kPi}) {
+        NurbsCurve arc = NurbsCurve::fromArc(center, R, ax1, ax2,
+                                             0.37, sweep);
+        ASSERT_GT(arc.controlPoints().size(), 3u)
+            << "test sweeps must exercise multi-span arcs";
+        const double L = arc.length();
+        EXPECT_NEAR(L, R * std::abs(sweep), 1e-10);
+        EXPECT_EQ(arc.arcLengthComputationCount(), 0u)
+            << "multi-span circular arcs must not use quadrature";
+
+        for (double f : {0.01, 0.1, 0.37, 0.5, 0.73, 0.99}) {
+            const double s = f * L;
+            const double u = arc.invertLength(s);
+            EXPECT_NEAR(arc.arcLengthTo(u), s, 1e-9)
+                << "sweep " << sweep << ", f " << f;
+            const double angle = 0.37 + f * sweep;
+            const RVec expected{
+                center[0] + R * std::cos(angle),
+                center[1] + R * std::sin(angle)};
+            expectVecNear(arc.evaluate(u), expected, 1e-9);
+        }
+    }
+
+    // A numerically distorted control polygon is not the exact fromArc
+    // form and must conservatively retain the quadrature fallback.
+    NurbsCurve arc = NurbsCurve::fromArc(center, R, ax1, ax2,
+                                         0.0, kPi);
+    std::vector<RVec> cps = arc.controlPoints();
+    cps[1][0] += 1e-5;
+    NurbsCurve distorted(std::move(cps), arc.weights(), arc.knots(),
+                         arc.degree());
+    (void)distorted.length();
+    EXPECT_GT(distorted.arcLengthComputationCount(), 0u);
+}
+
 TEST(NurbsCurveGeom, ArcDerivativesVsCircleClosedForm) {
     const double R = 2.0;
     // Half circle (single span, sweep = pi).

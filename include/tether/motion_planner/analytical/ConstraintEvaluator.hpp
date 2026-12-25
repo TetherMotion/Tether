@@ -64,6 +64,7 @@
 #include "../PathAdapter.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <vector>
 
@@ -96,6 +97,124 @@ public:
         , feedRate_(feedRate) {}
 
     /**
+     * @brief Precompute arc-derivative geometry on a uniform s grid.
+     *
+     * The forward/backward passes query constraint bounds at ~10³–10⁵
+     * substep positions; each query otherwise costs an order-3 NURBS
+     * evaluation (plus locate/invertLength). The geometry is a function
+     * of s only, so a per-window table + linear interpolation serves the
+     * queries at the same accuracy the grid discretization already
+     * commits to. Call once per solve window; queries outside the grid
+     * fall back to direct evaluation.
+     */
+    void buildGeometryGrid(T sBegin, T ds, std::size_t n,
+                           const Path& path) const {
+        geomGrid_.sBegin = static_cast<double>(sBegin);
+        geomGrid_.dsInv = ds > T(0) ? 1.0 / static_cast<double>(ds) : 0.0;
+        geomGrid_.n = n;
+        geomGrid_.tangent.assign(n, {});
+        geomGrid_.curvature.assign(n, {});
+        geomGrid_.jounce.assign(n, {});
+        geomGrid_.kappa.assign(n, 0.0);
+        geomGrid_.vLimNode.assign(n,
+                                  std::numeric_limits<double>::infinity());
+        geomGrid_.cellSegLim.clear();
+        geomGrid_.active = n >= 2 && path.hasInner();
+        if (!geomGrid_.active) return;
+        const auto& inner = path.inner();
+        for (std::size_t i = 0; i < n; ++i) {
+            const T s = sBegin + T(i) * ds;
+            tether::motion::ArcDerivatives derivs;
+            try {
+                derivs = inner.evaluate(static_cast<double>(s), 3);
+            } catch (...) {
+                try {
+                    derivs = inner.evaluate(static_cast<double>(s), 2);
+                } catch (...) {
+                    continue;
+                }
+            }
+            const std::size_t dMax =
+                std::min<std::size_t>(Dim, derivs.position.dim());
+            for (std::size_t d = 0; d < dMax; ++d) {
+                geomGrid_.tangent[i][d] = derivs.tangent.unchecked(d);
+                geomGrid_.curvature[i][d] = derivs.curvature.unchecked(d);
+                if (derivs.jounce.dim() > d) {
+                    geomGrid_.jounce[i][d] = derivs.jounce.unchecked(d);
+                }
+            }
+            geomGrid_.kappa[i] = derivs.curvature.norm();
+
+            // Geometric velocity limit at this node (feed, path cap,
+            // centripetal, per-axis direction) — everything in
+            // velocityLimit() except the per-segment feed, which is
+            // handled per cell below. Reuses the already-evaluated
+            // derivs, so this is ~free relative to the NURBS eval.
+            double vLim = static_cast<double>(feedRate_);
+            vLim = std::min(vLim,
+                            static_cast<double>(limits_.path.maxPathVelocity));
+            const double kappa_i = geomGrid_.kappa[i];
+            if (kappa_i > static_cast<double>(MathConstants::EPSILON) &&
+                limits_.path.maxCentripetalAcceleration > T(0)) {
+                vLim = std::min(vLim,
+                    std::sqrt(static_cast<double>(
+                        limits_.path.maxCentripetalAcceleration) /
+                              kappa_i));
+            }
+            Vec<Dim, T> tangentVec;
+            for (std::size_t d = 0; d < dMax; ++d) {
+                tangentVec[d] = static_cast<T>(geomGrid_.tangent[i][d]);
+            }
+            vLim = std::min(vLim,
+                static_cast<double>(limits_.maxVelocityForDirection(
+                    tangentVec)));
+            geomGrid_.vLimNode[i] = std::max(vLim, 0.0);
+        }
+
+        // Per-cell minimum segment feed. A cell can span several tiny
+        // segments (dense polylines); taking min over every segment
+        // overlapping the cell keeps interior feed drops from leaking
+        // through the endpoint lookup.
+        geomGrid_.cellSegLim.assign(n - 1,
+                                    std::numeric_limits<double>::infinity());
+        const auto& segs = path.segments();
+        const auto& segMaxV = path.segmentMaxVelocities();
+        if (!segMaxV.empty()) {
+            std::size_t segIdx = 0;
+            while (segIdx < segs.size() &&
+                   segs[segIdx].cumulativeArcLength +
+                           segs[segIdx].arcLength <=
+                       sBegin) {
+                ++segIdx;
+            }
+            for (std::size_t i = 0; i + 1 < n && segIdx < segs.size(); ++i) {
+                const double cellLo =
+                    geomGrid_.sBegin + static_cast<double>(i) *
+                    static_cast<double>(ds);
+                const double cellHi = cellLo + static_cast<double>(ds);
+                while (segIdx < segs.size() &&
+                       segs[segIdx].cumulativeArcLength < cellHi) {
+                    const double segHi =
+                        static_cast<double>(segs[segIdx].cumulativeArcLength) +
+                        static_cast<double>(segs[segIdx].arcLength);
+                    if (segHi > cellLo && segIdx < segMaxV.size()) {
+                        geomGrid_.cellSegLim[i] = std::min(
+                            geomGrid_.cellSegLim[i], segMaxV[segIdx]);
+                    }
+                    // A segment extending past the cell still overlaps
+                    // the next cell — leave segIdx on it so the next
+                    // iteration re-examines it.
+                    if (segHi > cellHi) break;
+                    ++segIdx;
+                }
+            }
+        }
+    }
+
+    /// Deactivate the grid (queries fall back to direct evaluation).
+    void clearGeometryGrid() const { geomGrid_.active = false; }
+
+    /**
      * @brief Compute the velocity limit v_lim at arc length s.
      *
      * The velocity is limited by:
@@ -109,6 +228,27 @@ public:
      * @return Maximum feasible velocity at s
      */
     T velocityLimit(T s, const Path& path) const {
+        // Grid fast path: the node/cell tables were built by
+        // buildGeometryGrid. The cell value is min(endpoint node
+        // limits, min segment feed over the cell) — conservative vs
+        // linear interpolation, and interior feed drops can't leak.
+        // Interior sub-cell curvature spikes are bounded by the same
+        // grid resolution the accel/jerk bound tables commit to.
+        if (geomGrid_.active && geomGrid_.n >= 2) {
+            const double x = (static_cast<double>(s) - geomGrid_.sBegin) *
+                             geomGrid_.dsInv;
+            if (x >= 0.0 && x <= static_cast<double>(geomGrid_.n - 1)) {
+                std::size_t i = static_cast<std::size_t>(x);
+                if (i >= geomGrid_.n - 1) i = geomGrid_.n - 2;
+                double limit = std::min(geomGrid_.vLimNode[i],
+                                        geomGrid_.vLimNode[i + 1]);
+                if (!geomGrid_.cellSegLim.empty()) {
+                    limit = std::min(limit, geomGrid_.cellSegLim[i]);
+                }
+                return static_cast<T>(std::max(limit, 0.0));
+            }
+        }
+
         T limit = feedRate_;
         limit = std::min(limit, limits_.path.maxPathVelocity);
 
@@ -119,10 +259,20 @@ public:
 
         // Single path evaluation supplies both the curvature (centripetal)
         // limit and the tangent for per-axis limits.
-        auto eval = path.evaluateAtArcLength(s);
+        T kappa;
+        Vec<Dim, T> tangent;
+        if (GridGeom g; interpolateGeometry(s, g)) {
+            kappa = static_cast<T>(g.kappa);
+            for (std::size_t d = 0; d < Dim; ++d) {
+                tangent[d] = static_cast<T>(g.tangent[d]);
+            }
+        } else {
+            auto eval = path.evaluateAtArcLength(s);
+            kappa = eval.curvature;
+            tangent = eval.tangent;
+        }
 
         // Curvature (centripetal) limit
-        T kappa = eval.curvature;
         if (kappa > MathConstants::EPSILON &&
             limits_.path.maxCentripetalAcceleration > T(0)) {
             T curvatureLimit = std::sqrt(
@@ -131,7 +281,7 @@ public:
         }
 
         // Per-axis velocity limits
-        limit = std::min(limit, limits_.maxVelocityForDirection(eval.tangent));
+        limit = std::min(limit, limits_.maxVelocityForDirection(tangent));
 
         return std::max(limit, T(0));
     }
@@ -161,24 +311,31 @@ public:
         const T pathLen = path.totalLength();
         if (s > pathLen) s = pathLen;
 
-        // Get arc-length derivatives from the geometry core
-        // We need order 3 for jounce (j⃗ = d³p/ds³)
-        if (!path.hasInner()) {
+        // Get arc-length derivatives from the geometry core. Prefer the
+        // per-window grid (buildGeometryGrid) — the passes query this
+        // thousands of times and the geometry depends only on s.
+        if (GridGeom g; interpolateGeometry(s, g)) {
+            coeffs.dim = Dim;
+            for (std::size_t i = 0; i < Dim; ++i) {
+                coeffs.tangent[i] = g.tangent[i];
+                coeffs.curvature[i] = g.curvature[i];
+                coeffs.jounce[i] = g.jounce[i];
+            }
+            coeffs.kappa = g.kappa;
+        } else if (!path.hasInner()) {
             // Fallback: use the adapter's evaluateAtArcLength (order 2 only)
             auto eval = path.evaluateAtArcLength(s);
-            const auto dim = Dim;
-            coeffs.tangent.resize(dim);
-            coeffs.curvature.resize(dim);
-            coeffs.jounce.resize(dim, 0.0);
-            for (size_t i = 0; i < dim; ++i) {
+            coeffs.dim = Dim;
+            for (size_t i = 0; i < Dim; ++i) {
                 coeffs.tangent[i] = static_cast<double>(eval.tangent[i]);
+                coeffs.jounce[i] = 0.0;
             }
             // curvature vector = curvature * normal
             T kappa = eval.curvature;
             coeffs.kappa = static_cast<double>(kappa);
             // We don't have the curvature vector directly from the adapter;
             // approximate: κ⃗ ≈ kappa * normal (if available)
-            for (size_t i = 0; i < dim; ++i) {
+            for (size_t i = 0; i < Dim; ++i) {
                 coeffs.curvature[i] = static_cast<double>(eval.normal[i]) *
                                       static_cast<double>(kappa);
             }
@@ -199,12 +356,9 @@ public:
                 }
             }
 
-            const std::size_t dim = derivs.position.dim();
-            coeffs.tangent.resize(dim);
-            coeffs.curvature.resize(dim);
-            coeffs.jounce.resize(dim, 0.0);
-
-            for (std::size_t i = 0; i < dim; ++i) {
+            coeffs.dim = derivs.position.dim();
+            coeffs.jounce.fill(0.0);
+            for (std::size_t i = 0; i < coeffs.dim; ++i) {
                 coeffs.tangent[i] = derivs.tangent.unchecked(i);
                 coeffs.curvature[i] = derivs.curvature.unchecked(i);
                 if (derivs.jounce.dim() > i) {
@@ -213,22 +367,13 @@ public:
             }
 
             coeffs.kappa = derivs.curvature.norm();
-            // Speed factor: g(u) = ||C'(u)||. In arc-length parameterization,
-            // the tangent T = C'(u)/g(u) is unit, so g(u) = ||C'(u)||.
-            // We can get it from the parametric derivative.
-            auto loc = inner.locate(static_cast<double>(s));
-            const auto& piece = inner.piece(loc.piece);
-            double u = piece.invertLength(loc.localS);
-            coeffs.speedFactor = piece.derivative(u, 1).norm();
         }
 
         // Compute alpha and beta for jerk constraint
         // qddd_i = alpha_i * eta + beta_i
         // alpha_i = T_i
         // beta_i  = j⃗_i * v³ + 3 * κ⃗_i * v * a
-        const std::size_t dim = coeffs.tangent.size();
-        coeffs.alpha_jerk.resize(dim);
-        coeffs.beta_jerk.resize(dim);
+        const std::size_t dim = coeffs.dim;
 
         double v_d = static_cast<double>(v);
         double a_d = static_cast<double>(a);
@@ -264,7 +409,7 @@ public:
         auto coeffs = computeCoefficients(s, v, T(0), path);
         double v2 = static_cast<double>(v) * static_cast<double>(v);
 
-        const std::size_t dim = coeffs.tangent.size();
+        const std::size_t dim = coeffs.dim;
         for (std::size_t i = 0; i < dim && i < Dim; ++i) {
             double Ti = coeffs.tangent[i];
             double kappai_v2 = coeffs.curvature[i] * v2;
@@ -317,7 +462,7 @@ public:
 
         auto coeffs = computeCoefficients(s, v, a, path);
 
-        const std::size_t dim = coeffs.alpha_jerk.size();
+        const std::size_t dim = coeffs.dim;
         for (std::size_t i = 0; i < dim && i < Dim; ++i) {
             double alpha = coeffs.alpha_jerk[i];
             double beta = coeffs.beta_jerk[i];
@@ -347,6 +492,51 @@ public:
     }
 
     /**
+     * @brief Clamp an integrated (v, a) state to the feasible region at s.
+     *
+     * Enforces, in order:
+     * - v >= 0 and v <= velocityLimit(s) (feed, path, per-segment,
+     *   centripetal, and per-axis velocity limits);
+     * - a inside accelerationBounds(s, v) — the COUPLED per-axis bound
+     *   |T_i·a + κ_i·v²| <= aMax_i, which shrinks as centripetal
+     *   acceleration consumes axis authority;
+     * - when the bound signals infeasibility (a_min > a_max: per-axis
+     *   κ_i·v² alone exceeds the axis accel budget, e.g. a velocity
+     *   that slipped past the geometric cap), v is walked down until a
+     *   feasible accel window reopens (κv² shrinks quadratically, so
+     *   this terminates quickly); if still infeasible, a collapses to 0.
+     *
+     * All integrators and arc samplers must route their states through
+     * this — clamping a to the path-level cap alone silently violates
+     * the per-axis bound on curved geometry.
+     *
+     * @param s Arc length position
+     * @param v Path velocity
+     * @param a Path acceleration
+     * @param path The path to evaluate
+     * @return (vClamped, aClamped)
+     */
+    std::pair<T, T> enforceStateLimits(
+        T s, T v, T a, const Path& path) const {
+
+        T vClamped = std::clamp(v, T(0), velocityLimit(s, path));
+        auto [aMin, aMax] = accelerationBounds(s, vClamped, path);
+        if (!(aMin <= aMax)) {
+            aMin = aMax = T(0);
+            for (int it = 0; it < 32 && vClamped > T(0); ++it) {
+                vClamped *= T(0.7);
+                auto b = accelerationBounds(s, vClamped, path);
+                if (b.first <= b.second) {
+                    aMin = b.first;
+                    aMax = b.second;
+                    break;
+                }
+            }
+        }
+        return {vClamped, std::clamp(a, aMin, aMax)};
+    }
+
+    /**
      * @brief Get the kinematic limits.
      * @return limits used by the evaluator.
      */
@@ -359,8 +549,69 @@ public:
     T feedRate() const { return feedRate_; }
 
 private:
+    /// Interpolated arc-derivative geometry at one s position.
+    struct GridGeom {
+        std::array<double, 3> tangent{};   // unit tangent T (renormalized)
+        std::array<double, 3> curvature{}; // curvature vector κ⃗
+        std::array<double, 3> jounce{};    // jounce vector j⃗
+        double kappa = 0.0;                // |κ⃗|
+    };
+
+    /// Per-window geometry table (see buildGeometryGrid).
+    struct GeometryGrid {
+        bool active = false;
+        double sBegin = 0.0;
+        double dsInv = 0.0;
+        std::size_t n = 0;
+        std::vector<std::array<double, 3>> tangent;
+        std::vector<std::array<double, 3>> curvature;
+        std::vector<std::array<double, 3>> jounce;
+        std::vector<double> kappa;
+        // Node velocity limits (feed/path/centripetal/axis, no segment
+        // feed) and per-cell minimum segment feed — together they let
+        // velocityLimit() answer in O(1) inside the grid range.
+        std::vector<double> vLimNode;
+        std::vector<double> cellSegLim;
+    };
+
+    /**
+     * @brief Linearly interpolate grid geometry at s.
+     * @return false when no grid is built or s is outside its range.
+     */
+    bool interpolateGeometry(T s, GridGeom& out) const {
+        if (!geomGrid_.active || geomGrid_.n < 2) return false;
+        const double x = (static_cast<double>(s) - geomGrid_.sBegin) *
+                         geomGrid_.dsInv;
+        if (!(x >= 0.0) || x > static_cast<double>(geomGrid_.n - 1)) {
+            return false;
+        }
+        std::size_t i = static_cast<std::size_t>(x);
+        if (i >= geomGrid_.n - 1) i = geomGrid_.n - 2;
+        const double f = std::clamp(x - static_cast<double>(i), 0.0, 1.0);
+        double tLen = 0.0;
+        for (std::size_t d = 0; d < Dim; ++d) {
+            out.tangent[d] = geomGrid_.tangent[i][d] * (1.0 - f) +
+                             geomGrid_.tangent[i + 1][d] * f;
+            out.curvature[d] = geomGrid_.curvature[i][d] * (1.0 - f) +
+                               geomGrid_.curvature[i + 1][d] * f;
+            out.jounce[d] = geomGrid_.jounce[i][d] * (1.0 - f) +
+                            geomGrid_.jounce[i + 1][d] * f;
+            tLen += out.tangent[d] * out.tangent[d];
+        }
+        // Lerp shortens the unit tangent; renormalize so per-axis
+        // projections keep the correct direction.
+        if (tLen > 1e-24) {
+            const double inv = 1.0 / std::sqrt(tLen);
+            for (std::size_t d = 0; d < Dim; ++d) out.tangent[d] *= inv;
+        }
+        out.kappa = geomGrid_.kappa[i] * (1.0 - f) +
+                    geomGrid_.kappa[i + 1] * f;
+        return true;
+    }
+
     Limits limits_;
     T feedRate_;
+    mutable GeometryGrid geomGrid_;
 };
 
 } // namespace MotionPlanner::analytical

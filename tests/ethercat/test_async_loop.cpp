@@ -270,6 +270,9 @@ TEST(AsyncCyclicLoop, PeriodicCollectsWithoutTriggers) {
     const auto st = loop.getStats();
     EXPECT_GE(st.collects, 3u);
     EXPECT_EQ(st.idle_collects, 0u);   // idle is an OnSend-only concept
+    // Wake-vs-deadline lateness of the collect tick — nonzero under any
+    // normal scheduler (the wake lands at-or-after its due time).
+    EXPECT_GT(st.max_collect_late_ns, 0u);
     loop.stop();
 }
 
@@ -606,6 +609,7 @@ TEST(MasterAsyncLoop, CpuIsolationClaimsAndReleases) {
 
     Master::AsyncLoopConfig cfg;
     cfg.cpu_isolation.enabled    = true;
+    cfg.cpu_isolation.steer_irqs = false;  // avoid host IRQ side effects in tests
     cfg.cpu_isolation.cyclic_cpu = 0;
     cfg.cpu_isolation.dc_cpu     = 1;   // different CPU → own claim slot
     // DC interval > 0 makes the DC-CPU claim arm run too.
@@ -629,6 +633,7 @@ TEST(MasterAsyncLoop, CpuIsolationDeniedRunsUnpinned) {
 
     Master::AsyncLoopConfig cfg;
     cfg.cpu_isolation.enabled    = true;
+    cfg.cpu_isolation.steer_irqs = false;  // avoid host IRQ side effects in tests
     cfg.cpu_isolation.cyclic_cpu = 9999;   // no such CPU → claim denied
     cfg.cpu_isolation.dc_cpu     = 9999;
     cfg.enable_dc_synchronization = true;

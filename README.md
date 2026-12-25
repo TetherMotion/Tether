@@ -2,10 +2,11 @@
 
 **Tether** is a modular C++23 framework for industrial motion control. It combines
 a full EtherCAT master stack, CiA device profiles, Fail-Safe over EtherCAT (FSoE),
-real-time motion planning, G-code interpretation, and a complete Klipper firmware
-emulation layer into a set of composable libraries — targeting 3D printers, CNC
-machines, and general multi-axis automation on Linux, embedded targets (ESP-IDF),
-and simulation environments.
+real-time motion planning, and G-code interpretation into a set of composable
+libraries — targeting 3D printers, CNC machines, and general multi-axis
+automation on Linux, embedded targets (ESP-IDF), and simulation environments.
+The Klipper-compatible protocol layer lives in the sibling
+[TetherKlipper](https://github.com/TetherMotion/tether_klipper) repo.
 
 ## Why Tether?
 
@@ -30,13 +31,14 @@ and simulation environments.
   are integral parts of the stack.
 - **Integration testing built in** — from automatic CI-based memory-leak
   testing to hardware-emulation integration test frameworks: run masters
-  against emulated slaves, emulated Klipper MCUs, and simulated plants so
-  the full stack is verifiable without physical hardware.
+  against emulated slaves and simulated plants so the full stack is
+  verifiable without physical hardware.
 - **Full-featured motion stack** — covers the entire pipeline: EtherCAT
   fieldbus, CiA drive profiles, FSoE safety, G-code parsing, time-optimal and
-  jerk-constrained path planning (TOPPRA, S-curves, ReNURBS), kinematics,
-  advanced extrusion compensation, and a complete Klipper-compatible firmware
-  layer so stock frontends (Mainsail, Fluidd, Moonraker) work out of the box.
+  jerk-constrained path planning (TOPPRA, S-curves, ReNURBS), kinematics, and
+  advanced extrusion compensation. The Klipper-compatible firmware layer
+  (klippy host, Moonraker API) is the sibling
+  [TetherKlipper](https://github.com/TetherMotion/tether_klipper) repo.
 - **Composable and testable** — every component is an independent library with
   a HAL in between; run the full planning/control pipeline against simulated
   plants in CI, then deploy the same code to real hardware.
@@ -146,8 +148,8 @@ profile-aware emulation.
 - **Velocity profilers** — trapezoidal, S-curve (`SCurveVelocityProfiler`),
   and snap-space profiling (`SnapSpaceVelocityProfiler`)
 - **ReNURBS** curve geometry (`profile_renurbs`, `ReNURBS.md`)
-- **Motion replanner** — online re-planning and machine identification
-  (`docs/MotionReplanner.md`)
+- **LiveTune** — feedback analysis, parameter tuning, and machine
+  identification (`docs/LiveTune.md`)
 - **Kinematics** — Cartesian, delta, and rotary-delta printer kinematics,
   forward/inverse transforms
 
@@ -160,29 +162,17 @@ A full lexer/parser/interpreter (`tether_gcode`) supporting:
 - O-code subroutines (`GCodeOCodes`), variables, expressions
 - Planning-segment building that feeds the motion planner
 
-### Klipper Firmware Emulation (`tether_klipper`)
+### Klipper protocol layer → [TetherKlipper](https://github.com/TetherMotion/tether_klipper)
 
-A complete, host-side reimplementation of Klipper so that stock frontends
-(Mainsail, Fluidd, Moonraker clients) work against Tether:
+The Klipper-compatible stack (wire protocol, klippy objects, UDS/HTTP
+servers, Moonraker API) was extracted into the sibling **TetherKlipper**
+repository. It consumes this repo's components via `find_package(Tether)`.
 
-- **Klipper wire protocol** — MCU message encoding, VLQ, command dispatch,
-  multi-MCU management (`MultiMcuManager`), clock synchronization
-- **Printer objects** — the full klippy object model: heaters, fans, extruders,
-  bed mesh/leveling, probes, TMC drivers, LEDs, input shaper, firmware
-  retraction, virtual sdcard, g-code macros, and more
-- **G-code execution** — `GCodeExecutor`, `GCodeParser`, macro expansion,
-  extended commands
-- **Transport-agnostic server** — `KlippyServer` holds all business logic;
-  `KlippyUdsServer` (Unix domain sockets, Moonraker-compatible) and
-  `KlippyHttpServer` (Drogon-based HTTP/WebSocket for Mainsail/Fluidd) are thin
-  transports over it
-- **120+ Moonraker API endpoints** — JSON-RPC dispatch, WebSocket sessions,
-  notification fan-out (see `docs/KlipperMoonrakerApi.md`)
-- **Pressure advance & extrusion compensation** — classic PA plus
-  non-Newtonian rheology models (power-law, Cross-WLF), flow-adaptive heater
-  control with a three-state thermal model and Luenberger observer, and four
-  LTI/LPV deconvolution feedforward controllers
-  (see `docs/extrusion/`)
+Pressure advance & extrusion compensation (which the klippy layer builds on)
+remain here: classic PA plus non-Newtonian rheology models (power-law,
+Cross-WLF), flow-adaptive heater control with a three-state thermal model and
+Luenberger observer, and four LTI/LPV deconvolution feedforward controllers
+(see `docs/extrusion/`)
 
 ### Control & Identification
 
@@ -230,7 +220,6 @@ disabled independently (`TETHER_BUILD_*` options):
 | `tether_simulation` | Dynamical systems + simulation engine |
 | `tether_destabilizer` | Adversarial/fault-injection testing helpers |
 | `tether_io` | SLIP-based IO protocol |
-| `tether_klipper` | Klipper protocol, klippy objects, UDS/HTTP servers |
 | `tether_terminal_ui` | ncurses terminal UI for examples |
 
 ---
@@ -241,7 +230,7 @@ disabled independently (`TETHER_BUILD_*` options):
 include/tether/     Public headers, organized by module
 src/                Component implementations
 tests/              Google Test suites (one binary per component)
-examples/           70+ example programs (drives, terminals, Klipper, G-code)
+examples/           Example programs (drives, terminals, G-code)
 docs/               Sphinx docs + standalone Markdown design documents
 benchmarks/         Micro-benchmarks
 python_bindings/    pybind11 bindings + `tether` Python package
@@ -269,16 +258,15 @@ scripts/            Helper scripts
   ```
 
 - **Optional system dependencies:**
-  - `libdrogon-dev` + `libjsoncpp-dev` — native Klipper HTTP/WebSocket server
-    (`tether_klipper_http`)
+  - `libdrogon-dev` + `libjsoncpp-dev` — Drogon-based WebSocket examples
+    (`tether_io_drogon_websocket`, `web_dashboard_example`, UI backends)
   - `ncurses` — terminal-UI examples
-  - SocketCAN — Klipper CAN transport (`TETHER_ENABLE_KLIPPER_CAN`)
   - pybind11 / Python 3 dev headers — Python bindings
   - `vcan0` (SocketCAN virtual interface) — optional for one CAN loopback test
 
 Hardware examples that talk to real EtherCAT devices need a NIC and typically
-root or `CAP_NET_RAW` (raw sockets). Everything else — simulation, Klipper
-emulation, planning, control — runs without special privileges.
+root or `CAP_NET_RAW` (raw sockets). Everything else — simulation, planning,
+control — runs without special privileges.
 
 ---
 
@@ -306,13 +294,9 @@ cmake --install build --prefix /opt/tether
 ### Common configuration
 
 ```bash
-# Klipper support is on by default (TETHER_BUILD_KLIPPER=ON);
-# HTTP/WebSocket server additionally needs Drogon + jsoncpp:
-cmake -B build -DTETHER_ENABLE_KLIPPER_HTTP=ON
-
 # Minimal EtherCAT-only build:
 cmake -B build \
-  -DTETHER_BUILD_KLIPPER=OFF -DTETHER_BUILD_GCODE=OFF \
+  -DTETHER_BUILD_GCODE=OFF \
   -DTETHER_BUILD_MOTION_PLANNER=OFF -DTETHER_BUILD_EXAMPLES=OFF \
   -DTETHER_BUILD_TESTS=OFF -DTETHER_BUILD_PYTHON_BINDINGS=OFF
 
@@ -331,10 +315,6 @@ cmake -B build -DTETHER_ENABLE_COVERAGE=ON
 | `TETHER_BUILD_EXAMPLES` | ON | Example programs |
 | `TETHER_BUILD_BENCHMARKS` | OFF | Micro-benchmarks |
 | `TETHER_BUILD_PYTHON_BINDINGS` | ON | pybind11 `tether` package |
-| `TETHER_BUILD_KLIPPER` | ON | Klipper emulation layer |
-| `TETHER_ENABLE_KLIPPER_HTTP` | auto | Drogon HTTP/WS server (needs Drogon + jsoncpp) |
-| `TETHER_ENABLE_KLIPPER_CAN` | OFF | Klipper SocketCAN transport |
-| `TETHER_ENABLE_KLIPPER_JSON` | ON | Glaze JSON I/O for klipper |
 | `TETHER_ENABLE_PRESSURE_ADVANCE` | ON | Compile in extrusion pressure advance |
 | `TETHER_BUILD_FSOE` | ON | FSoE safety protocol |
 | `TETHER_BUILD_ETHERCAT_SLAVE` | ON | Slave emulation |
@@ -423,22 +403,16 @@ ctest --test-dir build -j8
 # A specific suite
 ./build/bin/tests/tether_ethercat_master_tests
 ./build/bin/tests/tether_motion_planner_tests
-./build/bin/tests/tether_klipper_tests --gtest_filter='KlippyUdsTest.*'
-
-# Fuzz / property tests
-./build/bin/tests/tether_klipper_tests --gtest_filter='*Fuzz*:*Property*'
 ```
 
 Notable suites: `tether_ethercat_{master,protocol,pdo,timing,supervisor}_tests`,
 `tether_profiles_cia402_*_tests`, `tether_fsoe{,_integration}_tests`,
 `tether_gcode_*_tests`, `tether_motion_planner_*_tests`,
 `tether_control_{core,robust,qft,extrusion,autotuning}_tests`,
-`tether_simulation_*_tests`, `tether_klipper{,_http}_tests`.
+`tether_simulation_*_tests`.
 
 Known caveats:
 
-- `ThermalIntegrationTest` runs a real-time simulation (~6 min) — exclude with
-  `--gtest_filter='-ThermalIntegrationTest.*'`
 - `LinuxCanHal.VcanLoopbackTest` is skipped unless `vcan0` exists:
   `sudo modprobe vcan && sudo ip link add dev vcan0 type vcan`
 
@@ -455,8 +429,6 @@ Known caveats:
 | `cia402_drive.cpp`, `synapticon_cst*.cpp` | Vendor drive control |
 | `beckhoff_*` | Beckhoff terminal I/O, PWM, oversampling, safety |
 | `ethercat_dump_sii.cpp` | SII EEPROM dump |
-| `klipper_http.cpp` | Full Klipper emulation + Mainsail/Fluidd HTTP/WS server |
-| `klipper_loopback_demo.cpp` | Klipper over a loopback transport |
 | `gcode_generation.cpp`, `g64_demo_export.cpp` | G-code → blended toolpaths |
 | `machine_tester_*.cpp` | Stepwise machine commissioning |
 | `slave_emulator.cpp` | Software EtherCAT slave |
@@ -471,7 +443,7 @@ source basename).
 
 `python_bindings/` builds a `tether` Python package (pybind11) covering
 EtherCAT master/common/slave, CiA 401/402, FSoE, controls, G-code, motion
-control, motion planning, Klipper, and export.
+control, motion planning, and export.
 
 ```bash
 cmake -B build -DTETHER_BUILD_PYTHON_BINDINGS=ON
@@ -523,15 +495,12 @@ plus a Doxygen `Doxyfile`):
 - **EtherCAT** — `docs/PDOModes.md`, `docs/EXTRACT_ESI.md`, `docs/FSoECrcResync.md`
 - **Motion** — `docs/motion/` (architecture, blending, TOPPRA derivation,
   profiler selection, ReNURBS), `docs/KINEMATIC_MODELS.md`, `docs/SnapSpaceVelocityProfiler.md`
-- **Klipper** — `docs/KlipperArchitecture.md`, `KlipperProtocol.md`,
-  `KlipperGcodeCommands.md`, `KlipperMoonrakerApi.md`, `KlipperPrinterObjects.md`,
-  `KlipperTerminology.md`
 - **Extrusion compensation** — `docs/extrusion/` (non-Newtonian pressure
   advance, rheology models, flow-adaptive temperature control, deconvolution
   controllers, LPV deconvolution)
 - **Platform** — `docs/HAL_PORTING_GUIDE.md`, `docs/CrossCompiling.md`,
   `docs/IOProtocol.md`, `docs/IOProtocolWireFormat.md`, `docs/ModelIdentification.md`,
-  `docs/MotionReplanner.md`
+  `docs/LiveTune.md`
 
 `AGENTS.md` contains a project guide with build/test commands and architecture
 notes for AI agents and contributors.

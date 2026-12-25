@@ -48,6 +48,12 @@ math(EXPR TETHER_TEST_TIMEOUT_60  "60  * ${TETHER_TEST_TIMEOUT_SCALE}")
 math(EXPR TETHER_TEST_TIMEOUT_120 "120 * ${TETHER_TEST_TIMEOUT_SCALE}")
 math(EXPR TETHER_TEST_TIMEOUT_300 "300 * ${TETHER_TEST_TIMEOUT_SCALE}")
 
+# gtest_discover_tests runs each test binary with --gtest_list_tests at
+# build time; under ASAN+coverage on a loaded runner that can exceed the
+# 5s default discovery timeout (seen on the ASAN CI job).  Scale it with
+# the same instrumented-build factor.
+math(EXPR TETHER_TEST_DISCOVERY_TIMEOUT "60 * ${TETHER_TEST_TIMEOUT_SCALE}")
+
 # Test executables are not part of the default `all` target.  They are built
 # only when the `tests` custom target is requested (e.g. `make tests`, `ninja tests`).
 set_property(GLOBAL PROPERTY TETHER_ALL_TEST_TARGETS "")
@@ -78,7 +84,7 @@ file(MAKE_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/slave_emulation)
 file(MAKE_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/control)
 file(MAKE_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/destabilizer)
 file(MAKE_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/export)
-file(MAKE_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/replanner)
+file(MAKE_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/livetune)
 file(MAKE_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/motion_planner)
 file(MAKE_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/io)
 file(MAKE_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/identification)
@@ -101,7 +107,7 @@ function(create_module_test MODULE_NAME SOURCES LIBS DEFINITIONS)
         ${CMAKE_CURRENT_SOURCE_DIR}/../include
         ${CMAKE_CURRENT_SOURCE_DIR}/../include/tether
         ${CMAKE_CURRENT_SOURCE_DIR}/../include/tether/export
-        ${CMAKE_CURRENT_SOURCE_DIR}/../include/tether/motion_replanner
+        ${CMAKE_CURRENT_SOURCE_DIR}/../include/tether/livetune
         ${CMAKE_CURRENT_SOURCE_DIR}/../include/tether/motion_planner
         ${CMAKE_CURRENT_SOURCE_DIR}/../src
     )
@@ -122,7 +128,7 @@ function(create_module_test MODULE_NAME SOURCES LIBS DEFINITIONS)
         ${DEFINITIONS}
     )
 
-    gtest_discover_tests(tether_${MODULE_NAME}_tests PROPERTIES TIMEOUT ${TETHER_TEST_TIMEOUT_30})
+    gtest_discover_tests(tether_${MODULE_NAME}_tests PROPERTIES DISCOVERY_TIMEOUT ${TETHER_TEST_DISCOVERY_TIMEOUT} TIMEOUT ${TETHER_TEST_TIMEOUT_30})
 endfunction()
 
 # Like create_module_test but with a custom per-test timeout (seconds).
@@ -142,7 +148,7 @@ function(create_module_test_timeout MODULE_NAME SOURCES LIBS DEFINITIONS TEST_TI
         ${CMAKE_CURRENT_SOURCE_DIR}/../include
         ${CMAKE_CURRENT_SOURCE_DIR}/../include/tether
         ${CMAKE_CURRENT_SOURCE_DIR}/../include/tether/export
-        ${CMAKE_CURRENT_SOURCE_DIR}/../include/tether/motion_replanner
+        ${CMAKE_CURRENT_SOURCE_DIR}/../include/tether/livetune
         ${CMAKE_CURRENT_SOURCE_DIR}/../include/tether/motion_planner
         ${CMAKE_CURRENT_SOURCE_DIR}/../src
     )
@@ -164,7 +170,7 @@ function(create_module_test_timeout MODULE_NAME SOURCES LIBS DEFINITIONS TEST_TI
     )
 
     math(EXPR _scaled_test_timeout "${TEST_TIMEOUT} * ${TETHER_TEST_TIMEOUT_SCALE}")
-    gtest_discover_tests(tether_${MODULE_NAME}_tests PROPERTIES TIMEOUT ${_scaled_test_timeout})
+    gtest_discover_tests(tether_${MODULE_NAME}_tests PROPERTIES DISCOVERY_TIMEOUT ${TETHER_TEST_DISCOVERY_TIMEOUT} TIMEOUT ${_scaled_test_timeout})
 endfunction()
 
 # Collect test sources by module
@@ -181,6 +187,7 @@ set(CONTROL_CORE_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/control/test_classical_tuning_factory.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/control/test_setpoint_conditioner.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/control/test_loop_pacer.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/control/test_servo_axis_lqi_backend.cpp"
 )
 set(CONTROL_EXTRUSION_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/control/test_power_law_rheology.cpp"
@@ -189,6 +196,8 @@ set(CONTROL_EXTRUSION_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/control/test_deconvolution_controllers.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/control/test_pressure_advance_calibrator.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/control/test_flow_rate_analyzer.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/control/test_extruder_meltzone_pa.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/control/test_lpv_deconvolution_plant.cpp"
 )
 set(CONTROL_COMPOSITE_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/control/CompositeControllersTests.cpp"
@@ -201,6 +210,14 @@ set(CONTROL_ROBUST_SOURCES
 set(CONTROL_QFT_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/control/test_QFT_coverage.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/control/autotuning/QFTTests.cpp"
+)
+set(CONTROL_THERMAL_SOURCES
+    "${CMAKE_CURRENT_SOURCE_DIR}/control/OvenControllerTests.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/control/OvenGradientControllerTests.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/control/SensorLinearizationTests.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/control/ThermocoupleSplineTests.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/control/ThermocoupleExactTests.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/control/ThermalCurveTests.cpp"
 )
 set(CONTROL_AUTOTUNING_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/control/autotuning/AdaptiveMethodsTests.cpp"
@@ -261,6 +278,7 @@ set(IO_PROTOCOL_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/io/test_io_schema_negotiation.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/io/test_io_schema_value.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/io/test_io_cia402_profile.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/io/test_io_sim402_servo.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/io/test_io_wire_contract.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/io/test_io_malformed.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/io/test_io_monitored_remote.cpp"
@@ -282,6 +300,7 @@ set(IO_TRANSPORT_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/io/test_io_ws_transport.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/io/test_io_pipe_transport.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/io/test_io_ring_stream.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/io/test_io_correlation.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/io/test_io_spi.cpp"
 )
 set(IO_SERVICES_SOURCES
@@ -298,11 +317,12 @@ set(IO_SERVICES_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/io/test_io_machine_service.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/io/test_io_machine_fuzz.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/io/test_io_simulated_params.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/io/test_io_machine_loopback.cpp"
 )
 set(IO_TEST_SOURCES ${IO_PROTOCOL_SOURCES} ${IO_TRANSPORT_SOURCES} ${IO_SERVICES_SOURCES})
 file(GLOB_RECURSE MOTION_TEST_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/motion/*.cpp")
 # Motion planner test sources split by sub-area
-set(MOTION_PLANNER_LIBS "tether_common;tether_motion_control;tether_motion_planner;tether_ethercat_common;tether_gcode")
+set(MOTION_PLANNER_LIBS "tether_common;tether_motion_control;tether_motion_planner;tether_ethercat_common;tether_gcode;tether_export")
 set(MOTION_PLANNER_CURVES_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/MathTypesTest.cpp"
 )
@@ -328,11 +348,18 @@ set(MOTION_PLANNER_INTEGRATION_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/ToppraAuditTest.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/ParetoTimeEnergyTest.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/ForwardPassTest.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/ExactEnvelopeTest.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/ExactScalarToppraTest.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/SnapSpaceContractTest.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/SnapBrakingOracleTest.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/DiagTest.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/VelocityProfileTest.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/RoundedSquareGCodeTest.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/OutsideCircleBlendTest.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/PlannerScenarioIntegrationTests.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/CoupledFeedforwardConstraintTests.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/MotionExecutorTests.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/test_gcode_ir_compiler.cpp"
 )
 # Analytical extrusion compensation tests (linear PressureAdvance, power-law PressureAdvance, Cross-WLF PressureAdvance,
 # LTI/LPV deconvolution, state-space LPV, flow-adaptive heater, thermal observer).
@@ -345,39 +372,41 @@ set(MOTION_PLANNER_ANALYTICAL_EXTRUSION_SOURCES
 )
 # NOTE: MotionPlannerIntegrationTest.cpp removed — it tested the old
 # PiecewiseBezierPath/PathBuilder/CornerAnalyzer stack.
-# Motion replanner test sources split by sub-area
-set(MOTION_REPLANNER_LIBS "tether_common;tether_motion_control;tether_motion_planner;tether_ethercat_common;tether_identification")
-set(MOTION_REPLANNER_CORE_SOURCES
-    "${CMAKE_CURRENT_SOURCE_DIR}/motion_replanner/test_MotionReplanner.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/motion_replanner/test_MotionReplanner_coverage.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/motion_replanner/test_TrajectorySampleConverter.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/motion_replanner/test_CertifiedContourError.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/motion_replanner/test_CertifiedCornerDetection.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/motion_replanner/test_CurvatureAwareLimiter.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/motion_replanner/test_CertifiedSuggestionSolver.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/motion_replanner/test_OnlineReblender.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/motion_replanner/test_ProfileReplanner.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/motion_replanner/test_CertifiedReplannerHeader.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/motion_replanner/test_PathEvaluator.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/motion_replanner/test_PathRelativeFFT.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/motion_replanner/test_KdeDerivativeAnalyzer.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/motion_replanner/test_kde_coverage.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/motion_replanner/test_dependence_analyzer.cpp"
+# Motion livetune test sources split by sub-area
+set(LIVETUNE_LIBS "tether_common;tether_motion_control;tether_motion_planner;tether_ethercat_common;tether_identification")
+set(LIVETUNE_CORE_SOURCES
+    "${CMAKE_CURRENT_SOURCE_DIR}/livetune/test_OnlineTuner.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/livetune/test_OnlineTuner_coverage.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/livetune/test_TrajectorySampleConverter.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/livetune/test_CertifiedContourError.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/livetune/test_CertifiedCornerDetection.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/livetune/test_CurvatureAwareLimiter.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/livetune/test_CertifiedSuggestionSolver.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/livetune/test_OnlineReblender.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/livetune/test_ProfileReplanner.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/livetune/test_CertifiedLiveTuneHeader.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/livetune/test_PathEvaluator.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/livetune/test_PathRelativeFFT.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/livetune/test_KdeDerivativeAnalyzer.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/livetune/test_kde_coverage.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/livetune/test_dependence_analyzer.cpp"
 )
-set(MOTION_REPLANNER_MACHINE_SOURCES
-    "${CMAKE_CURRENT_SOURCE_DIR}/motion_replanner/test_MachineTester.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/motion_replanner/test_MachineTesterTrajectories.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/motion_replanner/test_GCodeGenerator.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/motion_replanner/test_GCodePatterns_coverage.cpp"
+set(LIVETUNE_MACHINE_SOURCES
+    "${CMAKE_CURRENT_SOURCE_DIR}/livetune/test_MachineTester.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/livetune/test_MachineTesterTrajectories.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/livetune/test_AnalyticTrajectories.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/livetune/test_ServoTestCatalog.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/livetune/test_GCodeGenerator.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/livetune/test_GCodePatterns_coverage.cpp"
 )
-set(MOTION_REPLANNER_IDENTIFICATION_SOURCES
-    "${CMAKE_CURRENT_SOURCE_DIR}/motion_replanner/test_SystemIdentifier.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/motion_replanner/test_SystemIdentifierAnalysis.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/motion_replanner/test_ModelIdentificationAdvanced.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/motion_replanner/test_PerformanceHeatmap.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/motion_replanner/test_TestDataExporter.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/motion_replanner/test_SvgExporter.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/motion_replanner/test_KdeSvgRenderer.cpp"
+set(LIVETUNE_IDENTIFICATION_SOURCES
+    "${CMAKE_CURRENT_SOURCE_DIR}/livetune/test_SystemIdentifier.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/livetune/test_SystemIdentifierAnalysis.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/livetune/test_ModelIdentificationAdvanced.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/livetune/test_PerformanceHeatmap.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/livetune/test_TestDataExporter.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/livetune/test_SvgExporter.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/livetune/test_KdeSvgRenderer.cpp"
 )
 # Simulation test sources split by sub-area
 set(SIMULATION_SYSTEMS_SOURCES
@@ -404,13 +433,19 @@ set(SLAVE_EMULATION_ETG5000_SOURCES
 )
 set(SLAVE_EMULATION_PROFILES_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/slave_emulation/test_slave_profiles_full.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/slave_emulation/test_beckhoff_exact_behavior.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/slave_emulation/test_PcapLogger_coverage.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/slave_emulation/test_cia4xx_profiles.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/slave_emulation/test_slave_logger.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/slave_emulation/test_watchdog_sii.cpp"
 )
 file(GLOB_RECURSE EXPORT_TEST_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/export/*.cpp")
-file(GLOB_RECURSE REPLANNER_TEST_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/replanner/*.cpp")
+file(GLOB_RECURSE LIVETUNE_TEST_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/livetune/*.cpp")
+# livetune tests are split into explicit sub-area binaries above; keep the
+# catch-all for any stray files not on those lists so nothing is compiled
+# (or linked) twice.
+list(REMOVE_ITEM LIVETUNE_TEST_SOURCES
+    ${LIVETUNE_CORE_SOURCES} ${LIVETUNE_MACHINE_SOURCES} ${LIVETUNE_IDENTIFICATION_SOURCES})
 file(GLOB_RECURSE PLATFORM_TEST_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/platform/*.cpp")
 # Deadline-timer tests measure real time — under `ctest -jN` CPU contention
 # they flake.  They are built as tether_platform_serial_tests (RUN_SERIAL)
@@ -438,6 +473,7 @@ set(CIA402_HOMING_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/profiles/cia402/test_HomingMethods_coverage.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/profiles/cia402/test_TorqueHomingController.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/profiles/cia402/test_SensorlessTorqueHoming.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/profiles/cia402/test_HomingAxisSimulation.cpp"
 )
 set(CIA402_MOTION_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/profiles/cia402/test_MotionController_coverage.cpp"
@@ -518,10 +554,11 @@ set(TETHER_FULL_TEST_LIBS
 )
 
 create_module_test(control_core "${CONTROL_CORE_SOURCES}" "${CONTROL_TEST_LIBS}" "")
-create_module_test(control_extrusion "${CONTROL_EXTRUSION_SOURCES}" "${CONTROL_TEST_LIBS}" "")
+create_module_test(control_extrusion "${CONTROL_EXTRUSION_SOURCES}" "${CONTROL_TEST_LIBS};tether_identification" "")
 create_module_test(control_composite "${CONTROL_COMPOSITE_SOURCES}" "${CONTROL_TEST_LIBS}" "")
 create_module_test(control_robust "${CONTROL_ROBUST_SOURCES}" "${CONTROL_TEST_LIBS}" "")
 create_module_test(control_qft "${CONTROL_QFT_SOURCES}" "${CONTROL_TEST_LIBS}" "")
+create_module_test(control_thermal "${CONTROL_THERMAL_SOURCES}" "${CONTROL_TEST_LIBS}" "")
 create_module_test(control_autotuning "${CONTROL_AUTOTUNING_SOURCES}" "${CONTROL_TEST_LIBS}" "")
 if(CONTROL_AUTOTUNING_METHODS_SOURCES)
     create_module_test(control_autotuning_methods "${CONTROL_AUTOTUNING_METHODS_SOURCES}" "${CONTROL_TEST_LIBS}" "")
@@ -538,6 +575,15 @@ if(TARGET tether_terminal_ui)
     )
     create_module_test(terminal_ui "${TERMINAL_UI_TEST_SOURCES}"
                        "tether_common;tether_terminal_ui" "")
+endif()
+
+# Mesh tests (Delaunay triangulation, point location, interpolation,
+# adaptive refinement, conservative bounds, serialization)
+file(GLOB MESH_TEST_SOURCES CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/mesh/*.cpp"
+)
+if(MESH_TEST_SOURCES)
+    create_module_test(mesh "${MESH_TEST_SOURCES}" "tether_common;tether_mesh" "")
 endif()
 
 # Analysis tests (G-code / motion path analysis)
@@ -601,6 +647,13 @@ if(PCAP_TEST_SOURCES)
     )
 endif()
 
+if(TETHER_BUILD_AUTOMATION)
+    file(GLOB AUTOMATION_TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/automation/*.cpp")
+    create_module_test(automation "${AUTOMATION_TEST_SOURCES}"
+        "tether_common;tether_automation"
+        "PNIO_GOLDEN_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/data-pnio-cm-golden\"")
+endif()
+
 if(TETHER_BUILD_IO_PROTOCOL)
     create_module_test(io_protocol "${IO_PROTOCOL_SOURCES}" "tether_common;tether_io_protocol" "")
     create_module_test_timeout(io_transport "${IO_TRANSPORT_SOURCES}" "tether_common;tether_io_protocol" "" 60)
@@ -643,6 +696,11 @@ create_module_test(motion_planner_blend "${MOTION_PLANNER_BLEND_SOURCES}" "${MOT
 create_module_test_timeout(motion_planner_integration "${MOTION_PLANNER_INTEGRATION_SOURCES}" "${MOTION_PLANNER_LIBS}" "" 300)
 # Analytical extrusion compensation on WSS arcs (needs tether_controls for LUT/rheology).
 create_module_test(motion_planner_analytical_extrusion "${MOTION_PLANNER_ANALYTICAL_EXTRUSION_SOURCES}" "${MOTION_PLANNER_ANALYTICAL_EXTRUSION_LIBS}" "")
+# Planner profiles tracked through simulated axis plants (issue #46):
+# realized v/a/j audited against per-axis kinematic limits.
+create_module_test(motion_planner_axis_sim
+    "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/test_PlannerAxisSimulation.cpp;${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/test_CornerVelocityPlantAudit.cpp"
+    "${MOTION_PLANNER_LIBS};tether_simulation" "")
 
 # New geometry core (namespace tether::motion), Phase 1 of the motion-planner
 # rewrite. Same wiring as create_module_test, plus a TEST_PREFIX so that
@@ -655,6 +713,15 @@ set(MOTION_GEOMETRY_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/geometry/PiecewiseNurbsPathTests.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/geometry/CertifiedCurvatureSamplerTests.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/geometry/PlanningSegmentConverterTests.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/geometry/PathRecompressorTests.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/geometry/SemanticBoundariesTests.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/geometry/recompress/SpanPartitionerTests.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/geometry/recompress/HausdorffCertifierTests.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/geometry/recompress/LeastSquaresBSplineFitterTests.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/geometry/recompress/CircularArcFitterTests.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/geometry/recompress/SpanRefinerTests.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/geometry/recompress/ParallelSpanExecutorTests.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/geometry/recompress/RecompressionPipelineTests.cpp"
 )
 tether_add_test_executable(tether_motion_geometry_tests
     main.cpp
@@ -667,7 +734,7 @@ target_include_directories(tether_motion_geometry_tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../include
     ${CMAKE_CURRENT_SOURCE_DIR}/../include/tether
     ${CMAKE_CURRENT_SOURCE_DIR}/../include/tether/export
-    ${CMAKE_CURRENT_SOURCE_DIR}/../include/tether/motion_replanner
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include/tether/livetune
     ${CMAKE_CURRENT_SOURCE_DIR}/../include/tether/motion_planner
     ${CMAKE_CURRENT_SOURCE_DIR}/../src
 )
@@ -689,7 +756,7 @@ target_compile_definitions(tether_motion_geometry_tests PRIVATE
 # test exceed the default 30 s under Debug/ASAN.
 gtest_discover_tests(tether_motion_geometry_tests
     TEST_PREFIX motion_geometry.
-    PROPERTIES TIMEOUT ${TETHER_TEST_TIMEOUT_120}
+    PROPERTIES DISCOVERY_TIMEOUT ${TETHER_TEST_DISCOVERY_TIMEOUT} TIMEOUT ${TETHER_TEST_TIMEOUT_120}
 )
 
 # New blend layer (namespace tether::motion), Phase 2 of the motion-planner
@@ -717,7 +784,7 @@ target_include_directories(tether_motion_blend_new_tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../include
     ${CMAKE_CURRENT_SOURCE_DIR}/../include/tether
     ${CMAKE_CURRENT_SOURCE_DIR}/../include/tether/export
-    ${CMAKE_CURRENT_SOURCE_DIR}/../include/tether/motion_replanner
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include/tether/livetune
     ${CMAKE_CURRENT_SOURCE_DIR}/../include/tether/motion_planner
     ${CMAKE_CURRENT_SOURCE_DIR}/../src
 )
@@ -737,7 +804,7 @@ target_compile_definitions(tether_motion_blend_new_tests PRIVATE
 )
 gtest_discover_tests(tether_motion_blend_new_tests
     TEST_PREFIX motion_blend_new.
-    PROPERTIES TIMEOUT ${TETHER_TEST_TIMEOUT_300}
+    PROPERTIES DISCOVERY_TIMEOUT ${TETHER_TEST_DISCOVERY_TIMEOUT} TIMEOUT ${TETHER_TEST_TIMEOUT_300}
 )
 
 # ReNURBS profile representation (namespace tether::motion::profile_renurbs).
@@ -748,6 +815,7 @@ set(MOTION_RENURBS_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/profile_renurbs/test_ProfileConstraintCertifier.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/profile_renurbs/test_ReNURBSEdgeCases.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/profile_renurbs/test_GenericReNURBS.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/motion_planner/profile_renurbs/test_ReNURBSMotionPlanIntegration.cpp"
 )
 tether_add_test_executable(tether_motion_planner_renurbs_tests
     main.cpp
@@ -760,13 +828,14 @@ target_include_directories(tether_motion_planner_renurbs_tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../include
     ${CMAKE_CURRENT_SOURCE_DIR}/../include/tether
     ${CMAKE_CURRENT_SOURCE_DIR}/../include/tether/export
-    ${CMAKE_CURRENT_SOURCE_DIR}/../include/tether/motion_replanner
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include/tether/livetune
     ${CMAKE_CURRENT_SOURCE_DIR}/../include/tether/motion_planner
     ${CMAKE_CURRENT_SOURCE_DIR}/../src
 )
 target_link_libraries(tether_motion_planner_renurbs_tests PRIVATE
     tether_common
     tether_motion_planner
+    tether_gcode
     GTest::gtest
     GTest::gtest_main
     GTest::gmock
@@ -780,12 +849,26 @@ target_compile_definitions(tether_motion_planner_renurbs_tests PRIVATE
 )
 gtest_discover_tests(tether_motion_planner_renurbs_tests
     TEST_PREFIX motion_renurbs.
-    PROPERTIES TIMEOUT ${TETHER_TEST_TIMEOUT_120}
+    PROPERTIES DISCOVERY_TIMEOUT ${TETHER_TEST_DISCOVERY_TIMEOUT} TIMEOUT ${TETHER_TEST_TIMEOUT_120}
 )
 
-create_module_test(motion_replanner_core "${MOTION_REPLANNER_CORE_SOURCES}" "${MOTION_REPLANNER_LIBS}" "")
-create_module_test(motion_replanner_machine "${MOTION_REPLANNER_MACHINE_SOURCES}" "${MOTION_REPLANNER_LIBS}" "")
-create_module_test(motion_replanner_identification "${MOTION_REPLANNER_IDENTIFICATION_SOURCES}" "${MOTION_REPLANNER_LIBS}" "")
+create_module_test(livetune_core "${LIVETUNE_CORE_SOURCES}" "${LIVETUNE_LIBS}" "")
+create_module_test(livetune_machine "${LIVETUNE_MACHINE_SOURCES}" "${LIVETUNE_LIBS}" "")
+create_module_test(livetune_identification "${LIVETUNE_IDENTIFICATION_SOURCES}" "${LIVETUNE_LIBS}" "")
+
+# Servo Magician: executor state machine + run persistence
+if(TARGET tether_servo)
+    set(SERVO_SOURCES
+        "${CMAKE_CURRENT_SOURCE_DIR}/servo/test_servo_executor.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/servo/test_cascaded_emulator_rig.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/servo/test_servo_runstore.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/servo/test_servo_soak.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/io/test_io_servo_service.cpp"
+    )
+    create_module_test(servo "${SERVO_SOURCES}"
+        "tether_common;tether_motion_control;tether_motion_planner;tether_servo"
+        "")
+endif()
 
 if(CIA301_TEST_SOURCES)
     create_module_test(profiles_cia301
@@ -917,15 +1000,15 @@ create_module_test(slave_emulation_profiles "${SLAVE_EMULATION_PROFILES_SOURCES}
 if(EXPORT_TEST_SOURCES)
     create_module_test(export
         "${EXPORT_TEST_SOURCES}"
-        "tether_common;tether_export"
+        "tether_common;tether_motion_planner;tether_export"
         ""
     )
 endif()
 
-if(REPLANNER_TEST_SOURCES)
-    create_module_test(replanner
-        "${REPLANNER_TEST_SOURCES}"
-        "tether_common;tether_motion_planner"
+if(LIVETUNE_TEST_SOURCES)
+    create_module_test(livetune
+        "${LIVETUNE_TEST_SOURCES}"
+        "${LIVETUNE_LIBS}"
         ""
     )
 endif()
@@ -972,7 +1055,7 @@ target_compile_definitions(tether_platform_serial_tests PRIVATE
 )
 
 gtest_discover_tests(tether_platform_serial_tests
-    PROPERTIES TIMEOUT ${TETHER_TEST_TIMEOUT_60} RUN_SERIAL TRUE)
+    PROPERTIES DISCOVERY_TIMEOUT ${TETHER_TEST_DISCOVERY_TIMEOUT} TIMEOUT ${TETHER_TEST_TIMEOUT_60} RUN_SERIAL TRUE)
 
 if(MOCKS_TEST_SOURCES)
     create_module_test(mocks
@@ -1011,7 +1094,7 @@ target_compile_definitions(tether_fsoe_integration_tests PRIVATE
     TETHER_COMPILE_MASTER=1
 )
 
-gtest_discover_tests(tether_fsoe_integration_tests PROPERTIES TIMEOUT ${TETHER_TEST_TIMEOUT_30})
+gtest_discover_tests(tether_fsoe_integration_tests PROPERTIES DISCOVERY_TIMEOUT ${TETHER_TEST_DISCOVERY_TIMEOUT} TIMEOUT ${TETHER_TEST_TIMEOUT_30})
 
 tether_add_test_executable(tether_header_tests
     sii/zero_coverage_header_tests.cpp
@@ -1032,11 +1115,12 @@ target_link_libraries(tether_header_tests
 target_compile_definitions(tether_header_tests PRIVATE
 )
 
-gtest_discover_tests(tether_header_tests PROPERTIES TIMEOUT ${TETHER_TEST_TIMEOUT_30})
+gtest_discover_tests(tether_header_tests PROPERTIES DISCOVERY_TIMEOUT ${TETHER_TEST_DISCOVERY_TIMEOUT} TIMEOUT ${TETHER_TEST_TIMEOUT_30})
 
 # Utility tests (header-only utilities, no EtherCAT dependencies)
 tether_add_test_executable(tether_utils_tests
     utils/test_spsc_ring.cpp
+    utils/test_spsc_byte_ring.cpp
     common/test_pending_slot.cpp
     common/test_stage_timer.cpp
     common/test_window_stats.cpp
@@ -1055,7 +1139,7 @@ target_link_libraries(tether_utils_tests
     GTest::gtest_main
 )
 
-gtest_discover_tests(tether_utils_tests PROPERTIES TIMEOUT ${TETHER_TEST_TIMEOUT_30})
+gtest_discover_tests(tether_utils_tests PROPERTIES DISCOVERY_TIMEOUT ${TETHER_TEST_DISCOVERY_TIMEOUT} TIMEOUT ${TETHER_TEST_TIMEOUT_30})
 
 # Helper to create ethercat test executables with common settings
 function(create_ethercat_test NAME)
@@ -1079,7 +1163,7 @@ function(create_ethercat_test NAME)
     target_compile_definitions(tether_ethercat_${NAME}_tests PRIVATE
         ${ET_DEFS}
     )
-    gtest_discover_tests(tether_ethercat_${NAME}_tests PROPERTIES TIMEOUT ${TETHER_TEST_TIMEOUT_30})
+    gtest_discover_tests(tether_ethercat_${NAME}_tests PROPERTIES DISCOVERY_TIMEOUT ${TETHER_TEST_DISCOVERY_TIMEOUT} TIMEOUT ${TETHER_TEST_TIMEOUT_30})
 endfunction()
 
 # Common stubs and source files compiled into each ethercat test exe
@@ -1370,7 +1454,7 @@ target_compile_definitions(tether_ethercat_integration_tests PRIVATE
     TETHER_COMPILE_MASTER=1
 )
 
-gtest_discover_tests(tether_ethercat_integration_tests PROPERTIES TIMEOUT ${TETHER_TEST_TIMEOUT_30})
+gtest_discover_tests(tether_ethercat_integration_tests PROPERTIES DISCOVERY_TIMEOUT ${TETHER_TEST_DISCOVERY_TIMEOUT} TIMEOUT ${TETHER_TEST_TIMEOUT_30})
 
 # EtherCAT master + slave state-machine tests (needs full Master/Slave linkage)
 tether_add_test_executable(tether_ethercat_master_tests
@@ -1384,6 +1468,8 @@ tether_add_test_executable(tether_ethercat_master_tests
     ethercat/test_cyclic_executive.cpp
     ethercat/test_async_loop.cpp
     ethercat/test_cbpf_program_factory.cpp
+    ethercat/test_proxy_forwarder.cpp
+    ethercat/test_proxy_integration.cpp
     ethercat/test_vlan_probe.cpp
 )
 
@@ -1405,7 +1491,40 @@ target_compile_definitions(tether_ethercat_master_tests PRIVATE
     TETHER_COMPILE_MASTER=1
 )
 
-gtest_discover_tests(tether_ethercat_master_tests PROPERTIES TIMEOUT ${TETHER_TEST_TIMEOUT_30})
+gtest_discover_tests(tether_ethercat_master_tests PROPERTIES DISCOVERY_TIMEOUT ${TETHER_TEST_DISCOVERY_TIMEOUT} TIMEOUT ${TETHER_TEST_TIMEOUT_30})
+
+# Emulated Beckhoff fleet <-> master over the UDP-carried Ethernet-frame
+# transport (examples/common headers; needs both master and slave libs).
+if(TARGET tether_ethercat_slave)
+tether_add_test_executable(tether_ethercat_beckhoff_fleet_tests
+    ethercat/test_beckhoff_fleet.cpp
+    ethercat/test_beckhoff_esi_catalog.cpp
+)
+
+target_include_directories(tether_ethercat_beckhoff_fleet_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include/tether
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src
+    ${CMAKE_SOURCE_DIR}/examples
+)
+
+target_link_libraries(tether_ethercat_beckhoff_fleet_tests
+    tether_ethercat_common
+    tether_ethercat_master
+    tether_ethercat_slave
+    tether_hal
+    tether_common
+    GTest::gtest_main
+    GTest::gmock
+)
+
+target_compile_definitions(tether_ethercat_beckhoff_fleet_tests PRIVATE
+    TETHER_COMPILE_MASTER=1
+)
+
+gtest_discover_tests(tether_ethercat_beckhoff_fleet_tests PROPERTIES DISCOVERY_TIMEOUT ${TETHER_TEST_DISCOVERY_TIMEOUT} TIMEOUT ${TETHER_TEST_TIMEOUT_60})
+endif()
 
 # Privileged realtime integration tests — exercise AF_PACKET / PACKET_MMAP
 # rings / kernel cBPF demux / SCHED_FIFO / SCHED_DEADLINE / CPU isolation /
@@ -1413,6 +1532,11 @@ gtest_discover_tests(tether_ethercat_master_tests PROPERTIES TIMEOUT ${TETHER_TE
 # is a clean no-op unprivileged.  Run it with the caps `runec` grants
 # (CAP_NET_RAW + CAP_NET_ADMIN + CAP_SYS_NICE):
 #     runec ./bin/tests/tether_ethercat_rt_privileged_tests
+# cgroup cpuset/IRQ-affinity writes instead need runec-cpuisolate
+# (CAP_DAC_OVERRIDE) or root.  For the privilege-separated mode use:
+#     runec-cpuisolate ./bin/tether-cpuisolate-wrapper -- \
+#         ./bin/tests/tether_ethercat_rt_privileged_tests
+# See docs/ReducingCyclicJitter.md.
 tether_add_test_executable(tether_ethercat_rt_privileged_tests
     ethercat/test_rt_privileged.cpp
 )
@@ -1443,7 +1567,7 @@ target_compile_definitions(tether_ethercat_rt_privileged_tests PRIVATE
     TETHER_COMPILE_MASTER=1
 )
 
-gtest_discover_tests(tether_ethercat_rt_privileged_tests PROPERTIES TIMEOUT ${TETHER_TEST_TIMEOUT_60})
+gtest_discover_tests(tether_ethercat_rt_privileged_tests PROPERTIES DISCOVERY_TIMEOUT ${TETHER_TEST_DISCOVERY_TIMEOUT} TIMEOUT ${TETHER_TEST_TIMEOUT_60})
 
 # EtherCAT slave supervisor tests (needs full Master linkage for ALResetController,
 # SlaveStatusPoller, and Slave access)
@@ -1470,7 +1594,36 @@ target_compile_definitions(tether_ethercat_supervisor_tests PRIVATE
     TETHER_COMPILE_MASTER=1
 )
 
-gtest_discover_tests(tether_ethercat_supervisor_tests PROPERTIES TIMEOUT ${TETHER_TEST_TIMEOUT_30})
+gtest_discover_tests(tether_ethercat_supervisor_tests PROPERTIES DISCOVERY_TIMEOUT ${TETHER_TEST_DISCOVERY_TIMEOUT} TIMEOUT ${TETHER_TEST_TIMEOUT_30})
+
+# CyclicFrameLink impairment vs. supervisor/recovery/FSoE resync (issue #51)
+tether_add_test_executable(tether_cyclic_link_supervision_tests
+    ethercat/test_cyclic_link_supervision.cpp
+)
+
+target_include_directories(tether_cyclic_link_supervision_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include/tether
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/ethercat
+)
+
+target_link_libraries(tether_cyclic_link_supervision_tests
+    tether_ethercat_common
+    tether_ethercat_master
+    tether_fsoe
+    tether_simulation
+    GTest::gtest_main
+    GTest::gmock
+)
+
+target_compile_definitions(tether_cyclic_link_supervision_tests PRIVATE
+    TETHER_COMPILE_MASTER=1
+    TETHER_ENABLE_ETHERCAT=1
+)
+
+gtest_discover_tests(tether_cyclic_link_supervision_tests PROPERTIES DISCOVERY_TIMEOUT ${TETHER_TEST_DISCOVERY_TIMEOUT} TIMEOUT ${TETHER_TEST_TIMEOUT_60})
 
 tether_add_test_executable(tether_model_identification_tests
     identification/test_ModelIdentification.cpp
@@ -1494,10 +1647,11 @@ target_link_libraries(tether_model_identification_tests
 target_compile_definitions(tether_model_identification_tests PRIVATE
 )
 
-gtest_discover_tests(tether_model_identification_tests PROPERTIES TIMEOUT ${TETHER_TEST_TIMEOUT_30})
+gtest_discover_tests(tether_model_identification_tests PROPERTIES DISCOVERY_TIMEOUT ${TETHER_TEST_DISCOVERY_TIMEOUT} TIMEOUT ${TETHER_TEST_TIMEOUT_30})
 
 tether_add_test_executable(tether_simulation_identification_tests
     identification/test_SimulationIdentificationIntegration.cpp
+    identification/test_IdentificationGroundTruth.cpp
 )
 
 target_include_directories(tether_simulation_identification_tests PRIVATE
@@ -1519,42 +1673,7 @@ target_link_libraries(tether_simulation_identification_tests
 target_compile_definitions(tether_simulation_identification_tests PRIVATE
 )
 
-gtest_discover_tests(tether_simulation_identification_tests PROPERTIES TIMEOUT ${TETHER_TEST_TIMEOUT_30})
-
-# =============================================================================
-# Klipper protocol tests
-# =============================================================================
-if(TETHER_BUILD_KLIPPER)
-    file(GLOB KLIPPER_TEST_SOURCES
-        "${CMAKE_CURRENT_SOURCE_DIR}/klipper/*.cpp"
-    )
-    if(NOT TETHER_ENABLE_KLIPPER_JSON)
-        list(FILTER KLIPPER_TEST_SOURCES EXCLUDE REGEX "test_klipper_(dict|config_ext|error_paths)\\.cpp$")
-    endif()
-    set(_klipper_test_defs "TETHER_ENABLE_KLIPPER=1")
-    if(TETHER_ENABLE_PRESSURE_ADVANCE)
-        list(APPEND _klipper_test_defs "TETHER_ENABLE_PRESSURE_ADVANCE=1")
-    endif()
-    create_module_test_timeout(klipper
-        "${KLIPPER_TEST_SOURCES}"
-        "tether_klipper;tether_common;tether_motion_planner;tether_gcode;tether_export;tether_controls;tether_simulation;tether_io_protocol"
-        "${_klipper_test_defs}"
-        120
-    )
-    unset(_klipper_test_defs)
-endif()
-
-if(TETHER_BUILD_KLIPPER AND TETHER_ENABLE_KLIPPER_HTTP)
-    file(GLOB KLIPPER_HTTP_TEST_SOURCES
-        "${CMAKE_CURRENT_SOURCE_DIR}/klipper/http/*.cpp"
-    )
-    create_module_test_timeout(klipper_http
-        "${KLIPPER_HTTP_TEST_SOURCES}"
-        "tether_klipper_http;tether_klipper;tether_common;tether_motion_planner;tether_gcode;tether_export;tether_controls;tether_simulation;tether_io_protocol"
-        "TETHER_ENABLE_KLIPPER=1;TETHER_ENABLE_KLIPPER_HTTP=1"
-        120
-    )
-endif()
+gtest_discover_tests(tether_simulation_identification_tests PROPERTIES DISCOVERY_TIMEOUT ${TETHER_TEST_DISCOVERY_TIMEOUT} TIMEOUT ${TETHER_TEST_TIMEOUT_30})
 
 if(TETHER_ENABLE_COVERAGE)
     find_program(GCOVR_EXECUTABLE NAMES gcovr)
@@ -1569,6 +1688,90 @@ if(TETHER_ENABLE_COVERAGE)
         message(WARNING "gcovr not found; install 'gcovr' to enable 'coverage' target")
     endif()
 endif()
+
+# ---------------------------------------------------------------------------
+# Kinematics ↔ Pinocchio integration test (test-only dependency).
+# Finds pinocchio's CMake package; skipped silently when absent.
+# ---------------------------------------------------------------------------
+list(APPEND CMAKE_PREFIX_PATH /opt/openrobots)
+list(APPEND CMAKE_MODULE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/../cmake/finders)
+# Pre-resolve pinocchio's transitive deps so the imported targets
+# (Boost::filesystem etc.) exist before its config validates interfaces.
+# Pre-resolve pinocchio's transitive deps. The Debian Boost CMake
+# configs don't materialize Boost::<component> targets under
+# find_dependency() in this layout, so declare them explicitly
+# (plain shared libraries — test-only requirement).
+foreach(_boost_comp filesystem serialization)
+    if(NOT TARGET Boost::${_boost_comp})
+        find_library(_boost_${_boost_comp}_LIB
+            NAMES boost_${_boost_comp}
+            PATHS /usr/lib/x86_64-linux-gnu /usr/lib /usr/local/lib)
+        if(_boost_${_boost_comp}_LIB)
+            add_library(Boost::${_boost_comp} SHARED IMPORTED GLOBAL)
+            set_target_properties(Boost::${_boost_comp} PROPERTIES
+                IMPORTED_LOCATION "${_boost_${_boost_comp}_LIB}"
+                INTERFACE_INCLUDE_DIRECTORIES "/usr/include")
+        endif()
+    endif()
+endforeach()
+find_package(pinocchio CONFIG QUIET)
+if(pinocchio_FOUND)
+    message(STATUS "  tests: pinocchio ${pinocchio_VERSION} found — "
+                   "kinematics integration test enabled")
+    tether_add_test_executable(tether_kinematics_pinocchio_tests
+        kinematics/test_kinematics_pinocchio.cpp
+    )
+    target_include_directories(tether_kinematics_pinocchio_tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/../include
+    )
+    target_link_libraries(tether_kinematics_pinocchio_tests PRIVATE
+        tether_kinematics
+        pinocchio::pinocchio
+        pinocchio::pinocchio_parsers
+        GTest::gtest_main
+    )
+    gtest_discover_tests(tether_kinematics_pinocchio_tests
+        PROPERTIES DISCOVERY_TIMEOUT ${TETHER_TEST_DISCOVERY_TIMEOUT} TIMEOUT ${TETHER_TEST_TIMEOUT_120})
+else()
+    message(STATUS "  tests: pinocchio not found — kinematics "
+                   "integration test skipped")
+endif()
+
+# Advanced robot-arm planning & control (JointPathOptimizer,
+# CompliantRobotController) lives in the sibling TetherRobotControl
+# repository which depends on tether_kinematics.
+
+# =============================================================================
+# Example-tool tests (currently the gcode_compare geometry/velocity core)
+#
+# Decision recorded here because the plan left it open: no generic
+# "examples tests" executable existed, so this creates a dedicated
+# `tether_examples_tests` binary that links the example's comparison core
+# directly (no process spawning).
+# =============================================================================
+tether_add_test_executable(tether_examples_tests
+    examples/GCodeCompareTests.cpp
+    ${CMAKE_SOURCE_DIR}/examples/gcode_compare_core.cpp
+)
+target_include_directories(tether_examples_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/examples
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include/tether
+)
+target_link_libraries(tether_examples_tests PRIVATE
+    tether_motion_planner
+    tether_motion_geometry
+    tether_gcode
+    tether_common
+    GTest::gtest
+    GTest::gtest_main
+)
+gtest_discover_tests(tether_examples_tests
+    TEST_PREFIX examples.
+    PROPERTIES DISCOVERY_TIMEOUT ${TETHER_TEST_DISCOVERY_TIMEOUT} TIMEOUT ${TETHER_TEST_TIMEOUT_30}
+)
 
 # Build all configured test executables with `make tests` (or `ninja tests` / `cmake --build . --target tests`)
 get_property(TETHER_ALL_TEST_TARGETS GLOBAL PROPERTY TETHER_ALL_TEST_TARGETS)

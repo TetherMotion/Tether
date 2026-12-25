@@ -120,7 +120,7 @@ bool PDOManager::configureSlavesSMs(uint16_t slave_index) {
     if (rxPDODebug(slave_index) || txPDODebug(slave_index)) {
         TETHER_LOGI(TAG, "  [PDO-DEBUG] {} config: vendor=0x{:08x} product=0x{:08x}",
                     slavePrefix(slave_index).c_str(), cfg.vendor_id, cfg.product_code);
-        for (int sm = 0; sm < 4; sm++) {
+        for (int sm = 0; sm < 8; sm++) {
             const char* sm_type_str = "unused";
             switch (cfg.sm[sm].type) {
                 case PDO::SyncManagerType::MailboxWrite:  sm_type_str = "mailbox-write"; break;
@@ -140,7 +140,7 @@ bool PDOManager::configureSlavesSMs(uint16_t slave_index) {
         }
     }
 
-    for (int sm = 0; sm < 4; sm++) {
+    for (int sm = 0; sm < 8; sm++) {
         if (cfg.sm[sm].type != PDO::SyncManagerType::Unused) {
             if (!writeSMConfig(adp, static_cast<uint8_t>(sm), cfg.sm[sm], slave_index)) {
                 TETHER_LOGE(TAG, "Failed to configure SM{} for {}", sm, slavePrefix(slave_index).c_str());
@@ -155,13 +155,13 @@ bool PDOManager::configureSlavesSMs(uint16_t slave_index) {
     // pre-register waiters or the batched send/wait fails (activation
     // writes are idempotent, so a partial batched send is safe to redo).
     {
-        uint8_t act_vals[4];
-        MultiDatagramSpec specs[4];
-        RxDatagram resps[4];
-        size_t slots[4];
+        uint8_t act_vals[8];
+        MultiDatagramSpec specs[8];
+        RxDatagram resps[8];
+        size_t slots[8];
         size_t n = 0;
         bool batch_ok = true;
-        for (int sm = 0; sm < 4; ++sm) {
+        for (int sm = 0; sm < 8; ++sm) {
             if (cfg.sm[sm].type == PDO::SyncManagerType::Unused) continue;
             act_vals[sm] = cfg.sm[sm].enable ? SM_ACT_ENABLE : 0x00;
             const uint8_t idx = transport_.allocIdx();
@@ -199,7 +199,7 @@ bool PDOManager::configureSlavesSMs(uint16_t slave_index) {
             for (size_t i = 0; i < n; ++i)
                 transport_.cancelPreRegistered(slots[i]);
             // Fallback: sequential activate writes.
-            for (int sm = 0; sm < 4; ++sm) {
+            for (int sm = 0; sm < 8; ++sm) {
                 if (cfg.sm[sm].type == PDO::SyncManagerType::Unused) continue;
                 act_vals[sm] = cfg.sm[sm].enable ? SM_ACT_ENABLE : 0x00;
                 if (!transport_.writeRegister(

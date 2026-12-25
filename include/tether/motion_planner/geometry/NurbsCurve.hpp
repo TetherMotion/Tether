@@ -88,17 +88,24 @@ public:
      *   p(θ) = center + radius·(cos θ·axis1 + sin θ·axis2),
      * θ ∈ [startAngle, startAngle + sweepAngle]  (sweep may be negative).
      *
-     * Construction: per span of ≤ π, three control points with middle weight
-     * cos(span/2) — exact circle, see GeometryFoundations.md proof P0.
-     * Sweeps > π are split into multiple spans joined with single internal
-     * knots (the result is C¹, as the spans lie on one circle).
+     * Construction: per span of ≤ maxSpanSweep (default 2π/3, the largest
+     * sweep keeping the middle weight cos(span/2) safely nonzero), three
+     * control points with middle weight cos(span/2) — exact circle, see
+     * GeometryFoundations.md proof P0. Sweeps > maxSpanSweep are split
+     * into multiple spans joined with single internal knots (the result
+     * is C¹, as the spans lie on one circle). Request a smaller
+     * maxSpanSweep when the control points will be lifted into a helix —
+     * more spans give a tighter linear-in-angle ramp.
      *
      * @throws std::invalid_argument if radius ≤ 0, sweep == 0, |sweep| > 2π,
-     *         or axis1/axis2 are not orthonormal (tol 1e-9).
+     *         maxSpanSweep ≤ 0 or > π, or axis1/axis2 are not orthonormal
+     *         (tol 1e-9).
      */
     static NurbsCurve fromArc(const RVec& center, double radius,
                               const RVec& axis1, const RVec& axis2,
-                              double startAngle, double sweepAngle);
+                              double startAngle, double sweepAngle,
+                              double maxSpanSweep =
+                                  2.09439510239319549231 /* 2π/3 */);
 
     // ========================================================================
     // Properties
@@ -155,15 +162,22 @@ public:
 
     /**
      * Arc length from knotMin() to u (u clamped). Exact for polylines;
-     * adaptive Gauss–Legendre quadrature otherwise (eq. (G.24)).
+     * circular arcs (the fromArc() form, including multi-span
+     * sweeps) use the closed-form tangent half-angle map; otherwise the uniform arc-length lookup
+     * table is built lazily and only the residual sub-interval is
+     * quadrature-integrated — much cheaper than integrating
+     * [knotMin, u] on every call.
      */
     double arcLengthTo(double u) const;
 
     /**
      * @brief Inverse arc length: parameter u with arcLengthTo(u) == s.
+     * Closed form for polylines and detected circular arcs; otherwise
      * Newton–Raphson on f(u) = arcLengthTo(u) − s with ds/du = |C'(u)|,
      * bracketed by bisection on [knotMin, knotMax] (monotone, eq. (G.26)).
-     * s is clamped to [0, length()]. Exact for polylines.
+     * The starting u is seeded from the arc-length lookup table, so
+     * convergence typically takes one iteration.
+     * s is clamped to [0, length()].
      * @throws std::domain_error on a zero-length curve.
      */
     double invertLength(double s) const;
@@ -226,17 +240,56 @@ private:
      */
     void homogeneousDerivatives(double u, int k, std::vector<HomPoint>& out) const;
 
+    /**
+     * Allocation-free overload writing k+1 entries into caller storage.
+     * Preferred on hot query paths; the vector overload delegates here.
+     */
+    void homogeneousDerivatives(double u, int k, HomPoint* out) const;
+
     double clampToDomain(double u) const;
 
     // Degree-1 exact arc-length helpers.
     double polylineArcLengthTo(double u) const;
     double polylineInvertLength(double s) const;
 
+    /**
+     * Lazily detect the circular-arc form emitted by fromArc(): degree
+     * 2, independent rational-quadratic spans, symmetric endpoint/shoulder
+     * weights, and uniform full-multiplicity internal knots. For such
+     * curves the tangent half-angle is linear in each span's Bézier
+     * parameter, so arc length and its inverse are closed form — detection
+     * verifies circularity and the angle map numerically and rejects
+     * anything else (which keeps the quadrature path).
+     * circArcState_: 0 = unchecked, 1 = circular, -1 = not circular.
+     * Only scalars are kept: with θ(t) = halfSweep + 2·atan((2t−1)·k)
+     * and s = r·θ, neither the center nor the in-plane frame is needed
+     * after detection (keeps per-object overhead small).
+     */
+    struct CircArcParams {
+        double radius = 0.0;
+        double halfSweep = 0.0;  // sweep/2 (mid-arc angle in the frame)
+        double tanQuarter = 0.0; // tan(sweep/4)
+        double uMin = 0.0;
+        double uMax = 1.0;
+        int numSpans = 1;
+    };
+    void ensureCircularArc() const;
+
     // Adaptive 8-point Gauss–Legendre with subdivision error estimate.
     double quadrature(double a, double b, double tol) const;
     double quadratureRecursive(double a, double b, double tol, int depth) const;
     double gaussLegendre8(double a, double b) const;
-    double speed(double u) const { return derivative(u, 1).norm(); }
+    double speed(double u) const;
+
+    /**
+     * Build the uniform-parameter arc-length lookup table on first use.
+     * `lutU_` is a uniform grid over [knotMin, knotMax]; `lutS_` is the
+     * cumulative arc length at each grid point, computed by per-interval
+     * quadrature at a tolerance tightened in proportion to the interval
+     * count. `lutTol_` is the per-interval tolerance, reused for the
+     * residual interval in arcLengthTo().
+     */
+    void ensureArcLengthLut() const;
 
     std::vector<RVec> controlPoints_;
     std::vector<double> weights_;
@@ -247,21 +300,15 @@ private:
     // Lazy arc-length cache (mutable; not thread-safe by design).
     mutable double cachedLength_ = -1.0; // < 0 means "not computed"
     mutable std::size_t arcLengthComputations_ = 0;
-
-    // Incremental integration cache for arcLengthTo(). Motion evaluation
-    // samples arc-length positions in (nearly) monotone order, so instead of
-    // re-integrating from the domain start for every query — which makes
-    // time-sampled evaluation quadratic in arc length — we integrate only
-    // the missing tail when the query advances past the previous one.
-    mutable double intCacheU_ = 0.0;
-    mutable double intCacheS_ = 0.0;
-    mutable bool intCacheValid_ = false;
-
-    // Warm-start cache for invertLength(): the previous inverse is an
-    // excellent Newton seed when queries arrive in monotone order.
-    mutable double lastInvU_ = 0.0;
-    mutable double lastInvS_ = -1.0;
-    mutable bool lastInvValid_ = false;
+    mutable std::vector<double> lutU_;
+    mutable std::vector<double> lutS_;
+    /// Inverse derivative du/ds at each LUT grid point. Used only to
+    /// construct a cubic-Hermite Newton seed; the Newton/bracket polish
+    /// below remains the exact inversion step.
+    mutable std::vector<double> lutDuDs_;
+    mutable double lutTol_ = 0.0;
+    mutable int circArcState_ = 0;
+    mutable CircArcParams circArc_{};
 };
 
 } // namespace tether::motion

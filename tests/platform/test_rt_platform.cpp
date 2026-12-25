@@ -11,7 +11,12 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <fstream>
+#include <string>
 #include <thread>
+#ifdef __linux__
+#include <unistd.h>
+#endif
 
 #include "tether/platform/CpuIsolation.hpp"
 #include "tether/platform/RtMemory.hpp"
@@ -19,6 +24,14 @@
 
 using Tether::Platform::CpuIsolation;
 using namespace Tether::Platform;
+
+namespace {
+CpuIsolation::Spec noIrqSpec() {
+    CpuIsolation::Spec spec;
+    spec.steer_irqs = false;   // unit tests must not rewrite host IRQ state
+    return spec;
+}
+} // namespace
 
 // ============================================================================
 // CpuIsolation
@@ -31,6 +44,20 @@ protected:
     }
 };
 
+TEST_F(CpuIsolationTest, CpusetBackendDefaultsToAutoAndInactive) {
+    CpuIsolation::Spec spec;
+    EXPECT_EQ(spec.cpuset_backend, CpuIsolation::CpusetBackend::Auto);
+    EXPECT_TRUE(spec.steer_irqs);
+    EXPECT_FALSE(spec.isolate_siblings);
+    EXPECT_EQ(CpuIsolation::backendName(CpuIsolation::CpusetBackend::Auto),
+              std::string("auto"));
+    EXPECT_EQ(CpuIsolation::backendName(CpuIsolation::CpusetBackend::CgroupV2),
+              std::string("cgroup-v2"));
+    EXPECT_EQ(CpuIsolation::backendName(CpuIsolation::CpusetBackend::CgroupV1),
+              std::string("cgroup-v1"));
+    EXPECT_FALSE(CpuIsolation::instance().activeCpusetBackend().has_value());
+}
+
 TEST_F(CpuIsolationTest, ReportsOnlineCpus) {
     auto& iso = CpuIsolation::instance();
     EXPECT_GE(iso.onlineCount(), 1);
@@ -42,7 +69,7 @@ TEST_F(CpuIsolationTest, ClaimReturnsAValidCpu) {
     auto& iso = CpuIsolation::instance();
     if (iso.onlineCount() < 2) GTEST_SKIP() << "need >=2 CPUs for a claim";
 
-    CpuIsolation::Spec spec;
+    auto spec = noIrqSpec();
     auto c = iso.claim(spec);
     ASSERT_TRUE(c.valid());
     EXPECT_GE(c.cpu, 0);
@@ -61,7 +88,7 @@ TEST_F(CpuIsolationTest, NeverGrantsLastCpu) {
     // Claim until refusal — the allocator must always refuse the last one.
     int granted = 0;
     for (int i = 0; i < online + 2; ++i) {
-        auto c = iso.claim(CpuIsolation::Spec{});
+        auto c = iso.claim(noIrqSpec());
         if (!c.valid()) break;
         ++granted;
     }
@@ -75,7 +102,7 @@ TEST_F(CpuIsolationTest, ExplicitRequestHonouredAndConflictDetected) {
     if (iso.onlineCount() < 2) GTEST_SKIP();
 
     const int cpu = iso.onlineCount() - 1;  // last CPU: rarely CPU0
-    CpuIsolation::Spec spec;
+    auto spec = noIrqSpec();
     spec.requested_cpu = cpu;
     auto c = iso.claim(spec);
     ASSERT_TRUE(c.valid());
@@ -86,11 +113,121 @@ TEST_F(CpuIsolationTest, ExplicitRequestHonouredAndConflictDetected) {
     EXPECT_FALSE(dup.valid());
 }
 
+TEST_F(CpuIsolationTest, SiblingReservationClaimsAndReleasesWholeCore) {
+    auto& iso = CpuIsolation::instance();
+    if (iso.onlineCount() < 4) GTEST_SKIP() << "need spare housekeeping CPUs";
+
+    int target = -1;
+    std::vector<int> topology;
+    for (int c = 0; c < 256; ++c) {
+        auto siblings = iso.threadSiblings(c);
+        if (siblings.size() > 1) {
+            target = c;
+            topology = siblings;
+            break;
+        }
+    }
+    if (target < 0) GTEST_SKIP() << "no hyperthread siblings on this host";
+
+    auto spec = noIrqSpec();
+    spec.requested_cpu = target;
+    spec.isolate_siblings = true;
+    auto c = iso.claim(spec);
+    ASSERT_TRUE(c.valid());
+    EXPECT_EQ(c.cpu, target);
+    ASSERT_FALSE(c.reserved_cpus.empty());
+    EXPECT_NE(std::find(c.reserved_cpus.begin(), c.reserved_cpus.end(), target),
+              c.reserved_cpus.end());
+
+    if (iso.onlineCount() - static_cast<int>(topology.size()) >= 1) {
+        for (int sib : topology) {
+            EXPECT_NE(std::find(c.reserved_cpus.begin(), c.reserved_cpus.end(), sib),
+                      c.reserved_cpus.end())
+                << "sibling " << sib << " should be reserved when capacity allows";
+        }
+    }
+
+    // Ancillary siblings are not independently claimable.
+    for (int sib : c.reserved_cpus) {
+        if (sib == target) continue;
+        auto conflict_spec = noIrqSpec();
+        conflict_spec.requested_cpu = sib;
+        EXPECT_FALSE(iso.claim(conflict_spec).valid());
+    }
+
+    const auto held_before = iso.claimedCpus();
+    for (int member : c.reserved_cpus) {
+        EXPECT_NE(std::find(held_before.begin(), held_before.end(), member),
+                  held_before.end());
+    }
+
+    iso.release(target);
+    const auto held_after = iso.claimedCpus();
+    for (int member : c.reserved_cpus) {
+        EXPECT_EQ(std::find(held_after.begin(), held_after.end(), member),
+                  held_after.end())
+            << "releasing the primary must release sibling reservation " << member;
+    }
+}
+
+TEST_F(CpuIsolationTest, SiblingAutoPickPrefersUncontendedPhysicalCore) {
+    auto& iso = CpuIsolation::instance();
+    if (iso.onlineCount() < 4) GTEST_SKIP() << "need multiple physical cores";
+
+    // Use the first non-CPU0 logical CPU in scheduler order that has a
+    // sibling.  The legacy allocator would pick this CPU first; sibling-aware
+    // selection should skip it once its sibling is already occupied.
+    int partial_primary = -1;
+    std::vector<int> partial_core;
+    for (int c = 1; c < 256; ++c) {
+        auto siblings = iso.threadSiblings(c);
+        if (siblings.size() > 1 && siblings.front() == c) {
+            partial_primary = c;
+            partial_core = siblings;
+            break;
+        }
+    }
+    if (partial_primary < 0) GTEST_SKIP() << "no suitable hyperthread siblings";
+
+    // There must be at least one other complete physical core to prefer.
+    bool another_core = false;
+    for (int c = 0; c < 256; ++c) {
+        auto siblings = iso.threadSiblings(c);
+        if (!siblings.empty() && siblings.front() == c && siblings != partial_core) {
+            another_core = true;
+            break;
+        }
+    }
+    if (!another_core) GTEST_SKIP() << "only one physical core visible";
+
+    int blocker_cpu = -1;
+    for (int sib : partial_core)
+        if (sib != partial_primary) { blocker_cpu = sib; break; }
+    ASSERT_GE(blocker_cpu, 0);
+
+    auto blocker_spec = noIrqSpec();
+    blocker_spec.requested_cpu = blocker_cpu;
+    auto blocker = iso.claim(blocker_spec);
+    ASSERT_TRUE(blocker.valid());
+
+    auto spec = noIrqSpec();
+    spec.isolate_siblings = true;
+    auto c = iso.claim(spec);
+    ASSERT_TRUE(c.valid());
+    EXPECT_NE(c.cpu, partial_primary)
+        << "sibling-aware auto-pick chose a physical core whose sibling was occupied";
+    for (int member : c.reserved_cpus) {
+        EXPECT_EQ(std::find(partial_core.begin(), partial_core.end(), member),
+                  partial_core.end())
+            << "sibling-aware auto-pick entered the partially occupied core";
+    }
+}
+
 TEST_F(CpuIsolationTest, ReleaseReturnsCpuToPool) {
     auto& iso = CpuIsolation::instance();
     if (iso.onlineCount() < 2) GTEST_SKIP();
 
-    auto c = iso.claim(CpuIsolation::Spec{});
+    auto c = iso.claim(noIrqSpec());
     ASSERT_TRUE(c.valid());
     const int before = iso.freeCount();
     iso.release(c.cpu);
@@ -103,15 +240,15 @@ TEST_F(CpuIsolationTest, ReleaseReturnsCpuToPool) {
 TEST_F(CpuIsolationTest, ReleaseAllClearsEverything) {
     auto& iso = CpuIsolation::instance();
     if (iso.onlineCount() < 3) GTEST_SKIP();
-    iso.claim(CpuIsolation::Spec{});
-    iso.claim(CpuIsolation::Spec{});
+    iso.claim(noIrqSpec());
+    iso.claim(noIrqSpec());
     iso.releaseAll();
     EXPECT_TRUE(iso.claimedCpus().empty());
 }
 
 TEST_F(CpuIsolationTest, OfflineCpuRequestDenied) {
     auto& iso = CpuIsolation::instance();
-    CpuIsolation::Spec spec;
+    auto spec = noIrqSpec();
     spec.requested_cpu = 250;   // almost certainly not online
     // If the box genuinely has 251+ CPUs, pick one past the max instead.
     if (spec.requested_cpu < iso.onlineCount()) spec.requested_cpu = 255;
@@ -163,4 +300,37 @@ TEST(RtMemoryTest, SchedDeadlineFallbackIsGraceful) {
     // is "returns false, caller falls back" — never crash.
     (void)setCurrentThreadDeadline(50'000, 100'000, 100'000);
     SUCCEED();
+}
+
+// ============================================================================
+// RT-throttle probe (sched_rt_runtime_us) — drives the SchedClass::Auto
+// resolution and the FIFO-on-shared-CPU warnings.
+// ============================================================================
+
+TEST(RtThrottleTest, ProbeMatchesKernelSysctl) {
+    const int64_t v = rtThrottleRuntimeUs();
+#ifdef __linux__
+    std::ifstream f("/proc/sys/kernel/sched_rt_runtime_us");
+    if (!f.is_open()) {
+        // No RT throttle knob (non-RT kernel config) — probe must say so.
+        EXPECT_EQ(v, -2);
+        GTEST_SKIP() << "no sched_rt_runtime_us sysctl";
+    }
+    long long kernel = 0;
+    f >> kernel;
+    EXPECT_EQ(v, kernel);
+#else
+    EXPECT_EQ(v, -2);    // unsupported platform sentinel
+#endif
+}
+
+TEST(RtThrottleTest, DisableFailsWithoutRoot) {
+#ifdef __linux__
+    if (geteuid() == 0) {
+        // As root the write would succeed — and flip a host-global kernel
+        // knob.  Never exercise the success path from a unit test.
+        GTEST_SKIP() << "running as root — would mutate host sysctl";
+    }
+#endif
+    EXPECT_FALSE(disableRtThrottle());
 }

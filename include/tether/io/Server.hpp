@@ -19,11 +19,13 @@
 #endif
 #include <cstdint>
 #include <cstddef>
+#include <string>
 #include <string_view>
 #include <vector>
 #include <memory>
 #include <mutex>
 #include <atomic>
+#include <functional>
 #include <thread>
 
 namespace tether { namespace io {
@@ -43,9 +45,15 @@ struct ServerConfig {
 #if TETHER_IO_STREAMING_ENABLED
     /**
      * Ring-buffered stream sources (producer-driven).  A configured stream
-     * whose entries are all covered by a source's schema drains that source
-     * instead of polling entry read functions.  Sources are owned by the
-     * caller and must outlive the Server.
+     * whose entries are all covered by a source's schema drains the first
+     * available compatible source instead of polling entry read functions.
+     * Busy compatible sources are skipped, so overlapping covering sources
+     * act as an interchangeable pool for concurrent sessions; register them
+     * only when either source is an acceptable producer for the shared
+     * entries.  ConfigureStream fails with ResourceBusy when every compatible
+     * covering source is owned by another session, and falls back to polling
+     * when no compatible source covers the configuration.  Sources are owned
+     * by the caller and must outlive the Server.
      */
     std::vector<IRingStreamSource*> ringSources;
 #endif
@@ -54,6 +62,26 @@ struct ServerConfig {
      * input streams resolve their session-local slots against this catalog.
      */
     const SchemaCatalog* schemaCatalog = nullptr;
+    /**
+     * Self-declared identification announced to clients in the ServerInfo
+     * push when ENCODING_FEATURE_IDENTIFICATION is negotiated (successor of
+     * the v5 FeatureExchange server_name/server_version/connection_type
+     * keys).  Informational only; empty strings mean "not configured".
+     */
+    std::string serverName;
+    std::string serverVersion;
+    std::string connectionType;  // e.g. "ethercat", "simulation", "sensor"
+
+    /**
+     * Optional per-session initializer invoked once on the accept thread
+     * right after a Session is constructed and before its run thread
+     * starts. Lets a server assign a transport-authenticated identity
+     * (or other session state) for transports that cannot carry
+     * credentials themselves — plain TCP/SLIP has no auth handshake, so
+     * a dedicated trusted listener (e.g. the PLC bridge) can opt in here.
+     * Must not block; runs synchronously in the accept loop.
+     */
+    std::function<void(Session&)> sessionInitFn;
 };
 
 /**

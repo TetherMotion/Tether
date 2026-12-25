@@ -5,6 +5,8 @@
 
 #include "profiles/cia402/MultiAxisPath.hpp"
 #include "tether/platform/EspCompat.hpp"
+#include <cstdint>
+#include <limits>
 #include <numeric>
 
 static const char* TAG = "MultiAxisPath";
@@ -777,26 +779,156 @@ void MultiSegmentPath::addSegment(std::shared_ptr<PathSegment> segment) {
 }
 
 void MultiSegmentPath::plan(double feedrate, const MotionLimits& limits) {
+    m_profiles.clear();
+
     if (m_segments.empty()) {
         m_totalDuration = 0.0;
         return;
     }
-    
-    double currentTime = 0.0;
-    
-    for (auto& seg : m_segments) {
-        seg.feedrate = feedrate;
-        seg.startTime = currentTime;
-        
-        double length = seg.segment->getLength();
-        double duration = length / feedrate;
-        
-        // TODO: Apply limits and blending
-        
-        seg.endTime = currentTime + duration;
-        currentTime = seg.endTime;
+
+    const size_t n = m_segments.size();
+
+    // Effective limits. MotionLimits fields are integer internal units;
+    // path lengths/velocities are doubles in the same unit space.
+    const double maxVelLim = limits.maxVelocity > 0
+        ? static_cast<double>(limits.maxVelocity) : 0.0;
+    double accel = static_cast<double>(limits.maxAcceleration);
+    double decel = static_cast<double>(limits.maxDeceleration);
+    if (accel <= 0.0) accel = decel;
+    if (decel <= 0.0) decel = accel;
+
+    const bool useProfiles = accel > 0.0 && decel > 0.0;
+
+    auto cruiseVel = [&](size_t i) -> double {
+        double v = feedrate;
+        if (maxVelLim > 0.0) v = std::min(v, maxVelLim);
+        return std::max(v, 1e-9);
+    };
+
+    std::vector<double> segLen(n);
+    for (size_t i = 0; i < n; ++i) {
+        segLen[i] = m_segments[i].segment->getLength();
+        m_segments[i].feedrate = cruiseVel(i);
     }
-    
+
+    if (!useProfiles) {
+        // No usable accel/decel limits: constant-velocity timing per segment.
+        double currentTime = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            m_segments[i].startTime = currentTime;
+            const double duration = segLen[i] / m_segments[i].feedrate;
+            m_segments[i].endTime = currentTime + duration;
+            currentTime = m_segments[i].endTime;
+        }
+        m_totalDuration = currentTime;
+        return;
+    }
+
+    // Junction (boundary) speeds v[0..n]; v[0] and v[n] are the path
+    // endpoints (always rest). Interior junctions are limited by the
+    // blend mode: None = full stop, otherwise corner speed from the
+    // centripetal constraint v^2 <= a_lat * r_blend.
+    std::vector<double> junctionVel(n + 1, 0.0);
+    const double aLat = std::min(accel, decel);
+
+    for (size_t j = 1; j < n; ++j) {
+        if (m_blendMode == BlendMode::None || m_blendTolerance <= 0.0) {
+            junctionVel[j] = 0.0;
+            continue;
+        }
+
+        // Unit tangents at the junction.
+        PathPoint pEnd = m_segments[j - 1].segment->evaluate(1.0);
+        PathPoint pStart = m_segments[j].segment->evaluate(0.0);
+        double t1[3] = {0, 0, 0}, t2[3] = {0, 0, 0};
+        double m1 = 0.0, m2 = 0.0;
+        const size_t na = std::min({pEnd.numAxes, pStart.numAxes, (size_t)3});
+        for (size_t a = 0; a < na; ++a) {
+            t1[a] = pEnd.velocity[a];
+            t2[a] = pStart.velocity[a];
+            m1 += t1[a] * t1[a];
+            m2 += t2[a] * t2[a];
+        }
+        m1 = std::sqrt(m1);
+        m2 = std::sqrt(m2);
+
+        const double cruiseCap = std::min(m_segments[j - 1].feedrate,
+                                          m_segments[j].feedrate);
+        if (m1 < 1e-9 || m2 < 1e-9) {
+            // Tangent unknown (e.g. spline segments carry no velocity
+            // field): assume a smooth junction.
+            junctionVel[j] = cruiseCap;
+            continue;
+        }
+        for (size_t a = 0; a < na; ++a) { t1[a] /= m1; t2[a] /= m2; }
+        double dot = 0.0;
+        for (size_t a = 0; a < na; ++a) dot += t1[a] * t2[a];
+        dot = std::clamp(dot, -1.0, 1.0);
+        const double turnAngle = std::acos(dot);  // [0, pi]
+
+        if (turnAngle < 1e-6) {
+            junctionVel[j] = cruiseCap;  // Tangent-continuous
+            continue;
+        }
+
+        // Blend radius. Corner mode interprets the tolerance as max path
+        // deviation: r = eps / (1 - cos(dTheta/2)). Arc/Spline modes use
+        // the tolerance directly as blend radius.
+        double radius;
+        if (m_blendMode == BlendMode::Corner) {
+            const double denom = 1.0 - std::cos(turnAngle * 0.5);
+            radius = denom > 1e-9
+                ? m_blendTolerance / denom
+                : std::numeric_limits<double>::max();
+        } else {
+            radius = m_blendTolerance;
+        }
+        // Never blend further than half of the shorter adjacent segment.
+        const double maxRadius = 0.5 * std::min(segLen[j - 1], segLen[j]);
+        radius = std::min(radius, maxRadius);
+        if (radius <= 0.0) {
+            junctionVel[j] = 0.0;
+            continue;
+        }
+
+        const double vCorner = std::sqrt(aLat * radius);
+        junctionVel[j] = std::min(cruiseCap, vCorner);
+    }
+
+    // One trapezoidal profile per segment over arc length [0, L].
+    // The profile's velocity cap is the effective cruise speed
+    // (feedrate clamped by maxVelocity), not the raw limit.
+    MotionLimits effLimits = limits;
+    effLimits.maxAcceleration = static_cast<uint32_t>(std::ceil(accel));
+    effLimits.maxDeceleration = static_cast<uint32_t>(std::ceil(decel));
+    const double cruiseCap = maxVelLim > 0.0
+        ? std::min(feedrate, maxVelLim) : feedrate;
+    effLimits.maxVelocity = static_cast<uint32_t>(std::min(
+        std::max(cruiseCap, 1e-9), static_cast<double>(UINT32_MAX)));
+
+    m_profiles.reserve(n);
+    double currentTime = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        m_segments[i].startTime = currentTime;
+
+        double duration = 0.0;
+        if (segLen[i] >= 1e-9) {
+            auto profile = std::make_unique<TrapezoidalProfile>();
+            profile->setLimits(effLimits);
+            // Clamp junction speeds to this segment's cruise velocity.
+            const double vIn = std::min(junctionVel[i], m_segments[i].feedrate);
+            const double vOut = std::min(junctionVel[i + 1], m_segments[i].feedrate);
+            duration = profile->plan(0.0, segLen[i], vIn, vOut);
+            if (duration <= 0.0) duration = segLen[i] / m_segments[i].feedrate;
+            m_profiles.push_back(std::move(profile));
+        } else {
+            m_profiles.push_back(nullptr);  // keep index alignment
+        }
+
+        m_segments[i].endTime = currentTime + duration;
+        currentTime = m_segments[i].endTime;
+    }
+
     m_totalDuration = currentTime;
 }
 
@@ -804,18 +936,35 @@ PathPoint MultiSegmentPath::sample(double time) const {
     if (m_segments.empty()) {
         return PathPoint{};
     }
-    
+
     // Find active segment
-    for (const auto& seg : m_segments) {
+    for (size_t i = 0; i < m_segments.size(); ++i) {
+        const auto& seg = m_segments[i];
         if (time >= seg.startTime && time <= seg.endTime) {
             double segTime = time - seg.startTime;
             double segDuration = seg.endTime - seg.startTime;
+
+            const double length = seg.segment->getLength();
+            if (i < m_profiles.size() && m_profiles[i] && length > 1e-9) {
+                // Profile-based: map time -> arc length -> parameter.
+                tether::common::MotionState ms = m_profiles[i]->evaluate(segTime);
+                double u = std::clamp(ms.position / length, 0.0, 1.0);
+                PathPoint pt = seg.segment->evaluate(u);
+                pt.pathVelocity = ms.velocity;
+                if (pt.numAxes > 0) {
+                    const size_t nAxes = std::min(pt.numAxes, pt.velocity.size());
+                    for (size_t a = 0; a < nAxes; ++a) {
+                        pt.velocity[a] *= ms.velocity;
+                    }
+                }
+                return pt;
+            }
+
             double u = (segDuration > 1e-9) ? segTime / segDuration : 0.0;
-            
             return seg.segment->evaluate(u);
         }
     }
-    
+
     // Past end - return last point
     return m_segments.back().segment->evaluate(1.0);
 }

@@ -10,119 +10,19 @@
 #include "tether/motion_planner/PathAdapter.hpp"
 #include "tether/motion_planner/MotionSegment.hpp"
 #include "tether/motion_planner/geometry/NurbsCurve.hpp"
+#include "ReNURBSTestHelpers.hpp"
 
 #include <cmath>
 #include <random>
 
 using namespace tether::motion::profile_renurbs;
 using namespace MotionPlanner;
+using namespace renurbs_test;
 using tether::motion::NurbsCurve;
 using tether::motion::RVec;
 using tether::motion::PiecewiseNurbsPath;
 
-namespace {
 
-/// Build a simple single-segment linear path adapter.
-PathAdapter<2, double> makeLinearPath2D(double length) {
-    RVec a{0.0, 0.0};
-    RVec b{length, 0.0};
-    auto line = NurbsCurve::fromLine(a, b);
-    PiecewiseNurbsPath path({line});
-    return PathAdapter<2, double>(std::move(path), {SourceReference{}});
-}
-
-/// Build a multi-segment path (two lines).
-PathAdapter<2, double> makeTwoSegmentPath2D(double len1, double len2) {
-    RVec a{0.0, 0.0};
-    RVec b{len1, 0.0};
-    RVec c{len1, len2};
-    auto line1 = NurbsCurve::fromLine(a, b);
-    auto line2 = NurbsCurve::fromLine(b, c);
-    PiecewiseNurbsPath path({line1, line2});
-    return PathAdapter<2, double>(std::move(path),
-        {SourceReference{}, SourceReference{}});
-}
-
-/// Build a trapezoidal velocity profile (accel, cruise, decel) over a path.
-SampledVelocityProfile makeTrapezoidalProfile(
-    double pathLength, double vMax, double aMax, std::size_t n = 100) {
-    SampledVelocityProfile profile;
-    double ds = pathLength / (n - 1);
-    double t = 0.0;
-    double v = 0.0;
-    // Accel distance: vMax^2 / (2*aMax)
-    double accelDist = (vMax * vMax) / (2.0 * aMax);
-    double decelDist = accelDist;
-    double cruiseDist = pathLength - 2 * accelDist;
-    if (cruiseDist < 0) {
-        // Triangle profile
-        accelDist = pathLength / 2;
-        decelDist = pathLength / 2;
-        cruiseDist = 0;
-    }
-    for (std::size_t i = 0; i < n; ++i) {
-        double s = i * ds;
-        VelocityProfilePoint pt;
-        pt.arcLength = s;
-        pt.velocityLimit = vMax;
-        pt.accelerationLimit = aMax;
-        if (s < accelDist) {
-            pt.velocity = std::sqrt(2 * aMax * s);
-            pt.acceleration = aMax;
-            pt.jerk = 0;
-        } else if (s < accelDist + cruiseDist) {
-            pt.velocity = vMax;
-            pt.acceleration = 0;
-            pt.jerk = 0;
-        } else {
-            double sDecel = s - accelDist - cruiseDist;
-            pt.velocity = std::sqrt(std::max(0.0, vMax * vMax - 2 * aMax * sDecel));
-            pt.acceleration = -aMax;
-            pt.jerk = 0;
-        }
-        if (i > 0) {
-            double prevV = profile.points().back().velocity;
-            double avgV = (prevV + pt.velocity) / 2;
-            if (avgV > 1e-12) t += ds / avgV;
-        }
-        pt.time = t;
-        profile.addPoint(pt);
-    }
-    return profile;
-}
-
-/// Build an S-curve-like profile (smooth jerk transitions).
-SampledVelocityProfile makeSCurveProfile(
-    double pathLength, double vMax, double aMax, double jMax,
-    std::size_t n = 100) {
-    SampledVelocityProfile profile;
-    double ds = pathLength / (n - 1);
-    double t = 0.0;
-    for (std::size_t i = 0; i < n; ++i) {
-        double s = i * ds;
-        double u = s / pathLength;
-        VelocityProfilePoint pt;
-        pt.arcLength = s;
-        pt.velocityLimit = vMax;
-        pt.accelerationLimit = aMax;
-        // Smooth bell-shaped velocity profile
-        pt.velocity = vMax * (1.0 - std::cos(M_PI * u)) / 2.0;
-        pt.acceleration = vMax * M_PI * M_PI / (2 * pathLength) *
-                          std::cos(M_PI * u);
-        pt.jerk = -vMax * M_PI * M_PI * M_PI / (2 * pathLength * pathLength) *
-                  std::sin(M_PI * u);
-        if (i > 0) {
-            double prevV = profile.points().back().velocity;
-            double avgV = (prevV + pt.velocity) / 2;
-            if (avgV > 1e-12) t += ds / avgV;
-        }
-        pt.time = t;
-        profile.addPoint(pt);
-    }
-    return profile;
-}
-
-} // anonymous namespace
 
 // ============================================================================
 // Basic construction
@@ -138,6 +38,7 @@ TEST(ReNURBSProfileBuilderTest, BuildsFromTrapezoidalProfile) {
     ReNURBSConfig cfg;
     cfg.enabled = true;
     cfg.certify = false; // disable for basic test
+    cfg.splitAtDiscontinuities = false; // trapezoidal a(s) jumps → E6 splits
     auto renurbs = buildReNURBSProfile(profile, path, limits, cfg);
 
     ASSERT_EQ(renurbs.perSegment.size(), 1u);
@@ -175,6 +76,7 @@ TEST(ReNURBSProfileBuilderTest, PerSegmentCountMatchesPathPieces) {
     ReNURBSConfig cfg;
     cfg.enabled = true;
     cfg.certify = false;
+    cfg.splitAtDiscontinuities = false; // keep the 1:1 path-piece mapping
     auto renurbs = buildReNURBSProfile(profile, path, limits, cfg);
     EXPECT_EQ(renurbs.perSegment.size(), 2u);
 }
@@ -260,18 +162,19 @@ TEST(ReNURBSProfileBuilderTest, VelocityNeverExceedsLimit) {
     cfg.safetyMarginVelocity = 0.01;
     auto renurbs = buildReNURBSProfile(profile, path, limits, cfg);
 
-    const auto& seg = renurbs.perSegment[0];
-    ASSERT_TRUE(seg.velocity.curve.has_value());
-    const auto& curve = *seg.velocity.curve;
-    double uMin = curve.knotMin();
-    double uMax = curve.knotMax();
+    for (const auto& seg : renurbs.perSegment) {
+        ASSERT_TRUE(seg.velocity.curve.has_value());
+        const auto& curve = *seg.velocity.curve;
+        double uMin = curve.knotMin();
+        double uMax = curve.knotMax();
 
-    for (int k = 0; k <= 500; ++k) {
-        double u = static_cast<double>(k) / 500.0;
-        double uu = uMin + u * (uMax - uMin);
-        double val = curve.evaluate(uu)[0];
-        EXPECT_LE(val, 50.0 - cfg.safetyMarginVelocity + 1e-6)
-            << "Velocity exceeds limit at u=" << u;
+        for (int k = 0; k <= 500; ++k) {
+            double u = static_cast<double>(k) / 500.0;
+            double uu = uMin + u * (uMax - uMin);
+            double val = curve.evaluate(uu)[0];
+            EXPECT_LE(val, 50.0 - cfg.safetyMarginVelocity + 1e-6)
+                << "Velocity exceeds limit at u=" << u;
+        }
     }
 }
 
@@ -285,17 +188,18 @@ TEST(ReNURBSProfileBuilderTest, VelocityNonNegative) {
     cfg.certify = false;
     auto renurbs = buildReNURBSProfile(profile, path, limits, cfg);
 
-    const auto& seg = renurbs.perSegment[0];
-    ASSERT_TRUE(seg.velocity.curve.has_value());
-    const auto& curve = *seg.velocity.curve;
-    double uMin = curve.knotMin();
-    double uMax = curve.knotMax();
+    for (const auto& seg : renurbs.perSegment) {
+        ASSERT_TRUE(seg.velocity.curve.has_value());
+        const auto& curve = *seg.velocity.curve;
+        double uMin = curve.knotMin();
+        double uMax = curve.knotMax();
 
-    for (int k = 0; k <= 500; ++k) {
-        double u = static_cast<double>(k) / 500.0;
-        double uu = uMin + u * (uMax - uMin);
-        double val = curve.evaluate(uu)[0];
-        EXPECT_GE(val, -1e-6) << "Velocity negative at u=" << u;
+        for (int k = 0; k <= 500; ++k) {
+            double u = static_cast<double>(k) / 500.0;
+            double uu = uMin + u * (uMax - uMin);
+            double val = curve.evaluate(uu)[0];
+            EXPECT_GE(val, -1e-6) << "Velocity negative at u=" << u;
+        }
     }
 }
 
@@ -350,13 +254,18 @@ TEST(ReNURBSProfileBuilderTest, ZeroVelocityStartEnd) {
     ReNURBSConfig cfg;
     cfg.enabled = true;
     cfg.certify = false;
+    cfg.splitAtDiscontinuities = false; // endpoint test, not E6
     auto renurbs = buildReNURBSProfile(profile, path, limits, cfg);
 
-    const auto& seg = renurbs.perSegment[0];
-    ASSERT_TRUE(seg.velocity.curve.has_value());
-    const auto& curve = *seg.velocity.curve;
-    double vStart = curve.evaluate(curve.knotMin())[0];
-    double vEnd = curve.evaluate(curve.knotMax())[0];
+    ASSERT_FALSE(renurbs.perSegment.empty());
+    const auto& firstSeg = renurbs.perSegment.front();
+    const auto& lastSeg = renurbs.perSegment.back();
+    ASSERT_TRUE(firstSeg.velocity.curve.has_value());
+    ASSERT_TRUE(lastSeg.velocity.curve.has_value());
+    const auto& firstCurve = *firstSeg.velocity.curve;
+    const auto& lastCurve = *lastSeg.velocity.curve;
+    double vStart = firstCurve.evaluate(firstCurve.knotMin())[0];
+    double vEnd = lastCurve.evaluate(lastCurve.knotMax())[0];
     EXPECT_NEAR(vStart, 0.0, 1e-6);
     EXPECT_NEAR(vEnd, 0.0, 1e-6);
 }
@@ -369,6 +278,7 @@ TEST(ReNURBSProfileBuilderTest, SourceRefPropagated) {
     ReNURBSConfig cfg;
     cfg.enabled = true;
     cfg.certify = false;
+    cfg.splitAtDiscontinuities = false; // keep the 1:1 path-piece mapping
     auto renurbs = buildReNURBSProfile(profile, path, limits, cfg);
     ASSERT_EQ(renurbs.perSegment.size(), 2u);
     // Source refs should match the path segments
@@ -409,7 +319,11 @@ TEST(ReNURBSProfileBuilderTest, TimeCurveMonotonic) {
 
 TEST(ReNURBSProfileBuilderTest, CertificationPassesForCompliantProfile) {
     auto path = makeLinearPath2D(100.0);
-    auto profile = makeTrapezoidalProfile(100.0, 50.0, 500.0, 100);
+    // Cosine-bell profile: smooth enough for the spline fit to
+    // interpolate within epsilon. (The trapezoidal profile's sqrt()
+    // endpoint tangent is beyond spline reach — the interpolation
+    // certificate correctly reports it non-compliant.)
+    auto profile = makeSimpleProfile(100.0, 50.0, 50);
     KinematicLimits<2, double> limits;
     limits.path.maxPathVelocity = 50.0;
     limits.path.maxPathAcceleration = 500.0;
@@ -418,6 +332,7 @@ TEST(ReNURBSProfileBuilderTest, CertificationPassesForCompliantProfile) {
     cfg.enabled = true;
     cfg.certify = true;
     cfg.certifyThrowOnFailure = false;
+    cfg.splitAtDiscontinuities = false; // keep the single-piece fit
     auto renurbs = buildReNURBSProfile(profile, path, limits, cfg);
 
     ASSERT_TRUE(renurbs.certificate.has_value());

@@ -218,10 +218,10 @@ inline bool configureEsc211PdoAssignment(EtherCAT::Slave& s,
     // SAFE_DO 0x7020, 2 x UDINT = 8 bytes).  Written explicitly — the
     // device's EEPROM copy can be stale after a firmware/ESI update.
     {
-        auto err = s.configureCustomRxPDO(0x1601, {
-            {&Reg::FSOETx::OutputCounter, 4},
-            {&Reg::FSOETx::SAFE_DO,       4},
-        });
+        auto err = s.configureCustomPDO(EtherCAT::PDO::CustomMapping::rx(0x1601, {
+            Reg::FSOETx::OutputCounter,
+            Reg::FSOETx::SAFE_DO,
+        }));
         if (err != EtherCAT::SlaveError::Ok) {
             TETHER_LOGE(tag, "Custom RxPDO 0x1601 config failed: {}",
                         EtherCAT::slaveErrorToString(err));
@@ -242,17 +242,14 @@ inline bool configureEsc211PdoAssignment(EtherCAT::Slave& s,
         if (k < resp_pdu_lens.size() && resp_pdu_lens[k] >= 3) {
             nsegs = std::min<size_t>((resp_pdu_lens[k] - 3) / 4, 8);
         }
-        std::vector<EtherCAT::CustomPDOMappingEntry> entries;
-        entries.reserve(2 + 2 * nsegs);
-        entries.emplace_back(&ce[kFsoeChannelEntryCmd], 1);
+        auto mapping = EtherCAT::PDO::CustomMapping::rx(idx);
+        mapping.add(ce[kFsoeChannelEntryCmd]);
         for (size_t i = 0; i < nsegs; ++i) {
-            entries.emplace_back(&ce[kFsoeChannelEntryDataBase + i], 2);
-            entries.emplace_back(&ce[kFsoeChannelEntryCrcBase + i], 2);
+            mapping.add(ce[kFsoeChannelEntryDataBase + i]);
+            mapping.add(ce[kFsoeChannelEntryCrcBase + i]);
         }
-        entries.emplace_back(&ce[kFsoeChannelEntryConnId], 2);
-        auto err = s.configureCustomTxPDO(
-            idx, std::span<const EtherCAT::CustomPDOMappingEntry>(entries),
-            EtherCAT::PDO::PDODirection::RxPDO);
+        mapping.add(ce[kFsoeChannelEntryConnId]);
+        auto err = s.configureCustomPDO(mapping);
         if (err != EtherCAT::SlaveError::Ok) {
             TETHER_LOGW(tag, "RxPDO 0x{:04X} (FSoE{}) config failed: {} — skipped",
                         idx, k, EtherCAT::slaveErrorToString(err));
@@ -263,16 +260,25 @@ inline bool configureEsc211PdoAssignment(EtherCAT::Slave& s,
 
     if (flat_fsoe_maps) {
         // 0x1A00: 16 x 31-byte FSoE SafetyPDU sections (0x7000:01..10).
-        auto err = s.configureCustomTxPDO(0x1A00, {
-            {&Reg::FSOETx::FSOETxPDU_1,  31}, {&Reg::FSOETx::FSOETxPDU_2,  31},
-            {&Reg::FSOETx::FSOETxPDU_3,  31}, {&Reg::FSOETx::FSOETxPDU_4,  31},
-            {&Reg::FSOETx::FSOETxPDU_5,  31}, {&Reg::FSOETx::FSOETxPDU_6,  31},
-            {&Reg::FSOETx::FSOETxPDU_7,  31}, {&Reg::FSOETx::FSOETxPDU_8,  31},
-            {&Reg::FSOETx::FSOETxPDU_9,  31}, {&Reg::FSOETx::FSOETxPDU_10, 31},
-            {&Reg::FSOETx::FSOETxPDU_11, 31}, {&Reg::FSOETx::FSOETxPDU_12, 31},
-            {&Reg::FSOETx::FSOETxPDU_13, 31}, {&Reg::FSOETx::FSOETxPDU_14, 31},
-            {&Reg::FSOETx::FSOETxPDU_15, 31}, {&Reg::FSOETx::FSOETxPDU_16, 31},
-        });
+        namespace Pdo = EtherCAT::PDO;
+        auto err = s.configureCustomPDO(Pdo::CustomMapping::tx(0x1A00, {
+            Pdo::MappingEntry::withByteLength(Reg::FSOETx::FSOETxPDU_1,  31),
+            Pdo::MappingEntry::withByteLength(Reg::FSOETx::FSOETxPDU_2,  31),
+            Pdo::MappingEntry::withByteLength(Reg::FSOETx::FSOETxPDU_3,  31),
+            Pdo::MappingEntry::withByteLength(Reg::FSOETx::FSOETxPDU_4,  31),
+            Pdo::MappingEntry::withByteLength(Reg::FSOETx::FSOETxPDU_5,  31),
+            Pdo::MappingEntry::withByteLength(Reg::FSOETx::FSOETxPDU_6,  31),
+            Pdo::MappingEntry::withByteLength(Reg::FSOETx::FSOETxPDU_7,  31),
+            Pdo::MappingEntry::withByteLength(Reg::FSOETx::FSOETxPDU_8,  31),
+            Pdo::MappingEntry::withByteLength(Reg::FSOETx::FSOETxPDU_9,  31),
+            Pdo::MappingEntry::withByteLength(Reg::FSOETx::FSOETxPDU_10, 31),
+            Pdo::MappingEntry::withByteLength(Reg::FSOETx::FSOETxPDU_11, 31),
+            Pdo::MappingEntry::withByteLength(Reg::FSOETx::FSOETxPDU_12, 31),
+            Pdo::MappingEntry::withByteLength(Reg::FSOETx::FSOETxPDU_13, 31),
+            Pdo::MappingEntry::withByteLength(Reg::FSOETx::FSOETxPDU_14, 31),
+            Pdo::MappingEntry::withByteLength(Reg::FSOETx::FSOETxPDU_15, 31),
+            Pdo::MappingEntry::withByteLength(Reg::FSOETx::FSOETxPDU_16, 31),
+        }));
         if (err != EtherCAT::SlaveError::Ok) {
             TETHER_LOGE(tag, "Custom TxPDO 0x1A00 config failed: {}",
                         EtherCAT::slaveErrorToString(err));
@@ -285,15 +291,15 @@ inline bool configureEsc211PdoAssignment(EtherCAT::Slave& s,
     // 0x6051, DO_Command 0x6052 (7 x UDINT = 28 bytes).  Written
     // explicitly — the EEPROM copy may be a stale single-entry mapping.
     {
-        auto err = s.configureCustomTxPDO(0x1A01, {
-            {&Reg::FSOERx::InputCounter,   4},
-            {&Reg::FSOERx::SAFE_DI,        4},
-            {&Reg::FSOERx::PowerStatus,    4},
-            {&Reg::FSOERx::DOMonitor,      4},
-            {&Reg::FSOERx::DOValueActual,  4},
-            {&Reg::FSOERx::DIValue,        4},
-            {&Reg::FSOERx::DOCommand,      4},
-        });
+        auto err = s.configureCustomPDO(EtherCAT::PDO::CustomMapping::tx(0x1A01, {
+            Reg::FSOERx::InputCounter,
+            Reg::FSOERx::SAFE_DI,
+            Reg::FSOERx::PowerStatus,
+            Reg::FSOERx::DOMonitor,
+            Reg::FSOERx::DOValueActual,
+            Reg::FSOERx::DIValue,
+            Reg::FSOERx::DOCommand,
+        }));
         if (err != EtherCAT::SlaveError::Ok) {
             TETHER_LOGE(tag, "Custom TxPDO 0x1A01 config failed: {}",
                         EtherCAT::slaveErrorToString(err));
@@ -308,13 +314,11 @@ inline bool configureEsc211PdoAssignment(EtherCAT::Slave& s,
     // and is deliberately not configured.  Optional: a device that does not
     // declare the PDO rejects the write.
     {
-        std::vector<EtherCAT::CustomPDOMappingEntry> entries;
-        entries.reserve(kRsapInfoEntries.size());
-        for (const auto& e : kRsapInfoEntries) {
-            entries.emplace_back(&e, 4);
+        auto mapping = EtherCAT::PDO::CustomMapping::tx(0x1A02);
+        for (const auto& entry : kRsapInfoEntries) {
+            mapping.add(entry);
         }
-        auto err = s.configureCustomTxPDO(0x1A02, entries,
-                                          EtherCAT::PDO::PDODirection::TxPDO);
+        auto err = s.configureCustomPDO(mapping);
         if (err != EtherCAT::SlaveError::Ok) {
             TETHER_LOGW(tag, "TxPDO 0x1A02 (RSAP-Info) config failed: {} — skipped",
                         EtherCAT::slaveErrorToString(err));
@@ -325,10 +329,11 @@ inline bool configureEsc211PdoAssignment(EtherCAT::Slave& s,
     // 31 B) + 0x7000:2 (96b = 12 B) = 43 B per ESI v0.9.  Optional.
     for (size_t k = 0; k < fsoe_channels; ++k) {
         const auto idx = static_cast<uint16_t>(0x1A10 + k);
-        auto err = s.configureCustomTxPDO(idx, {
-            {&Reg::FSOETx::FSOETxPDU_1, 31},
-            {&Reg::FSOETx::FSOETxPDU_2, 12},
-        });
+        namespace Pdo = EtherCAT::PDO;
+        auto err = s.configureCustomPDO(Pdo::CustomMapping::tx(idx, {
+            Pdo::MappingEntry::withByteLength(Reg::FSOETx::FSOETxPDU_1, 31),
+            Pdo::MappingEntry::withByteLength(Reg::FSOETx::FSOETxPDU_2, 12),
+        }));
         if (err != EtherCAT::SlaveError::Ok) {
             TETHER_LOGW(tag, "TxPDO 0x{:04X} (FSoE{}) config failed: {} — skipped",
                         idx, k, EtherCAT::slaveErrorToString(err));

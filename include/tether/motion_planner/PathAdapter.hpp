@@ -300,6 +300,24 @@ public:
         return evaluateFullAtArcLength(s).position;
     }
 
+    /**
+     * Position-only evaluation at arc length. Uses order-0 geometry
+     * (no tangent/curvature), which never throws on degenerate
+     * junctions — unlike evaluateAtArcLength, which evaluates order 2
+     * and can raise domain_error where |C'| ~ 0.
+     */
+    Point evaluatePositionOnlyAtArcLength(T s) const {
+        if (!path_ || path_->numPieces() == 0)
+            return Point{};
+        const T total = totalLength();
+        if (s < T(0))
+            s = T(0);
+        if (s > total)
+            s = total;
+        return toVec<Dim, T>(
+            path_->evaluatePosition(static_cast<double>(s)));
+    }
+
     SourceReference sourceRefAtArcLength(T s) const {
         return evaluateFullAtArcLength(s).sourceRef;
     }
@@ -407,37 +425,45 @@ public:
         cornerVelocities_.assign(N + 1,
                                  std::numeric_limits<double>::infinity());
 
-        // Compute tangent for each segment from NURBS control points.
-        // For degree-1 (polyline): tangent = (endPoint - startPoint) / len.
-        // For arcs: tangent = derivative at midpoint, normalized.
-        std::vector<tether::motion::RVec> tangents(N);
+        // Compute start/end tangents for each segment. The junction
+        // angle that matters is the tangent discontinuity AT the
+        // junction — for curved pieces the midpoint tangent can both
+        // hide a real corner (e.g. a rapid entering a semicircle
+        // measures ~0 deg against the arc's mid-tangent while the true
+        // entry is 90 deg) and invent one on a tangent-continuous
+        // blend. For degree-1 (polyline) pieces start/end tangents
+        // are the first/last chord directions; for arcs, derivatives
+        // at the knot ends.
+        std::vector<tether::motion::RVec> tStart(N), tEnd(N);
         for (size_t i = 0; i < N; ++i) {
             const auto& piece = path_->piece(i);
+            const auto fallback = [&]() {
+                tether::motion::RVec t =
+                    tether::motion::RVec::zero(piece.dim());
+                t[0] = 1.0;
+                return t;
+            };
             if (piece.isPolyline() && piece.numControlPoints() >= 2) {
                 const auto& cps = piece.controlPoints();
-                tether::motion::RVec diff = cps.back() - cps.front();
-                double len = diff.norm();
-                if (len > 1e-12) {
-                    tangents[i] = diff / len;
-                } else {
-                    tangents[i] = tether::motion::RVec::zero(piece.dim());
-                    tangents[i][0] = 1.0; // fallback
-                }
+                tether::motion::RVec dIn = cps[1] - cps.front();
+                tether::motion::RVec dOut =
+                    cps.back() - cps[cps.size() - 2];
+                tStart[i] = dIn.norm() > 1e-12
+                    ? dIn.normalized() : fallback();
+                tEnd[i] = dOut.norm() > 1e-12
+                    ? dOut.normalized() : fallback();
             } else {
-                // Arc or higher-degree: evaluate tangent at midpoint.
                 try {
-                    double uMid = 0.5 * (piece.knotMin() + piece.knotMax());
-                    tether::motion::RVec d = piece.derivative(uMid, 1);
-                    double len = d.norm();
-                    if (len > 1e-12) {
-                        tangents[i] = d / len;
-                    } else {
-                        tangents[i] = tether::motion::RVec::zero(piece.dim());
-                        tangents[i][0] = 1.0;
-                    }
+                    tether::motion::RVec dIn =
+                        piece.derivative(piece.knotMin(), 1);
+                    tether::motion::RVec dOut =
+                        piece.derivative(piece.knotMax(), 1);
+                    tStart[i] = dIn.norm() > 1e-12
+                        ? dIn.normalized() : fallback();
+                    tEnd[i] = dOut.norm() > 1e-12
+                        ? dOut.normalized() : fallback();
                 } catch (...) {
-                    tangents[i] = tether::motion::RVec::zero(piece.dim());
-                    tangents[i][0] = 1.0;
+                    tStart[i] = tEnd[i] = fallback();
                 }
             }
         }
@@ -449,7 +475,7 @@ public:
         // Compute corner velocity at each interior junction.
         const double kMinSinHalfTheta = 1e-12;
         for (size_t i = 0; i + 1 < N; ++i) {
-            double dot = tangents[i].dot(tangents[i + 1]);
+            double dot = tEnd[i].dot(tStart[i + 1]);
             // Clamp dot product to [-1, 1] for numerical safety.
             dot = std::clamp(dot, -1.0, 1.0);
             // sin(theta/2) = sqrt((1 - cos(theta)) / 2) = sqrt((1 - dot) / 2)
@@ -808,8 +834,16 @@ public:
         }
 
         // Step 1: Convert segments to NURBS curves.
+        // `curveFeeds` stays parallel to `curves`: the producing
+        // segment's feedrate (mm/s; <= 0 means "no per-segment cap").
+        // `dwells` records (cornerIndex, duration) for G4 segments —
+        // cornerIndex is the index of the preceding curve (-1 when the
+        // dwell precedes all motion) so its arc-length position can be
+        // resolved after blending.
         std::vector<tether::motion::NurbsCurve> curves;
         std::vector<SourceReference> sourceRefs;
+        std::vector<double> curveFeeds;
+        std::vector<std::pair<int, double>> dwells;
         try {
             for (size_t i = 0; i < segments.size(); ++i) {
                 const auto& seg = segments.at(i);
@@ -817,8 +851,15 @@ public:
                 if (curve) {
                     curves.push_back(std::move(*curve));
                     sourceRefs.push_back(seg.sourceRef);
+                    curveFeeds.push_back(seg.feedrate);
+                } else if (seg.type ==
+                           MotionPlanner::MotionSegmentType::Dwell) {
+                    // No geometry, but keep the dwell: the planner must
+                    // still stop and wait dwellTime seconds here.
+                    dwells.emplace_back(
+                        static_cast<int>(curves.size()) - 1,
+                        seg.dwellTime);
                 }
-                // Dwell segments are skipped (no geometry).
             }
         } catch (const std::exception& e) {
             return {false, {}, std::string("SegmentConverter: ") + e.what()};
@@ -839,7 +880,8 @@ public:
         //
         // Fix: embed each curve into the full Dim-dimensional axis space,
         // placing the active-axis components at their correct positions
-        // and filling the inactive axes with zeros.
+        // and filling the inactive axes with the constant start-position
+        // value.
         // NOTE: this embedding is required for single-piece paths too, not
         // just multi-segment ones. Without it, a move with a stationary
         // intermediate axis (e.g. an XYE print move with constant Z)
@@ -862,10 +904,22 @@ public:
         }
 
         if (curves.size() < 2) {
-            // Single piece — no blending needed.
+            // Single piece — no blending needed. Per-segment feed and
+            // dwell positions still apply (dwell corner -1 -> s=0,
+            // corner >= 0 -> s=L).
             tether::motion::PiecewiseNurbsPath path(std::move(curves));
-            return {true, PathAdapter<Dim, T>(std::move(path),
-                                               std::move(sourceRefs)), ""};
+            PathAdapter<Dim, T> adapter(std::move(path),
+                                        std::move(sourceRefs));
+            adapter.setSegmentVelocityLimits(curveFeeds);
+            if (!dwells.empty()) {
+                std::vector<std::pair<double, double>> pts;
+                const double L = static_cast<double>(adapter.totalLength());
+                for (const auto& [corner, dur] : dwells) {
+                    pts.emplace_back(corner < 0 ? 0.0 : L, dur);
+                }
+                adapter.setDwellPoints(pts);
+            }
+            return {true, std::move(adapter), ""};
         }
 
         // Step 2: Build a PiecewiseNurbsPath and blend.
@@ -886,7 +940,21 @@ public:
         // Trimmed original pieces keep their original source ref.
         // Blend curves get a synthetic source ref combining the two
         // adjacent segments.
+        // `blendedFeeds` maps per-piece velocity limits the same way:
+        // trimmed pieces keep their segment's feed, blend pieces get
+        // the tighter of the two neighbors' feeds.
+        // `junctionPieceIdx[c]` records, for original corner c, the
+        // index in the blended piece sequence of the piece that starts
+        // right after the junction (the blend curve when the corner is
+        // blended, otherwise the next trimmed piece) — used to place
+        // dwell points at their junction arc length.
         std::vector<SourceReference> blendedRefs;
+        std::vector<double> blendedFeeds;
+        std::vector<size_t> junctionPieceIdx(
+            curves.size(), std::numeric_limits<size_t>::max());
+        const auto feedOf = [&](size_t i) {
+            return (i < curveFeeds.size()) ? curveFeeds[i] : 0.0;
+        };
         size_t origIdx = 0;
         for (const auto& entry : blended.audit) {
             // The original piece `entry.cornerIndex` is trimmed.
@@ -896,6 +964,9 @@ public:
             } else {
                 blendedRefs.push_back(SourceReference::synthetic("trimmed"));
             }
+            blendedFeeds.push_back(feedOf(entry.cornerIndex));
+            // The piece that follows is where the junction sits.
+            junctionPieceIdx[entry.cornerIndex] = blendedRefs.size();
             // If the corner was blended, the blend curve gets a
             // combined source ref.
             if (entry.geometry.outcome ==
@@ -909,6 +980,15 @@ public:
                 }
                 blendedRefs.push_back(
                     SourceReference::multiple(refs));
+                // Blend limit: the tighter of the two neighbors (a
+                // non-positive feed means "uncapped" here).
+                const double fL = feedOf(entry.cornerIndex);
+                const double fR = feedOf(entry.cornerIndex + 1);
+                const double effL = (fL > 0.0) ? fL
+                    : std::numeric_limits<double>::infinity();
+                const double effR = (fR > 0.0) ? fR
+                    : std::numeric_limits<double>::infinity();
+                blendedFeeds.push_back(std::min(effL, effR));
             }
         }
         // Last original piece (if not consumed).
@@ -917,6 +997,9 @@ public:
             if (lastIdx < sourceRefs.size()) {
                 blendedRefs.push_back(sourceRefs[lastIdx]);
             }
+            if (lastIdx < curves.size()) {
+                blendedFeeds.push_back(feedOf(lastIdx));
+            }
         }
 
         // Fallback: if the source ref mapping didn't produce enough
@@ -924,6 +1007,9 @@ public:
         while (blendedRefs.size() < blended.pieces.size()) {
             blendedRefs.push_back(
                 SourceReference::synthetic("blend"));
+        }
+        while (blendedFeeds.size() < blended.pieces.size()) {
+            blendedFeeds.push_back(0.0);  // uncapped
         }
 
         // Ensure the PHData sidecar matches the piece count.
@@ -934,9 +1020,39 @@ public:
         tether::motion::PiecewiseNurbsPath blendedPath(
             std::move(blended.pieces));
 
-        return {true, PathAdapter<Dim, T>(std::move(blendedPath),
-                                           std::move(blendedRefs),
-                                           std::move(blended.phData)), ""};
+        PathAdapter<Dim, T> adapter(std::move(blendedPath),
+                                    std::move(blendedRefs),
+                                    std::move(blended.phData));
+        adapter.setSegmentVelocityLimits(blendedFeeds);
+
+        // Resolve each recorded dwell to the arc length of its
+        // junction: corner -1 sits at s=0, a corner past the last
+        // piece at s=L, otherwise at the start of the piece that
+        // junctionPieceIdx points at (the blend curve for blended
+        // corners, the next trimmed piece for exact-stop ones).
+        if (!dwells.empty()) {
+            std::vector<std::pair<double, double>> pts;
+            const auto& segs = adapter.segments();
+            const double L = static_cast<double>(adapter.totalLength());
+            for (const auto& [corner, dur] : dwells) {
+                double s;
+                if (corner < 0) {
+                    s = 0.0;
+                } else if (static_cast<size_t>(corner) >=
+                           junctionPieceIdx.size() ||
+                           junctionPieceIdx[corner] >= segs.size()) {
+                    s = L;
+                } else {
+                    s = static_cast<double>(
+                        segs[junctionPieceIdx[corner]]
+                            .cumulativeArcLength);
+                }
+                pts.emplace_back(s, dur);
+            }
+            adapter.setDwellPoints(pts);
+        }
+
+        return {true, std::move(adapter), ""};
     }
 };
 

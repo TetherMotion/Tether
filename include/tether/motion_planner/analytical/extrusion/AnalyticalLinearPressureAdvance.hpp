@@ -24,7 +24,9 @@
  *
  *   δe(t) = PressureAdvance · v_e_smooth(t)
  *
- * where v_e_smooth(t) = (1/T_s) ∫_{t-T_s/2}^{t+T_s/2} v_e(τ) dτ
+ * where v_e_smooth(t) = ∫ v_e(x)·(hst − |t−x|) dx / hst² over the
+ * window [t−hst, t+hst], hst = T_s/2 — the upstream Klipper triangular
+ * smoothing kernel (see AnalyticalExtrusionTypes.hpp).
  *
  * @see docs/extrusion/AnalyticalExtrusionCompensation.md §1
  * @see AnalyticalExtrusionTypes.hpp for the ExtrusionTrajectory.
@@ -93,8 +95,8 @@ public:
      *
      * This is the pressure-advance offset added to the raw extruder
      * position at time t: `δe = pressureAdvance · v_e(t)`, where v_e is
-     * the raw WSS extruder velocity or its centered moving average when
-     * `smoothTime > 0`. Returns 0 when `pressureAdvance <= 0`, and the
+     * the raw WSS extruder velocity or its triangular-kernel smoothing
+     * when `smoothTime > 0`. Returns 0 when `pressureAdvance <= 0`, and the
      * result is symmetrically clamped to `maxCompensation` when that is
      * positive.
      *

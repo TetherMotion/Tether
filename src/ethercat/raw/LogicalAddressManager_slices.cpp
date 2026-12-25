@@ -238,6 +238,7 @@ void LogicalAddressManager::emitSlices(const PDO::PDOMapping& mapping,
                                        uint32_t rx_timeout_ns)
 {
     if (slices_.empty()) return;
+    if (transport_.wireTxPaused()) return;   // link-down pause: emit nothing
     if (slice_epoch_ != mapping.epoch()) replanSlices(mapping);
     const bool img_active = image && image->configured() &&
                             image->mode() != ImageMode::Buffered;

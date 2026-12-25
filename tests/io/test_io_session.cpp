@@ -29,13 +29,29 @@ public:
         return true;
     }
 
-    size_t receive(uint8_t* buf, size_t maxLen, uint32_t /*timeoutMs*/) override {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (rxData_.empty()) return 0;
-        size_t n = std::min(maxLen, rxData_.size());
-        std::memcpy(buf, rxData_.data(), n);
-        rxData_.erase(rxData_.begin(), rxData_.begin() + n);
-        return n;
+    size_t receive(uint8_t* buf, size_t maxLen, uint32_t timeoutMs) override {
+        // Honor timeoutMs like a real transport: returning instantly on
+        // empty rxData_ makes Session::run() busy-spin at 100% CPU for the
+        // whole test — under parallel sanitizer ctest runs that starvation
+        // is what flakes session tests into timeouts.
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::milliseconds(timeoutMs);
+        for (;;) {
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (!rxData_.empty()) {
+                    size_t n = std::min(maxLen, rxData_.size());
+                    std::memcpy(buf, rxData_.data(), n);
+                    rxData_.erase(rxData_.begin(), rxData_.begin() + n);
+                    return n;
+                }
+            }
+            if (timeoutMs == 0 || !connected_.load(std::memory_order_relaxed) ||
+                std::chrono::steady_clock::now() >= deadline) {
+                return 0;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
     }
 
     void close() override { connected_.store(false, std::memory_order_relaxed); }
@@ -80,6 +96,13 @@ public:
         if (wrote == SLIPStream::DECODE_ERROR) return {};
         decoded.resize(wrote);
         return decoded;
+    }
+
+    /// Number of complete SLIP frames (0xC0-terminated) in txData.
+    size_t txFrameCount() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return static_cast<size_t>(
+            std::count(txData_.begin(), txData_.end(), uint8_t{0xC0}));
     }
 
     std::atomic<bool> connected_{true};
@@ -154,10 +177,18 @@ protected:
             nullptr, nullptr, encodedFactory, nullptr, Framing::Slip, nullptr,
                 schemaCatalog);
 
-        // Run in a thread, let it process the message, then stop
+        // Run in a thread and wait until the expected frames have actually
+        // been emitted — a fixed sleep races the session thread startup
+        // under load and drops responses (flaky tests).
         std::thread t([&session]() { session.run(); });
 
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        const size_t expectedFrames = bootstrap ? 2 : 1;
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::seconds(2);
+        while (tp->txFrameCount() < expectedFrames &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
         session.requestStop();
         t.join();
 
@@ -355,6 +386,77 @@ TEST_F(SessionTest, SchemaRequestReturnsCatalogDefinition) {
     EXPECT_EQ(definition.epoch, catalog.epoch());
     EXPECT_EQ(definition.node.key, node.key);
     EXPECT_EQ(computeSchemaDigest(definition.node), ref.digest);
+}
+
+TEST_F(SessionTest, DescriptorsResolveRenumberedSchemaSlots) {
+    // Slots are dense indices into the catalog's key-sorted vector, so a
+    // re-install with additional keys renumbers existing entries.  A signal
+    // registered with the pre-merge slot must report the *current* slot in
+    // its descriptor, not the captured one.
+    SchemaNode nodeZ;
+    nodeZ.key[0] = 200;
+    nodeZ.kind = SchemaKind::Bytes;
+    nodeZ.maxBytes = 64;
+    SchemaNode nodeA;
+    nodeA.key[0] = 1;
+    nodeA.kind = SchemaKind::Bytes;
+    nodeA.maxBytes = 64;
+
+    // Model the post-merge state directly: install the merged catalog once
+    // (epoch 1 matches the bootstrap commit, so no schema bootstrap frames
+    // interleave).  nodeA sorts before nodeZ, so nodeZ sits at slot 1.
+    SchemaCatalog catalog;
+    SchemaRef refZ{nodeZ.key, computeSchemaDigest(nodeZ)};
+    SchemaRef refA{nodeA.key, computeSchemaDigest(nodeA)};
+    SchemaGraph merged{{nodeA, nodeZ}};
+    ASSERT_TRUE(catalog.install(merged, {{refA, nodeA.revision},
+                                         {refZ, nodeZ.revision}}));
+    ASSERT_EQ(*catalog.slotForKey(nodeZ.key), 1U);
+
+    // Signal registered as if against the pre-merge catalog: captured the
+    // stale slot 0 that nodeZ occupied before nodeA merged in.
+    uint8_t blob[8] = {};
+    SignalEntry sig;
+    sig.id = 77;
+    sig.name = "schema_bound";
+    sig.valueType = ValueType::Struct;
+    sig.maxValueSize = 64;
+    sig.readFn = [&blob](void* d) { std::memcpy(d, blob, sizeof(blob)); };
+    sig.schema = refZ;
+    sig.schemaSlot = 0;  // stale pre-merge capture
+    registry_.addSignal(std::move(sig));
+
+    uint8_t msg[9];
+    BufWriter w(msg, sizeof(msg));
+    w.putU8(static_cast<uint8_t>(MessageType::ListSignalsReq));
+    w.putU32(0);
+    w.putU32(100);
+    auto resp = sendAndReceive(msg, w.pos, true, &catalog);
+    ASSERT_GE(resp.size(), 13U);
+
+    BufReader r(resp.data(), resp.size());
+    EXPECT_EQ(r.getU8(), static_cast<uint8_t>(MessageType::ListSignalsResp));
+    r.getU32(); // total
+    r.getU32(); // offset
+    uint32_t count = r.getU32();
+    r.getU64(); // epoch
+    // Find the schema-bound entry among the fixture entries and check the
+    // reported slot.  Legacy layout per entry:
+    // id U64, schemaSlot U32, flags U32, name s16, description s16, group s16.
+    bool found = false;
+    for (uint32_t i = 0; i < count && r.ok(); ++i) {
+        uint64_t id = r.getU64();
+        uint32_t slot = r.getU32();
+        r.getU32();
+        // str16 fields: u16 length prefix + raw bytes (name, description,
+        // group) — skip them, the slot is what matters here.
+        for (int s = 0; s < 3; ++s) r.skip(r.getU16());
+        if (id == 77) {
+            found = true;
+            EXPECT_EQ(slot, 1U) << "descriptor must resolve the post-merge slot";
+        }
+    }
+    EXPECT_TRUE(found);
 }
 
 // ---------------------------------------------------------------------------

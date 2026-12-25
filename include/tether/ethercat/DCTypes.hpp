@@ -12,6 +12,7 @@
 
 #include <cstdint>
 #include <cstddef>
+#include <map>
 #include <vector>
 #include "tether/ethercat/EtherCATConfig.hpp"
 
@@ -97,6 +98,10 @@ struct DCConfig {
      * Empty by default (all slaves enabled).
      */
     std::vector<uint16_t> sync_disabled_slaves;
+    /// Per-slave SYNC0 cycle time overrides (nanoseconds); slaves not
+    /// listed use sync0_cycle_time_ns.
+    std::map<uint16_t, uint32_t> sync0_cycle_time_ns_overrides;
+
     /**
      * CPU affinity for the internal realtime loop's threads
      * (-1 = unpinned).  Typically filled from a
@@ -114,7 +119,8 @@ struct DCConfig {
             .sync0_shift_ns = 0,
             .enable_sync0 = true,
             .enable_sync1 = false,
-            .sync_disabled_slaves = {}
+            .sync_disabled_slaves = {},
+            .sync0_cycle_time_ns_overrides = {}
         };
     }
 };

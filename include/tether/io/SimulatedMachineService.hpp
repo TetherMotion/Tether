@@ -17,11 +17,13 @@
 #include "tether/io/SimulatedCiA402Fleet.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <optional>
 #include <map>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -342,19 +344,125 @@ public:
                 result.message = "Configuration rolled back";
                 return result;
             case Action::GroupMove:
+                return groupMove(request, operations, operationId, params);
             case Action::CancelOperation:
-                operations.finish(operationId, OperationState::Failed,
-                                  "Action is not implemented by the simulated dispatcher");
-                result.accepted = true;
-                result.message = "Unsupported simulated action";
-                return result;
+                return cancelOps(request, operations, operationId, identity);
         }
         operations.finish(operationId, OperationState::Failed, "Unknown action");
         result.message = "Unknown action";
         return result;
     }
 
-    bool cancelOperation(std::string_view) override { return true; }
+    bool cancelOperation(std::string_view operationId) override {
+        // Abort continuous (jog) operations by halting their recorded targets.
+        const auto it = opTargets_.find(std::string(operationId));
+        if (it == opTargets_.end()) return false;
+        CommandRequest halt;
+        halt.targets = it->second;
+        forEachTarget(halt, [](cia402::DriveSnapshotV1& drive) {
+            drive.targetVelocity = 0;
+            drive.actualVelocity = 0;
+        });
+        if (motionEnabled_)
+            for (const auto& target : it->second) {
+                const auto m = motion_.find(target);
+                if (m != motion_.end()) m->second.mode = AxisMotion::Mode::Hold;
+            }
+        opTargets_.erase(it);
+        return true;
+    }
+
+    // ---- Optional motion-integration backend (issue #53) ----
+    //
+    // Default behavior teleports: move/jog commands write
+    // actualPosition == target instantly.  enableAxisMotion() switches the
+    // dispatcher to target-only writes; the caller then drives
+    // tickMotion(dtSec) (e.g. once per IO tick) and the per-axis integrator
+    // below advances actualPosition/actualVelocity/followingError toward
+    // the targets — the same path a real drive's profile/CSP loops take.
+
+    void enableAxisMotion(double maxVelocity = 2000.0,
+                          double maxAcceleration = 20000.0,
+                          int32_t followingErrorFaultCounts = 500) {
+        motionEnabled_ = true;
+        motionMaxVelocity_ = maxVelocity;
+        motionMaxAcceleration_ = maxAcceleration;
+        motionFaultThreshold_ = followingErrorFaultCounts;
+    }
+
+    bool axisMotionEnabled() const { return motionEnabled_; }
+
+    /// Integrate every motion-tracked axis forward by dtSec [s] and write
+    /// the resulting actualPosition/actualVelocity/followingError back into
+    /// the fleet snapshots.  Following-error violations raise a fault alarm
+    /// once per episode.
+    void tickMotion(double dtSec) {
+        if (!motionEnabled_ || !(dtSec > 0.0)) return;
+        for (auto& [stableId, m] : motion_) {
+            auto snap = fleet_.driveSnapshot(stableId);
+            if (!snap) continue;
+            if (!m.stalled) {
+                double vDes = 0.0;
+                const double errBefore =
+                    static_cast<double>(m.positionTarget) - m.position;
+                if (m.mode == AxisMotion::Mode::Position) {
+                    const double err =
+                        static_cast<double>(m.positionTarget) - m.position;
+                    // Trapezoid-ish velocity cap: full speed far away,
+                    // sqrt braking profile near the target.
+                    const double brake =
+                        std::sqrt(2.0 * motionMaxAcceleration_ * std::abs(err));
+                    vDes = std::copysign(
+                        std::min(motionMaxVelocity_, brake), err);
+                } else if (m.mode == AxisMotion::Mode::Velocity) {
+                    vDes = static_cast<double>(m.velocityTarget);
+                }
+                const double dv = vDes - m.velocity;
+                const double aDt = motionMaxAcceleration_ * dtSec;
+                m.velocity += std::clamp(dv, -aDt, aDt);
+                m.position += m.velocity * dtSec;
+                if (m.mode == AxisMotion::Mode::Position) {
+                    const double err =
+                        static_cast<double>(m.positionTarget) - m.position;
+                    const bool crossed =
+                        (errBefore > 0.0 && err <= 0.0) ||
+                        (errBefore < 0.0 && err >= 0.0);
+                    if (crossed ||
+                        (std::abs(err) < 0.5 && std::abs(m.velocity) < 5.0)) {
+                        m.position = m.positionTarget;
+                        m.velocity = 0.0;
+                    }
+                }
+            }
+            snap->actualPosition = static_cast<int32_t>(std::llround(m.position));
+            snap->actualVelocity = static_cast<int32_t>(std::llround(m.velocity));
+            snap->followingError = m.mode == AxisMotion::Mode::Position
+                ? static_cast<int32_t>(std::llround(
+                      static_cast<double>(m.positionTarget) - m.position))
+                : 0;
+            fleet_.updateDriveSnapshot(stableId, *snap);
+
+            if (!m.faulted && !m.stalled &&
+                std::abs(snap->followingError) > motionFaultThreshold_) {
+                m.faulted = true;
+                snap->faultCode = 0x8611;  // following-error class
+                snap->ds402State = sim_states::kFault;
+                fleet_.updateDriveSnapshot(stableId, *snap);
+                alarms_.raise(EventSeverity::Fault, snap->faultCode, stableId,
+                              "Following error limit exceeded (simulated)");
+            }
+        }
+    }
+
+    void stallAxis(std::string_view stableId) {
+        const auto it = motion_.find(std::string(stableId));
+        if (it != motion_.end()) it->second.stalled = true;
+    }
+
+    void clearAxisStall(std::string_view stableId) {
+        const auto it = motion_.find(std::string(stableId));
+        if (it != motion_.end()) it->second.stalled = false;
+    }
 
 private:
     template <typename Mutator>
@@ -391,6 +499,11 @@ private:
             drive.statusWord = 0x1650;
             drive.controlWord = 0x0080;
         });
+        if (motionEnabled_)
+            for (const auto& target : request.targets) {
+                const auto m = motion_.find(target);
+                if (m != motion_.end()) m->second.faulted = false;
+            }
         operations.finish(operationId, OperationState::Completed, "Fault reset");
         return {true, operationId, "Fault reset"};
     }
@@ -408,44 +521,95 @@ private:
 
     DispatchResult jogStart(const CommandRequest& request, OperationTracker& operations,
                             const std::string& operationId, int32_t velocity) {
-        forEachTarget(request, [velocity](cia402::DriveSnapshotV1& drive) {
-            drive.targetVelocity = velocity;
-            drive.actualVelocity = velocity;
-        });
+        opTargets_[operationId] = request.targets;
+        if (motionEnabled_) {
+            for (const auto& target : request.targets) {
+                auto drive = fleet_.driveSnapshot(target);
+                if (!drive) continue;
+                drive->targetVelocity = velocity;
+                fleet_.updateDriveSnapshot(target, *drive);
+                auto& m = motionFor(target, *drive);
+                m.mode = AxisMotion::Mode::Velocity;
+                m.velocityTarget = velocity;
+            }
+        } else {
+            forEachTarget(request, [velocity](cia402::DriveSnapshotV1& drive) {
+                drive.targetVelocity = velocity;
+                drive.actualVelocity = velocity;
+            });
+        }
         operations.update(operationId, 0, "Continuous jog active");
         return {true, operationId, "Continuous jog active"};
     }
 
     DispatchResult jogStop(const CommandRequest& request, OperationTracker& operations,
                            const std::string& operationId) {
+        opTargets_.erase(operationId);
         forEachTarget(request, [](cia402::DriveSnapshotV1& drive) {
             drive.targetVelocity = 0;
             drive.actualVelocity = 0;
         });
+        if (motionEnabled_)
+            for (const auto& target : request.targets) {
+                const auto m = motion_.find(target);
+                if (m != motion_.end()) m->second.mode = AxisMotion::Mode::Hold;
+            }
         operations.finish(operationId, OperationState::Completed, "Jog stopped");
         return {true, operationId, "Jog stopped"};
     }
 
     DispatchResult stepMove(const CommandRequest& request, OperationTracker& operations,
                             const std::string& operationId, int32_t delta) {
-        forEachTarget(request, [delta](cia402::DriveSnapshotV1& drive) {
-            drive.targetPosition += delta;
-            drive.demandPosition = drive.targetPosition;
-            drive.actualPosition = drive.targetPosition;
-            drive.followingError = 0;
-        });
+        if (motionEnabled_) {
+            for (const auto& target : request.targets) {
+                auto drive = fleet_.driveSnapshot(target);
+                if (!drive) continue;
+                drive->targetPosition += delta;
+                drive->demandPosition = drive->targetPosition;
+                drive->followingError =
+                    drive->targetPosition - drive->actualPosition;
+                fleet_.updateDriveSnapshot(target, *drive);
+                auto& m = motionFor(target, *drive);
+                m.mode = AxisMotion::Mode::Position;
+                m.positionTarget = drive->targetPosition;
+                m.velocityTarget = 0;
+            }
+        } else {
+            forEachTarget(request, [delta](cia402::DriveSnapshotV1& drive) {
+                drive.targetPosition += delta;
+                drive.demandPosition = drive.targetPosition;
+                drive.actualPosition = drive.targetPosition;
+                drive.followingError = 0;
+            });
+        }
         operations.finish(operationId, OperationState::Completed, "Step move complete");
         return {true, operationId, "Step move complete"};
     }
 
     DispatchResult moveTo(const CommandRequest& request, OperationTracker& operations,
                           const std::string& operationId, int32_t position) {
-        forEachTarget(request, [position](cia402::DriveSnapshotV1& drive) {
-            drive.targetPosition = position;
-            drive.demandPosition = position;
-            drive.actualPosition = position;
-            drive.followingError = 0;
-        });
+        if (motionEnabled_) {
+            for (const auto& target : request.targets) {
+                auto drive = fleet_.driveSnapshot(target);
+                if (!drive) continue;
+                drive->targetPosition = position;
+                drive->demandPosition = position;
+                drive->followingError =
+                    position - drive->actualPosition;
+                fleet_.updateDriveSnapshot(target, *drive);
+                auto& m = motionFor(target, *drive);
+                m.mode = AxisMotion::Mode::Position;
+                m.positionTarget = position;
+                m.velocityTarget = 0;
+            }
+        } else {
+            forEachTarget(request, [position](cia402::DriveSnapshotV1& drive) {
+                drive.targetPosition = position;
+                drive.demandPosition = position;
+                drive.actualPosition = position;
+                drive.followingError = 0;
+            });
+        }
         operations.finish(operationId, OperationState::Completed, "Move complete");
         return {true, operationId, "Move complete"};
     }
@@ -460,9 +624,126 @@ private:
         return {true, operationId, "Homing attained"};
     }
 
+    /**
+     * Coordinated move across all targets. Accepts the same parameter
+     * encoding as MoveToPosition (tag 2, absolute) or StepMove
+     * (tag 3, relative delta); position wins when both are present.
+     */
+    DispatchResult groupMove(const CommandRequest& request,
+                             OperationTracker& operations,
+                             const std::string& operationId,
+                             const std::optional<SimulatedCommandParameters>& params) {
+        const bool hasPosition = params && params->position.has_value();
+        const bool hasDelta = params && params->delta.has_value();
+        if (!hasPosition && !hasDelta) {
+            operations.finish(operationId, OperationState::Failed,
+                              "GroupMove requires parameter tag 2 (i32 position) "
+                              "or tag 3 (i32 delta)");
+            return {true, operationId, "Missing group move parameters"};
+        }
+        if (motionEnabled_) {
+            for (const auto& target : request.targets) {
+                auto drive = fleet_.driveSnapshot(target);
+                if (!drive) continue;
+                if (hasPosition) {
+                    drive->targetPosition = *params->position;
+                } else {
+                    drive->targetPosition += *params->delta;
+                }
+                drive->demandPosition = drive->targetPosition;
+                drive->followingError =
+                    drive->targetPosition - drive->actualPosition;
+                fleet_.updateDriveSnapshot(target, *drive);
+                auto& m = motionFor(target, *drive);
+                m.mode = AxisMotion::Mode::Position;
+                m.positionTarget = drive->targetPosition;
+                m.velocityTarget = 0;
+            }
+        } else {
+            forEachTarget(request, [&](cia402::DriveSnapshotV1& drive) {
+                if (hasPosition) {
+                    drive.targetPosition = *params->position;
+                } else {
+                    drive.targetPosition += *params->delta;
+                }
+                drive.demandPosition = drive.targetPosition;
+                drive.actualPosition = drive.targetPosition;
+                drive.followingError = 0;
+            });
+        }
+        operations.finish(operationId, OperationState::Completed,
+                          "Group move complete");
+        return {true, operationId, "Group move complete"};
+    }
+
+    /**
+     * Halt in-flight motion on all targets and mark every other
+     * non-terminal operation in the tracker as cancelled.
+     */
+    DispatchResult cancelOps(const CommandRequest& request,
+                             OperationTracker& operations,
+                             const std::string& operationId,
+                             const SessionIdentity& identity) {
+        forEachTarget(request, [](cia402::DriveSnapshotV1& drive) {
+            drive.targetVelocity = 0;
+            drive.actualVelocity = 0;
+        });
+        if (motionEnabled_)
+            for (const auto& target : request.targets) {
+                const auto m = motion_.find(target);
+                if (m != motion_.end()) m->second.mode = AxisMotion::Mode::Hold;
+            }
+        size_t cancelled = 0;
+        for (const auto& record : operations.list()) {
+            if (record.operationId != operationId &&
+                record.state == OperationState::Running &&
+                operations.tryCancel(record.operationId, identity)) {
+                ++cancelled;
+            }
+        }
+        operations.finish(operationId, OperationState::Completed,
+                          "Operation cancelled (" + std::to_string(cancelled) +
+                              " halted)");
+        return {true, operationId, "Operation cancelled"};
+    }
+
+    /**Per-axis motion integration state (drive units = encoder counts). */
+    struct AxisMotion {
+        enum class Mode : uint8_t { Idle, Position, Velocity, Hold };
+        double position = 0.0;
+        double velocity = 0.0;
+        int32_t positionTarget = 0;
+        int32_t velocityTarget = 0;
+        Mode mode = Mode::Idle;
+        bool stalled = false;
+        bool faulted = false;
+        bool seeded = false;
+    };
+
+    /// Lazily seed an axis' integrator state from its current snapshot and
+    /// return the mutable entry.
+    AxisMotion& motionFor(const std::string& stableId,
+                          const cia402::DriveSnapshotV1& snap) {
+        auto& m = motion_[stableId];
+        if (!m.seeded) {
+            m.position = snap.actualPosition;
+            m.velocity = snap.actualVelocity;
+            m.positionTarget = snap.targetPosition;
+            m.velocityTarget = snap.targetVelocity;
+            m.seeded = true;
+        }
+        return m;
+    }
+
     cia402::SimulatedCiA402Fleet& fleet_;
     SimulatedStateSource& stateSource_;
     AlarmService& alarms_;
+    std::unordered_map<std::string, std::vector<std::string>> opTargets_;
+    bool motionEnabled_ = false;
+    double motionMaxVelocity_ = 2000.0;
+    double motionMaxAcceleration_ = 20000.0;
+    int32_t motionFaultThreshold_ = 500;
+    std::unordered_map<std::string, AxisMotion> motion_;
 };
 
 /**
@@ -477,7 +758,7 @@ public:
 
     MachineDiagnosticsV1 read() override {
         MachineDiagnosticsV1 d;
-        d.timestampUs = detail::nowUs();
+        d.timestampUs = io::detail::nowUs();
         const auto axes = static_cast<uint16_t>(fleet_.axisCount());
         d.slavesDetected = axes;
         d.lastWkc = static_cast<uint32_t>(axes * 2);

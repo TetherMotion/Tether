@@ -10,6 +10,19 @@ set(TETHER_MOTION_GEOMETRY_SOURCES
     ${TETHER_ROOT}/src/motion_planner/geometry/PointCurveDistance.cpp
     ${TETHER_ROOT}/src/motion_planner/geometry/PiecewiseNurbsPath.cpp
     ${TETHER_ROOT}/src/motion_planner/geometry/CertifiedCurvatureSampler.cpp
+    ${TETHER_ROOT}/src/motion_planner/geometry/PathRecompressor.cpp
+    # Recompression kernel (see RECOMPRESSOR-PLAN.md): boundary predicates,
+    # span partitioning, fitter strategies, certification, parallel execution
+    # and the multipass pipeline. PathRecompressor.cpp is a thin facade.
+    ${TETHER_ROOT}/src/motion_planner/geometry/recompress/HausdorffCertifier.cpp
+    ${TETHER_ROOT}/src/motion_planner/geometry/recompress/SpanFitter.cpp
+    ${TETHER_ROOT}/src/motion_planner/geometry/recompress/SpanPartitioner.cpp
+    ${TETHER_ROOT}/src/motion_planner/geometry/recompress/SpanRefiner.cpp
+    ${TETHER_ROOT}/src/motion_planner/geometry/recompress/CollinearCollapseFitter.cpp
+    ${TETHER_ROOT}/src/motion_planner/geometry/recompress/LeastSquaresBSplineFitter.cpp
+    ${TETHER_ROOT}/src/motion_planner/geometry/recompress/CircularArcFitter.cpp
+    ${TETHER_ROOT}/src/motion_planner/geometry/recompress/ParallelSpanExecutor.cpp
+    ${TETHER_ROOT}/src/motion_planner/geometry/recompress/RecompressionPipeline.cpp
 )
 
 # Filter to only existing files

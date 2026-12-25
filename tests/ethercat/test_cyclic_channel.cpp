@@ -2581,6 +2581,8 @@ TEST_F(MasterCyclicTest, LowLatencyPreset) {
     EXPECT_EQ(cfg.cycle_period_us, 500u);
     EXPECT_EQ(cfg.exchange_placement, Master::ExchangePlacement::Split);
     EXPECT_TRUE(cfg.cpu_isolation.enabled);
+    EXPECT_TRUE(cfg.cpu_isolation.steer_irqs);  // automatic best-effort default
+    EXPECT_FALSE(cfg.cpu_isolation.isolate_siblings);  // hyperthread core reservation is opt-in
     EXPECT_EQ(cfg.wire_mode, CyclicWireMode::Auto);
     EXPECT_FALSE(cfg.dc_config.has_value());
     // Default arg is 1 kHz.
@@ -2779,8 +2781,11 @@ TEST_F(MasterCyclicTest, SlotWaitFallbackYieldArm) {
     MasterCyclicTestAccess::setSlotWaitFallback(
         master_, Master::CyclicLoopConfig::SlotWaitFallback::Yield);
     CyclicSlotView view{};
-    // Never-arriving slot with a non-zero token → spin→yield→timeout.
-    EXPECT_FALSE(master_.waitCyclicSlotView(0, /*token=*/12345,
+    // The wait blocks while slot seq == token (no NEW deposit).  Passing
+    // the slot's current seq therefore waits the full budget — a token
+    // the seq never equals (e.g. 12345) is "already changed" and returns
+    // immediately instead.
+    EXPECT_FALSE(master_.waitCyclicSlotView(0, master_.cyclicSlotToken(0),
                                             /*timeout_ns=*/5'000'000, view));
 }
 

@@ -299,9 +299,9 @@ for continuity matching.
 ### (C.6) Theorem T2: Tolerance Acceptance
 
 **Statement:** For any corner with angle $\theta \in (0, \pi)$ and any
-tolerance $\delta > 0$, there exist speed parameters $\alpha_1, \beta_1
-> 0$ such that the quintic blend has certified Hausdorff deviation
-$\leq \delta$.
+tolerance $\delta > 0$, there exist speed parameters
+$\alpha_1, \beta_1 > 0$ such that the quintic blend has certified
+Hausdorff deviation $\leq \delta$.
 
 **Proof sketch:** As $\alpha_1, \beta_1 \to 0$, the blend curve
 collapses to the corner point $V$, and the trimmed region $\Omega$

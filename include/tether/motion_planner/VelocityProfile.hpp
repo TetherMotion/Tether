@@ -20,6 +20,7 @@
 #pragma once
 
 #include "MathTypes.hpp"
+#include "FeedforwardLaw.hpp"
 #include <vector>
 #include <array>
 #include <algorithm>
@@ -27,6 +28,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <utility>
 
 namespace MotionPlanner {
 
@@ -65,6 +67,69 @@ struct AxisLimits {
     /**Maximum snap (jerk derivative) per axis (units/second⁴) - optional */
     std::array<T, NumAxes> maxSnap;
 
+    /**
+     * @brief Per-axis velocity-feedforward coupling coefficient [seconds].
+     *
+     * Models a feedforward position offset applied downstream of the
+     * velocity planner — pressure advance being the canonical example:
+     * the physical axis position is `p_phys(t) = p(t) + c·v(t)` where
+     * `c` is this coefficient and `v(t)` the nominal axis velocity.
+     *
+     * Differentiating the offset chain gives the physical demand the
+     * hardware actually executes:
+     *
+     *   v_phys = v + c·a      (velocity demand)
+     *   a_phys = a + c·j      (acceleration demand)
+     *   j_phys = j + c·s      (jerk demand)
+     *
+     * When the coefficient is non-zero the planner tightens this axis's
+     * constraint evaluation so that the *physical* quantities — not the
+     * nominal ones — stay within maxVelocity/maxAcceleration/maxJerk.
+     * Zero (the default) reproduces the classical uncoupled behaviour.
+     *
+     * Any axis may carry a coupling: multiple extruders in a multi-tool
+     * machine each get their own coefficient, and non-extruder auxiliary
+     * axes (A/B/C, syringe pumps, ...) couple identically. Axes that are
+     * stationary on a piece (tangent/curvature/jounce ≈ 0) contribute no
+     * coupling terms there, so inactive tools self-exempt.
+     */
+    std::array<T, NumAxes> velocityFeedforward;
+
+    /**
+     * @brief Per-axis flag: coupling applies only when other axes move.
+     *
+     * When true, the feedforward coupling for this axis is only
+     * enforced at path points where at least one *other* axis has a
+     * significant tangent component. This reproduces the classic
+     * pressure-advance gate (PA applies to printing moves with X/Y
+     * motion, not to extrusion-only retractions) and avoids the
+     * near-infeasibility the coupling would otherwise impose on
+     * single-axis moves of the coupled axis itself.
+     */
+    std::array<bool, NumAxes> feedforwardRequiresOtherAxes;
+
+    /**
+     * @brief Per-axis nonlinear feedforward compensation laws.
+     *
+     * Generalization of `velocityFeedforward` to velocity-dependent
+     * compensation laws — power-law and Cross-WLF pressure advance being
+     * the canonical examples. The physical axis position is
+     * `p_phys(t) = p(t) + f(v_axis(t))` with `f` the law stored here;
+     * the planner folds the law's exact derivatives into the coupled
+     * constraint algebra (see `FeedforwardLaw` for the demand chain).
+     *
+     * Resolution per axis: a non-null entry here takes precedence over
+     * the scalar `velocityFeedforward` coefficient of the same axis
+     * (which is the degenerate linear law). Both may be zero/null —
+     * the axis then behaves classically. The
+     * `feedforwardRequiresOtherAxes` gate applies identically to
+     * scalar and nonlinear coupling.
+     *
+     * Laws are immutable and shared by const-pointer: copying axis
+     * limits copies the handle, not the law.
+     */
+    std::array<FeedforwardLawPtr, NumAxes> feedforwardLaws;
+
     /**Whether jerk limits are enabled */
     bool jerkLimitEnabled = false;
 
@@ -79,6 +144,8 @@ struct AxisLimits {
         maxAcceleration.fill(T(500));   // 500 units/sec²
         maxJerk.fill(T(5000));          // 5000 units/sec³
         maxSnap.fill(T(50000));         // 50000 units/sec⁴
+        velocityFeedforward.fill(T(0));
+        feedforwardRequiresOtherAxes.fill(false);
     }
 
     /**
@@ -93,8 +160,19 @@ struct AxisLimits {
         maxAcceleration.fill(accel);
         maxJerk.fill(jerk);
         maxSnap.fill(snap);
+        velocityFeedforward.fill(T(0));
+        feedforwardRequiresOtherAxes.fill(false);
         jerkLimitEnabled = (jerk > T(0));
         snapLimitEnabled = (snap > T(0));
+    }
+
+    /**True when any axis carries a non-zero feedforward coupling. */
+    bool hasFeedforwardCoupling() const {
+        for (size_t i = 0; i < NumAxes; ++i) {
+            if (velocityFeedforward[i] != T(0)) return true;
+            if (feedforwardLaws[i]) return true;
+        }
+        return false;
     }
 };
 
@@ -318,6 +396,38 @@ public:
     virtual double arcLengthAt(double time) const = 0;
 
     /**
+     * Time immediately before crossing `arcLength`, before any
+     * zero-progress dwell at that position.
+     *
+     * Default: same as `timeAt()`. Profiles that can represent a dwell
+     * discontinuity override this.
+     */
+    virtual double timeAtLeft(double arcLength) const { return timeAt(arcLength); }
+
+    /**
+     * Time immediately after all contiguous zero-progress dwells at
+     * `arcLength`.
+     *
+     * Default: same as `timeAt()`.
+     */
+    virtual double timeAtRight(double arcLength) const { return timeAt(arcLength); }
+
+    /**
+     * Whether side-aware time queries are exact at this position. False
+     * means the default one-sided fallback is in use.
+     */
+    virtual bool hasSideAwareTimeAt(double arcLength) const {
+        (void)arcLength;
+        return false;
+    }
+
+    /**
+     * True only when `points()` is the exact piecewise-linear representation
+     * of the profile, not merely a diagnostic sampling.
+     */
+    virtual bool hasExactRepresentedPoints() const { return false; }
+
+    /**
      * Total traversal time.
      * @return Duration of the whole profile [s].
      */
@@ -496,8 +606,54 @@ public:
         return ProfileDerivativeOrder::Acceleration;
     }
 
+    /**
+     * `points_` is the exact piecewise-linear representation.
+     */
+    bool hasExactRepresentedPoints() const override { return true; }
+
+    /**
+     * A sampled profile can represent a dwell time discontinuity only if
+     * duplicate boundary samples were actually inserted.
+     */
+    bool hasSideAwareTimeAt(double arcLength) const override {
+        return repeatedRange(arcLength).second > repeatedRange(arcLength).first + 1;
+    }
+
+    double timeAtLeft(double arcLength) const override {
+        const auto [lo, hi] = repeatedRange(arcLength);
+        if (hi > lo + 1) return points_[lo].time;
+        return interpolate(&Point::time, arcLength);
+    }
+
+    double timeAtRight(double arcLength) const override {
+        const auto [lo, hi] = repeatedRange(arcLength);
+        if (hi > lo + 1) return points_[hi - 1].time;
+        return interpolate(&Point::time, arcLength);
+    }
+
 private:
     std::vector<Point> points_;
+
+    /**
+     * Half-open index range [lo,hi) of samples whose arc length is within
+     * the repeated-position epsilon of `arcLength`.
+     */
+    std::pair<std::size_t, std::size_t> repeatedRange(double arcLength) const {
+        if (points_.empty()) return {0, 0};
+        const double eps = std::max(1e-12, totalLength() * 1e-12);
+        const double loS = arcLength - eps;
+        const double hiS = arcLength + eps;
+        auto lo = std::lower_bound(points_.begin(), points_.end(), loS,
+                                   [](const Point& p, double v) {
+                                       return p.arcLength < v;
+                                   });
+        auto hi = std::upper_bound(points_.begin(), points_.end(), hiS,
+                                   [](double v, const Point& p) {
+                                       return v < p.arcLength;
+                                   });
+        return {static_cast<std::size_t>(lo - points_.begin()),
+                static_cast<std::size_t>(hi - points_.begin())};
+    }
 
     using Field = double Point::*;
 

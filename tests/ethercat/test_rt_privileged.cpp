@@ -14,6 +14,13 @@
  *
  *     runec ./build/bin/tests/tether_ethercat_rt_privileged_tests
  *
+ * Plain `runec` is sufficient for this suite.  cgroup cpuset creation and
+ * IRQ-affinity rewriting require stronger write access — use
+ * `runec-cpuisolate` (CAP_DAC_OVERRIDE) or root for those empirical paths.
+ * For privilege separation, `runec-cpuisolate
+ * ./build/bin/tether-cpuisolate-wrapper -- <binary>` performs those operations
+ * in the small broker while the test binary itself runs without DAC override.
+ *
  * What is covered here that cannot be covered unprivileged:
  *  - createCyclicChannel(): real socket + ring backends on a live interface
  *    (openCyclicSocket, attachFilter, initRxRing/initTxRing, mmap).
@@ -1236,6 +1243,7 @@ TEST_F(RtSchedTest, CpuClaimNeverExhaustsMachine) {
 TEST_F(RtSchedTest, CpuClaimExplicitAndRelease) {
     auto& iso = Tether::Platform::CpuIsolation::instance();
     Tether::Platform::CpuIsolation::Spec spec;
+    spec.steer_irqs = false;   // avoid host IRQ side effects in tests
     spec.requested_cpu = 1;
     auto c = iso.claim(spec);
     ASSERT_TRUE(c.valid());
@@ -1257,6 +1265,7 @@ TEST_F(RtSchedTest, MasterCpuIsolationClaimsReleasedOnStop) {
 
     Master::CyclicLoopConfig cfg;
     cfg.cpu_isolation.enabled = true;
+    cfg.cpu_isolation.steer_irqs = false;
     cfg.motion_in_loop = false;
     ASSERT_TRUE(master.startCyclicLoop(cfg));
     EXPECT_TRUE(master.isCyclicLoopRunning());

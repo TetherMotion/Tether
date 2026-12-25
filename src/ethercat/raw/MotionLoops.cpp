@@ -34,7 +34,13 @@ public:
             []() {
                 return static_cast<uint64_t>(Tether::Platform::Clock::instance().getMicroseconds()) * 1000ULL;
             },
-            RealtimeLoop::Config::defaults(config.cycle_period_us, config.sync_interval_cycles))
+            [] (const Master::RealtimeMotionLoopConfig& config) {
+                auto c = RealtimeLoop::Config::defaults(
+                    config.cycle_period_us, config.sync_interval_cycles);
+                c.pdo_cpu_affinity = config.pdo_cpu_affinity;
+                c.dc_cpu_affinity  = config.dc_cpu_affinity;
+                return c;
+            }(config))
     {
     }
 
@@ -150,7 +156,13 @@ public:
             []() {
                 return static_cast<uint64_t>(Tether::Platform::Clock::instance().getMicroseconds()) * 1000ULL;
             },
-            RealtimeLoop::Config::defaults(config.cycle_period_us, config.sync_interval_cycles))
+            [] (const Master::RealtimeMotionLoopConfig& config) {
+                auto c = RealtimeLoop::Config::defaults(
+                    config.cycle_period_us, config.sync_interval_cycles);
+                c.pdo_cpu_affinity = config.pdo_cpu_affinity;
+                c.dc_cpu_affinity  = config.dc_cpu_affinity;
+                return c;
+            }(config))
     {
     }
 

@@ -189,9 +189,19 @@ struct AirResistanceConfig {
 struct SimStepResult {
     double time;
     StateVector state;
+    /**
+     * Plant output evaluated at the END of the step: g(t_new, x_new, u_applied).
+     * Pairs causally with appliedInput at the same index.
+     */
     StateVector output;
     double controlSignal;
     double error;
+    /**Actual integration step size used [s] (may differ from config dt). */
+    double dtUsed = 0.0;
+    /**Measured (post-sensor) output seen by the controller at step start. */
+    StateVector measuredOutput;
+    /**Total plant input applied during the interval (post-actuator + external force). */
+    StateVector appliedInput;
 };
 
 /**System parameter descriptor for UI */
