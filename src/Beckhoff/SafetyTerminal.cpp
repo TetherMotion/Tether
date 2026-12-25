@@ -27,6 +27,29 @@ namespace Beckhoff {
 
 static const char* TAG = "SafetyTerminal";
 
+#if TETHER_ENABLE_SII
+namespace {
+
+const SII::SIIPDO* findPdoByIndex(const std::vector<SII::SIIPDO>& pdos,
+                                  uint16_t index) {
+    for (const auto& pdo : pdos) {
+        if (pdo.pdo_index == index) return &pdo;
+    }
+    return nullptr;
+}
+
+uint8_t fsoeSafeBytes(const std::optional<std::vector<SII::SIIPDO>>& pdos,
+                      uint16_t preferred_index, uint16_t fallback_index) {
+    if (!pdos) return 0;
+    const SII::SIIPDO* pdo = findPdoByIndex(*pdos, preferred_index);
+    if (!pdo) pdo = findPdoByIndex(*pdos, fallback_index);
+    if (!pdo) return 0;
+    return static_cast<uint8_t>(FSoE::CRC::fsoeDataLen(pdo->totalBytes()));
+}
+
+} // namespace
+#endif
+
 // ---------------------------------------------------------------------------
 // Construction / factories
 // ---------------------------------------------------------------------------
@@ -132,15 +155,29 @@ Result<> SafetyTerminal::configure(const Config& cfg) {
                                          : cfg.safety_addr;
     fc.master_addr = 0;
     fc.safety_level = cfg.safety_level;
-    // 0 = derive: image minus cmd(1) + CRC(2) + connID(2).
+    fc.watchdog_timeout_ms = cfg.watchdog_timeout_ms;
+    // 0 = derive from the FSoE PDO mapping when SII exposes it.  TwinSAFE
+    // terminals carry one safe-data byte per direction; the SM image can be
+    // larger (EL2904 packs a second, non-safe output PDO into SM2), so the
+    // SM length is not a safe size source.
+#if TETHER_ENABLE_SII
+    const uint8_t derived_in =
+        info_ ? fsoeSafeBytes(info_->tx_pdos, 0x1A00, sm_in_.first_pdo) : 0;
+    const uint8_t derived_out =
+        info_ ? fsoeSafeBytes(info_->rx_pdos, 0x1600, sm_out_.first_pdo) : 0;
+#else
+    const uint8_t derived_in = 0;
+    const uint8_t derived_out = 0;
+#endif
     fc.input_size = cfg.safe_input_bytes
         ? cfg.safe_input_bytes
-        : static_cast<uint8_t>(sm_in_.length > 5 ? sm_in_.length - 5 : 1);
+        : (derived_in ? derived_in : 1);
     fc.output_size = cfg.safe_output_bytes
         ? cfg.safe_output_bytes
-        : static_cast<uint8_t>(sm_out_.length > 5 ? sm_out_.length - 5 : 1);
+        : (derived_out ? derived_out : 1);
     fc.fail_safe_values = cfg.fail_safe_values;
     fc.app_parameters = cfg.app_parameters;
+    fc.initial_seq_no = cfg.initial_seq_no;
 
     fsoe_ = std::make_unique<FSoE::FSoEMasterConnection>(fc);
     if (!fsoe_->initialize()) {

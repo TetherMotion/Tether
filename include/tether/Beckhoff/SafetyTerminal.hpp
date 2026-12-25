@@ -110,13 +110,18 @@ public:
         uint16_t safety_addr = 0; /**< FSoE slave address (required) */
         uint16_t connection_id = 0; /**< 0 = derived from safety_addr */
         uint8_t  safety_level = 2; /**< FSoE SIL level (2 or 3) */
+        uint16_t watchdog_timeout_ms = 200; /**< FSoE watchdog (ms) */
 
         /**
          * Safe user-data bytes inside each FSoE frame.  0 = derived
-         * from the SM image length (image - cmd - CRC - connID).
+         * from the FSoE PDO mapping when SII exposes it, else 1
+         * (TwinSAFE terminals carry one safe-data byte per direction).
          */
         uint8_t  safe_input_bytes  = 0;
         uint8_t  safe_output_bytes = 0;
+
+        /**Initial FSoE sequence number (ETG.5100 starts at 1). */
+        uint16_t initial_seq_no    = 1;
 
         std::array<uint8_t, 16> fail_safe_values = {};
         std::vector<uint8_t> app_parameters; /**< SR-AppParams, if any */

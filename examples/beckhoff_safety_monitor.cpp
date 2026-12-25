@@ -33,7 +33,9 @@
 #include "tether/Beckhoff/SafetyTerminal.hpp"
 // Complete type needed for the optional<unique_ptr<...>> move.
 #include "tether/fsoe/FSoEMasterConnection.hpp"
+#include "tether/fsoe/FSoEHelpers.hpp"
 #include "tether/ethercat/Master.hpp"
+#include "tether/ethercat/Slave.hpp"
 #include "tether/platform/Platform.hpp"
 #include "tether/utils/SignalHandler.hpp"
 #include "logging/Logger.hpp"
@@ -167,6 +169,122 @@ static void runStream(Beckhoff::SafetyTerminal& s, double duration_sec) {
         });
 }
 
+static void installFsoeDiagnostics(EtherCAT::Master& master,
+                                   Beckhoff::SafetyTerminal& safe) {
+    auto& fsoe = safe.fsoe();
+    const uint16_t idx = safe.slaveIndex();
+    auto& dbg = master.debugFlags();
+
+    fsoe.setErrorCallback([idx](uint16_t code,
+                                const FSoE::FSoEErrorDetail& detail) {
+        if (detail.message[0] != '\0') {
+            TETHER_LOGW(TAG, "slave {} FSoE error 0x{:04X} ({}): {}",
+                        idx, code, FSoE::fsoeErrorName(code), detail.message);
+        } else {
+            TETHER_LOGW(TAG, "slave {} FSoE error 0x{:04X} ({})",
+                        idx, code, FSoE::fsoeErrorName(code));
+        }
+    });
+
+    if (dbg.isEnabled("fsoe", idx) || dbg.isEnabled("fsoe-raw", idx)) {
+        fsoe.setTraceCallback([](const char* message) {
+            TETHER_LOGI(TAG, "[fsoe] {}", message);
+        });
+    }
+
+    if (dbg.isEnabled("fsoe-sequence", idx)) {
+        fsoe.setSequenceTraceCallback([](const FSoE::SequenceTraceInfo& i) {
+            TETHER_LOGI(TAG,
+                        "[fsoe-seq] cycle {}: {} -> {} cmd=0x{:02X} {}{} "
+                        "reason={}",
+                        i.cycle, FSoE::fsoeStateName(i.state_before),
+                        FSoE::fsoeStateName(i.state_after), i.rx_cmd,
+                        i.frame_accepted ? "accepted" : "rejected",
+                        i.tx_rebuilt ? " (tx rebuilt)" : "", i.reason);
+        });
+    }
+
+    if (dbg.isEnabled("fsoe-crc", idx)) {
+        const auto dataStr = [](const FSoE::CrcTraceInfo& i) {
+            std::string s;
+            const size_t n = i.data_len < sizeof(i.data)
+                                 ? i.data_len : sizeof(i.data);
+            for (size_t k = 0; k < n; ++k) {
+                if (k) s += ' ';
+                s += std::format("{:02X}", i.data[k]);
+            }
+            return s;
+        };
+        fsoe.setCrcTraceCallback([dataStr](const FSoE::CrcTraceInfo& i) {
+            if (i.direction == FSoE::CrcTraceInfo::Direction::TX) {
+                TETHER_LOGI(TAG,
+                            "[fsoe-crc] TX {} cmd=0x{:02X}: start_crc=0x{:04X} "
+                            "seq={} conn=0x{:04X} data_len={} data=[{}] crc0=0x{:04X}",
+                            FSoE::fsoeStateName(i.state), i.command,
+                            i.start_crc, i.seq_used, i.conn_id, i.data_len,
+                            dataStr(i), i.crc0);
+            } else if (i.crc_ok) {
+                TETHER_LOGI(TAG,
+                            "[fsoe-crc] RX {} cmd=0x{:02X}: start_crc=0x{:04X} "
+                            "seq={} conn=0x{:04X} data_len={} data=[{}] "
+                            "crc0=0x{:04X} OK",
+                            FSoE::fsoeStateName(i.state), i.command,
+                            i.start_crc, i.seq_used, i.conn_id, i.data_len,
+                            dataStr(i), i.crc0);
+            } else {
+                TETHER_LOGE(TAG,
+                            "[fsoe-crc] RX {} cmd=0x{:02X}: start_crc=0x{:04X} "
+                            "seq={} conn=0x{:04X} data_len={} data=[{}] "
+                            "crc0=0x{:04X} CRC FAIL fallback={} delta={}",
+                            FSoE::fsoeStateName(i.state), i.command,
+                            i.start_crc, i.seq_expected, i.conn_id, i.data_len,
+                            dataStr(i), i.crc0,
+                            i.fallback_used, i.fallback_delta);
+            }
+        });
+    }
+}
+
+static void dumpSafetyCoE(EtherCAT::Slave& sl, uint16_t idx) {
+    auto rd16 = [&](uint16_t index, uint8_t sub, uint16_t& v) {
+        return sl.sdoReadU16(index, sub, v) == EtherCAT::SlaveError::Ok;
+    };
+    uint16_t v = 0;
+    TETHER_LOGI(TAG, "slave {} CoE 0xF980 (FSoE safety) subindices:", idx);
+    for (uint8_t sub = 0; sub <= 8; ++sub) {
+        if (rd16(0xF980, sub, v)) {
+            TETHER_LOGI(TAG, "  0xF980:{} = 0x{:04X}", sub, v);
+        }
+    }
+    for (uint16_t assign : {0x1C12, 0x1C13}) {
+        uint8_t count = 0;
+        if (sl.sdoReadU8(assign, 0, count) != EtherCAT::SlaveError::Ok) continue;
+        TETHER_LOGI(TAG, "slave {} PDO assign 0x{:04X}: {} entries",
+                    idx, assign, count);
+        for (uint8_t i = 1; i <= count; ++i) {
+            if (rd16(assign, i, v)) {
+                TETHER_LOGI(TAG, "  0x{:04X}:{} = 0x{:04X}", assign, i, v);
+            }
+        }
+    }
+    for (uint16_t pdo : {0x1600, 0x1601, 0x1602, 0x1603,
+                         0x1A00, 0x1A01, 0x1A02, 0x1A03}) {
+        uint8_t count = 0;
+        if (sl.sdoReadU8(pdo, 0, count) != EtherCAT::SlaveError::Ok) continue;
+        TETHER_LOGI(TAG, "slave {} PDO map 0x{:04X}: {} entries",
+                    idx, pdo, count);
+        for (uint8_t i = 1; i <= count; ++i) {
+            uint32_t e = 0;
+            if (sl.sdoReadU32(pdo, i, e) == EtherCAT::SlaveError::Ok) {
+                TETHER_LOGI(TAG, "  0x{:04X}:{} = 0x{:08X} "
+                            "(obj=0x{:04X} sub={} bits={})",
+                            pdo, i, e, (e >> 16) & 0xFFFF,
+                            (e >> 8) & 0xFF, e & 0xFF);
+            }
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     argparse::ArgumentParser program("beckhoff_safety_monitor", "1.0",
                                      argparse::default_arguments::help);
@@ -184,6 +302,26 @@ int main(int argc, char** argv) {
         .help("FSoE connection ID (default: derived from safety addr)")
         .default_value(0)
         .scan<'i', int>();
+    program.add_argument("--safe-in-bytes")
+        .help("Override safe input bytes per FSoE frame (0 = auto)")
+        .default_value(0)
+        .scan<'i', int>();
+    program.add_argument("--safe-out-bytes")
+        .help("Override safe output bytes per FSoE frame (0 = auto)")
+        .default_value(0)
+        .scan<'i', int>();
+    program.add_argument("--safety-level")
+        .help("FSoE SIL level (2 or 3)")
+        .default_value(2)
+        .scan<'i', int>();
+    program.add_argument("--watchdog-ms")
+        .help("FSoE watchdog timeout in ms")
+        .default_value(200)
+        .scan<'i', int>();
+    program.add_argument("--device")
+        .help("TwinSAFE part name to monitor (e.g. EL2904); "
+              "default: first known terminal")
+        .default_value("");
 
     if (!Tether::Examples::parseArgs(program, argc, argv)) return 1;
 
@@ -212,6 +350,15 @@ int main(int argc, char** argv) {
         static_cast<uint16_t>(program.get<int>("--safety-addr"));
     scfg.connection_id =
         static_cast<uint16_t>(program.get<int>("--conn-id"));
+    scfg.safe_input_bytes =
+        static_cast<uint8_t>(program.get<int>("--safe-in-bytes"));
+    scfg.safe_output_bytes =
+        static_cast<uint8_t>(program.get<int>("--safe-out-bytes"));
+    scfg.safety_level =
+        static_cast<uint8_t>(program.get<int>("--safety-level"));
+    scfg.watchdog_timeout_ms =
+        static_cast<uint16_t>(program.get<int>("--watchdog-ms"));
+    const std::string device_filter = program.get<std::string>("--device");
 
     const bool interactive =
         Tether::Examples::wantsInteractive(program, TAG);
@@ -246,18 +393,44 @@ int main(int argc, char** argv) {
         return 4;
     }
 
-    // Try every known TwinSAFE identity.
     std::optional<Beckhoff::SafetyTerminal> s_opt;
-    for (const auto& id : Beckhoff::Devices::kSafetyTerminals) {
-        auto r = Beckhoff::SafetyTerminal::findFirst(master, id, slaves);
-        if (r) { s_opt.emplace(std::move(*r)); break; }
-    }
-    if (!s_opt) {
-        TETHER_LOGE(TAG, "No TwinSAFE terminal (EL19xx/EL29xx) "
-                    "found in the chain");
-        master.stop();
-        EtherCAT::shutdownHostEthernet(session);
-        return 6;
+    if (!device_filter.empty()) {
+        const Beckhoff::DeviceIdentity* selected = nullptr;
+        for (const auto& id : Beckhoff::Devices::kSafetyTerminals) {
+            if (id.name && device_filter == id.name) {
+                selected = &id;
+                break;
+            }
+        }
+        if (!selected) {
+            TETHER_LOGE(TAG, "Unknown TwinSAFE device '{}'", device_filter.c_str());
+            master.stop();
+            EtherCAT::shutdownHostEthernet(session);
+            return 8;
+        }
+        auto r = Beckhoff::SafetyTerminal::findFirst(master, *selected, slaves);
+        if (r) {
+            s_opt.emplace(std::move(*r));
+        } else {
+            TETHER_LOGE(TAG, "No {} TwinSAFE terminal found in the chain",
+                        device_filter.c_str());
+            master.stop();
+            EtherCAT::shutdownHostEthernet(session);
+            return 6;
+        }
+    } else {
+        // Try every known TwinSAFE identity.
+        for (const auto& id : Beckhoff::Devices::kSafetyTerminals) {
+            auto r = Beckhoff::SafetyTerminal::findFirst(master, id, slaves);
+            if (r) { s_opt.emplace(std::move(*r)); break; }
+        }
+        if (!s_opt) {
+            TETHER_LOGE(TAG, "No TwinSAFE terminal (EL19xx/EL29xx) "
+                        "found in the chain");
+            master.stop();
+            EtherCAT::shutdownHostEthernet(session);
+            return 6;
+        }
     }
     auto& safe = *s_opt;
 
@@ -268,6 +441,23 @@ int main(int argc, char** argv) {
         EtherCAT::shutdownHostEthernet(session);
         return 7;
     }
+    installFsoeDiagnostics(master, safe);
+
+    // ETG.5001.4 exposes the FSoE slave address at 0xF980:1 on many
+    // safety devices.  Read it when present so a wrong --safety-addr is
+    // obvious (the FSoE handshake itself only reports InvalidAddress).
+    uint16_t sdo_addr = 0;
+    if (safe.slave().sdoReadU16(0xF980, 0x01, sdo_addr) ==
+        EtherCAT::SlaveError::Ok) {
+        TETHER_LOGI(TAG, "slave {} FSoE address from CoE 0xF980:1 = "
+                    "0x{:04X} (configured --safety-addr 0x{:04X})",
+                    safe.slaveIndex(), sdo_addr, scfg.safety_addr);
+    }
+
+    if (master.debugFlags().isEnabled("coe-reads", safe.slaveIndex())) {
+        dumpSafetyCoE(safe.slave(), safe.slaveIndex());
+    }
+
     TETHER_LOGI(TAG, "{} on slave {}: {} safe channel(s), "
                 "FSoE addr 0x{:04X}",
                 safe.deviceName(), safe.slaveIndex(),
