@@ -1442,6 +1442,13 @@ private:
             s = arc.s0 + SnapSeg::ds(arc.v0, arc.a0, arc.j0, sigma, tau);
         }
 
+        // Emission snaps sub-epsilon piece-end residuals to the exact
+        // boundary (kSolverEpsS), so the raw polynomial can overshoot
+        // arc.s1 by a few 1e-7..1e-5 near tau=duration.  Report the
+        // stored interval — arc length must never leave [s0, s1] or the
+        // next arc's exact s0 produces a backward step in s(t).
+        s = std::clamp(s, arc.s0, arc.s1);
+
         return {idx, tau, s, v, a, jerk};
     }
 
