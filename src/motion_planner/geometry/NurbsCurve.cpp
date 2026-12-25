@@ -1288,4 +1288,102 @@ std::vector<NurbsCurve> NurbsCurve::bezierDecompose() const {
     return pieces;
 }
 
+std::vector<NurbsCurve> NurbsCurve::splitAtTangentDiscontinuities(
+    double sinHalfThetaEps) const
+{
+    const std::vector<NurbsCurve> spans = bezierDecompose();
+    if (spans.size() < 2) {
+        return {*this};
+    }
+    const int p = degree_;
+
+    // End/start tangent directions of a Bézier span along its control
+    // polygon. Rational end tangents are scalar multiples of the polygon
+    // edge, so the direction is exact. Degenerate (coincident-point)
+    // edges are skipped inward/outward; an all-degenerate span yields
+    // the zero vector and its joins are treated as continuous.
+    const auto endTangent = [&](const NurbsCurve& bez) {
+        const auto& cps = bez.controlPoints();
+        for (std::size_t i = cps.size() - 1; i-- > 0;) {
+            RVec d = cps[i + 1] - cps[i];
+            if (d.norm() > 1e-300) return d;
+            if (i == 0) break;
+        }
+        return RVec::zero(dim_);
+    };
+    const auto startTangent = [&](const NurbsCurve& bez) {
+        const auto& cps = bez.controlPoints();
+        for (std::size_t i = 0; i + 1 < cps.size(); ++i) {
+            RVec d = cps[i + 1] - cps[i];
+            if (d.norm() > 1e-300) return d;
+        }
+        return RVec::zero(dim_);
+    };
+
+    std::vector<char> breakAt(spans.size(), 0);
+    bool anyBreak = false;
+    for (std::size_t j = 1; j < spans.size(); ++j) {
+        RVec tl = endTangent(spans[j - 1]);
+        RVec tr = startTangent(spans[j]);
+        const double nl = tl.norm(), nr = tr.norm();
+        if (nl <= 1e-300 || nr <= 1e-300) continue;
+        // sin(half the tangent angle) = half the chord |t1 - t2| for unit
+        // tangents — cancellation-free down to machine scale, unlike the
+        // dot-product form sqrt((1-cos)/2) which rounds to zero below
+        // ~1e-8 rad.
+        const RVec diff = (tl / nl) - (tr / nr);
+        const double sht = 0.5 * diff.norm();
+        if (sht >= sinHalfThetaEps) {
+            breakAt[j] = 1;
+            anyBreak = true;
+        }
+    }
+    if (!anyBreak) {
+        return {*this};
+    }
+
+    // Reassemble maximal C1 runs directly from the Bézier control net.
+    // Consecutive spans share their junction control point bitwise (knot
+    // insertion is exact), so concatenation with multiplicity-p interior
+    // knots reproduces the refined curve restricted to each group.
+    const auto reconstruct = [&](std::size_t a, std::size_t b) {
+        if (b - a == 1) {
+            return spans[a];
+        }
+        std::vector<RVec> pts;
+        std::vector<double> wts;
+        std::vector<double> kn(p + 1, spans[a].knotMin());
+        const auto appendSpan = [&](const NurbsCurve& bez, bool first) {
+            const auto& cps = bez.controlPoints();
+            const auto& ws = bez.weights();
+            const std::size_t begin = first ? 0 : 1;
+            for (std::size_t i = begin; i < cps.size(); ++i) {
+                pts.push_back(cps[i]);
+                wts.push_back(ws[i]);
+            }
+        };
+        appendSpan(spans[a], true);
+        for (std::size_t k = a + 1; k < b; ++k) {
+            for (int r = 0; r < p; ++r) {
+                kn.push_back(spans[k].knotMin());
+            }
+            appendSpan(spans[k], false);
+        }
+        for (int r = 0; r < p + 1; ++r) {
+            kn.push_back(spans[b - 1].knotMax());
+        }
+        return NurbsCurve(std::move(pts), std::move(wts), std::move(kn), p);
+    };
+
+    std::vector<NurbsCurve> out;
+    std::size_t groupStart = 0;
+    for (std::size_t j = 1; j <= spans.size(); ++j) {
+        if (j == spans.size() || breakAt[j]) {
+            out.push_back(reconstruct(groupStart, j));
+            groupStart = j;
+        }
+    }
+    return out;
+}
+
 } // namespace tether::motion

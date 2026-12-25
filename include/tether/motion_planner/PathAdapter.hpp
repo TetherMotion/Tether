@@ -485,11 +485,23 @@ public:
      *   delta = R (1/sin(theta/2) - 1),  v² = a R
      *   v_corner = sqrt(a delta sin(theta/2) / (1 - sin(theta/2)))
      *
-     * At theta=90° this is sqrt(a delta/(sqrt(2)-1)), matching the
-     * square_corner_velocity/junction_deviation relationship. A reversal
-     * has no finite tangent circular blend and receives zero speed. This
-     * remains an unrounded-path compatibility heuristic; exact CNC corner
-     * handling is ExactStop or certified geometric blending.
+     * where theta is the INTERIOR angle of the junction: pi for a straight
+     * continuation, pi/2 for a quarter turn, 0 for a full reversal. In
+     * terms of the direction-vector dot product (cos of the turn angle)
+     * the half-angle sine is sqrt((1 + dot)/2). Consequences, matching
+     * upstream klippy/toolhead semantics:
+     *  - Straight continuation: sin(theta/2) = 1, the blend radius is
+     *    unbounded — no junction constraint at all.
+     *  - Shallow corners admit large-radius blends within the same
+     *    deviation, so micro-corners (e.g. bed-mesh slope breaks of a
+     *    few milliradians) pass at essentially unrestricted speed; the
+     *    velocity-vector change is genuinely tiny there.
+     *  - At theta=pi/2 this is sqrt(a delta/(sqrt(2)-1)), matching the
+     *    square_corner_velocity/junction_deviation relationship.
+     *  - A reversal has no finite tangent circular blend: sin(theta/2)=0
+     *    gives exactly zero crossing speed.
+     * This remains an unrounded-path compatibility heuristic; exact CNC
+     * corner handling is ExactStop or certified geometric blending.
      */
     void computeGeometricCornerVelocities(double junctionDeviation,
                                           double maxCentripetalAccel) {
@@ -501,16 +513,21 @@ public:
         const size_t N = path_->numPieces();
         cornerVelocities_.assign(N + 1,
                                  std::numeric_limits<double>::infinity());
-        const auto sinHalfTheta = computeJunctionSinHalfTheta();
-        const double kMinSinHalfTheta = 1e-12;
+        const auto tangents = computeJunctionTangents();
         for (size_t i = 1; i < N; ++i) {
-            const double sht = sinHalfTheta[i];
-            if (sht < kMinSinHalfTheta) {
+            // Interior half-angle sine = cos(half the turn angle) = half
+            // the chord |tEnd + tStart| for unit tangents — again
+            // cancellation-free, resolving micro-corners and reversals
+            // exactly where the dot-product form degenerates.
+            const auto sum = tangents[i - 1].second + tangents[i].first;
+            const double st = std::min(1.0, 0.5 * sum.norm());
+            if (1.0 - st <= 1e-12) {
+                // Straight or nearly straight: unbounded blend radius.
                 cornerVelocities_[i] = std::numeric_limits<double>::infinity();
             } else {
                 cornerVelocities_[i] = std::sqrt(
-                    maxCentripetalAccel * junctionDeviation * sht /
-                    std::max(1e-12, 1.0 - sht));
+                    maxCentripetalAccel * junctionDeviation * st /
+                    (1.0 - st));
             }
         }
         hasPerSegmentLimits_ = true;
@@ -729,7 +746,26 @@ private:
         std::vector<double> out(N + 1, 0.0);
         if (N == 0)
             return out;
-        std::vector<tether::motion::RVec> tStart(N), tEnd(N);
+        const auto tangents = computeJunctionTangents();
+        for (size_t i = 0; i + 1 < N; ++i) {
+            // sin(half the turn angle) = half the chord |tEnd - tStart|
+            // for unit tangents — cancellation-free down to machine
+            // scale, unlike the dot-product form sqrt((1-cos)/2) which
+            // rounds to zero below ~1e-8 rad.
+            const auto diff =
+                tangents[i].second - tangents[i + 1].first;
+            out[i + 1] = 0.5 * diff.norm();
+        }
+        return out;
+    }
+
+    /** Normalized (start, end) endpoint tangents per piece, with the
+     * historical x-unit fallback for degenerate derivatives. */
+    std::vector<std::pair<tether::motion::RVec, tether::motion::RVec>>
+    computeJunctionTangents() const {
+        const size_t N = path_ ? path_->numPieces() : 0;
+        std::vector<std::pair<tether::motion::RVec, tether::motion::RVec>>
+            out(N);
         for (size_t i = 0; i < N; ++i) {
             const auto& piece = path_->piece(i);
             const auto fallback = [&]() {
@@ -738,35 +774,22 @@ private:
                 t[0] = 1.0;
                 return t;
             };
+            tether::motion::RVec dIn, dOut;
             if (piece.isPolyline() && piece.numControlPoints() >= 2) {
                 const auto& cps = piece.controlPoints();
-                tether::motion::RVec dIn = cps[1] - cps.front();
-                tether::motion::RVec dOut =
-                    cps.back() - cps[cps.size() - 2];
-                tStart[i] = dIn.norm() > 1e-12
-                    ? dIn.normalized() : fallback();
-                tEnd[i] = dOut.norm() > 1e-12
-                    ? dOut.normalized() : fallback();
+                dIn = cps[1] - cps.front();
+                dOut = cps.back() - cps[cps.size() - 2];
             } else {
                 try {
-                    tether::motion::RVec dIn =
-                        piece.derivative(piece.knotMin(), 1);
-                    tether::motion::RVec dOut =
-                        piece.derivative(piece.knotMax(), 1);
-                    tStart[i] = dIn.norm() > 1e-12
-                        ? dIn.normalized() : fallback();
-                    tEnd[i] = dOut.norm() > 1e-12
-                        ? dOut.normalized() : fallback();
+                    dIn = piece.derivative(piece.knotMin(), 1);
+                    dOut = piece.derivative(piece.knotMax(), 1);
                 } catch (...) {
-                    tStart[i] = tEnd[i] = fallback();
+                    dIn = dOut = fallback();
                 }
             }
-        }
-        for (size_t i = 0; i + 1 < N; ++i) {
-            double dot = tEnd[i].dot(tStart[i + 1]);
-            dot = std::clamp(dot, -1.0, 1.0);
-            out[i + 1] = std::sqrt(
-                std::max(0.0, (1.0 - dot) / 2.0));
+            out[i].first = dIn.norm() > 1e-12 ? dIn.normalized() : fallback();
+            out[i].second = dOut.norm() > 1e-12
+                ? dOut.normalized() : fallback();
         }
         return out;
     }
@@ -1010,6 +1033,54 @@ public:
                         curves[curveIdx], seg, Dim);
                 }
                 ++curveIdx;
+            }
+        }
+
+        // Step 1c: Canonical hard-corner split. Multi-span input curves
+        // (native transform-compiled NURBS, G5.2 splines) can carry interior
+        // full-multiplicity knots where the path is position-continuous but
+        // tangent-discontinuous. Corner-velocity contracts apply at piece
+        // junctions only, so a discontinuity hidden inside one piece would
+        // be traversed as if the path were smooth — an instantaneous
+        // velocity-vector jump the scalar profile cannot even represent.
+        // Split every curve at its interior tangent discontinuities into
+        // separate pieces (exact Bézier control-net surgery, no fitting);
+        // junction detection, stamping, blending, and the planner's hard
+        // crossing-velocity splits then apply uniformly. Smooth multi-span
+        // curves (circular arcs, C1 spline input) pass through bitwise
+        // unchanged.
+        //
+        // Sub-pieces replicate the producing segment's source ref and feed.
+        // Dwell corner indices (pre-split curve ordinals) are remapped to
+        // the junction after the producing curve's LAST sub-piece.
+        {
+            std::vector<tether::motion::NurbsCurve> splitCurves;
+            std::vector<SourceReference> splitRefs;
+            std::vector<double> splitFeeds;
+            // For each pre-split curve: the post-split index of the junction
+            // AFTER it (= first sub-piece index of the next curve).
+            std::vector<int> endJunction(curves.size() + 1, 0);
+            for (size_t i = 0; i < curves.size(); ++i) {
+                auto pieces = curves[i].splitAtTangentDiscontinuities();
+                for (auto& piece : pieces) {
+                    splitCurves.push_back(std::move(piece));
+                    splitRefs.push_back(sourceRefs[i]);
+                    splitFeeds.push_back(curveFeeds[i]);
+                }
+                endJunction[i + 1] =
+                    static_cast<int>(splitCurves.size());
+            }
+            if (splitCurves.size() != curves.size()) {
+                for (auto& [corner, dur] : dwells) {
+                    // corner is the pre-split index of the curve the dwell
+                    // follows (-1 = before all motion); the post-split
+                    // junction after curve c is endJunction[c + 1] - 1 in
+                    // curve-ordinal terms (the last sub-piece of c).
+                    corner = corner < 0 ? -1 : endJunction[corner + 1] - 1;
+                }
+                curves = std::move(splitCurves);
+                sourceRefs = std::move(splitRefs);
+                curveFeeds = std::move(splitFeeds);
             }
         }
 

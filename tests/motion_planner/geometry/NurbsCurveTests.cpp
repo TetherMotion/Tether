@@ -449,3 +449,129 @@ TEST(NurbsCurveGeom, FiveDimensionalCurve) {
     EXPECT_NEAR(halves.first.length() + halves.second.length(), L, 1e-8);
     EXPECT_NO_THROW(c.arcDerivatives(0.5, 3));
 }
+
+// ============================================================================
+// splitAtTangentDiscontinuities (issue #76)
+// ============================================================================
+
+namespace {
+
+// Two quadratic Bézier spans joined at full multiplicity, control polygon
+// shaped by the caller through the joint tangent directions.
+NurbsCurve makeTwoSpanQuadratic(const RVec& p0, const RVec& p1, const RVec& p2,
+                                const RVec& p3, const RVec& p4) {
+    return NurbsCurve({p0, p1, p2, p3, p4}, {1., 1., 1., 1., 1.},
+                      {0., 0., 0., 0.5, 0.5, 1., 1., 1.}, 2);
+}
+
+} // namespace
+
+TEST(NurbsCurveGeom, SplitHardCornerProducesTwoExactPieces) {
+    // 90° corner at the join: incoming tangent (1,0), outgoing (0,1).
+    auto curve = makeTwoSpanQuadratic({0., 0.}, {1., 0.}, {2., 0.},
+                                      {2., 1.}, {2., 2.});
+    const auto pieces = curve.splitAtTangentDiscontinuities();
+    ASSERT_EQ(pieces.size(), 2u);
+
+    // Exactness: concatenated pieces reproduce the original curve pointwise.
+    std::mt19937_64 rng(42);
+    std::uniform_real_distribution<double> pick(0.0, 1.0);
+    for (int i = 0; i < 50; ++i) {
+        const double u = pick(rng);
+        const RVec ref = curve.evaluate(u);
+        const RVec got = (u <= 0.5) ? pieces[0].evaluate(u)
+                                    : pieces[1].evaluate(u);
+        expectVecNear(ref, got, 1e-12);
+    }
+    // Junction point is shared bitwise at the split.
+    expectVecNear(pieces[0].endPoint(), pieces[1].startPoint(), 0.0);
+}
+
+TEST(NurbsCurveGeom, SplitCollinearJoinIsNotSplit) {
+    // Control edges at the join are collinear — genuinely C1/G1 continuous.
+    auto curve = makeTwoSpanQuadratic({0., 0.}, {1., 0.}, {2., 0.},
+                                      {3., 0.}, {4., 1.});
+    const auto pieces = curve.splitAtTangentDiscontinuities();
+    ASSERT_EQ(pieces.size(), 1u);
+    // Representation preserved bitwise when nothing splits.
+    EXPECT_EQ(pieces[0].numControlPoints(), curve.numControlPoints());
+    EXPECT_EQ(pieces[0].knots(), curve.knots());
+}
+
+TEST(NurbsCurveGeom, SplitMultiSpanCircularArcUnsplit) {
+    // Sweeps above 2π/3 are multi-span with single interior knots; the spans
+    // lie on one circle, so every join is exactly tangent-continuous.
+    auto arc = NurbsCurve::fromArc(RVec{0.0, 0.0}, 5.0, RVec{1.0, 0.0},
+                                   RVec{0.0, 1.0}, 0.0, kPi);
+    ASSERT_GT(arc.numControlPoints(), 3u); // multi-span input
+    const auto pieces = arc.splitAtTangentDiscontinuities();
+    ASSERT_EQ(pieces.size(), 1u);
+    EXPECT_EQ(pieces[0].numControlPoints(), arc.numControlPoints());
+}
+
+TEST(NurbsCurveGeom, SplitGroupsMaximalC1Runs) {
+    // Three spans: first join smooth, second join a hard corner. Expect two
+    // pieces, the first covering two spans (5 control points for degree 2).
+    // Span A: (0,0)-(1,0)-(2,0); span B: (2,0)-(3,0)-(4,0) collinear join;
+    // span C: (4,0)-(4,1)-(4,2) hard 90° join.
+    NurbsCurve curve(
+        {RVec{0., 0.}, RVec{1., 0.}, RVec{2., 0.}, RVec{3., 0.}, RVec{4., 0.},
+         RVec{4., 1.}, RVec{4., 2.}},
+        {1., 1., 1., 1., 1., 1., 1.},
+        {0., 0., 0., 1., 1., 2., 2., 3., 3., 3.}, 2);
+    const auto pieces = curve.splitAtTangentDiscontinuities();
+    ASSERT_EQ(pieces.size(), 2u);
+    EXPECT_EQ(pieces[0].numControlPoints(), 5u); // two spans merged
+    EXPECT_EQ(pieces[1].numControlPoints(), 3u); // single Bézier span
+    // The merged piece's interior knot survives with full multiplicity.
+    int interiorCount = 0;
+    for (double k : pieces[0].knots()) {
+        if (k == 1.0) ++interiorCount;
+    }
+    EXPECT_EQ(interiorCount, 2);
+    // Exactness on the grouped piece.
+    for (double u : {0.1, 0.5, 0.9, 1.0, 1.5, 1.9}) {
+        expectVecNear(curve.evaluate(u), pieces[0].evaluate(u), 1e-12);
+    }
+    for (double u : {2.1, 2.5, 2.9}) {
+        expectVecNear(curve.evaluate(u), pieces[1].evaluate(u), 1e-12);
+    }
+}
+
+TEST(NurbsCurveGeom, SplitDetectsFullReversal) {
+    // cusp-like reversal at the join: outgoing tangent opposes incoming.
+    auto curve = makeTwoSpanQuadratic({0., 0.}, {1., 0.}, {2., 0.},
+                                      {1., 0.}, {0., 0.});
+    const auto pieces = curve.splitAtTangentDiscontinuities();
+    ASSERT_EQ(pieces.size(), 2u);
+}
+
+TEST(NurbsCurveGeom, SplitIgnoresSubThresholdMicroJoins) {
+    // A tangent break far below the noise-scale default threshold: direction
+    // change of ~1e-11 rad (sin half-angle ~5e-12 < 1e-9) stays unsplit.
+    const double tiny = 1e-11;
+    auto curve = makeTwoSpanQuadratic({0., 0.}, {1., 0.}, {2., 0.},
+                                      {3., 2. * tiny}, {4., 4. * tiny});
+    const auto pieces = curve.splitAtTangentDiscontinuities();
+    ASSERT_EQ(pieces.size(), 1u);
+    // ...but with a tighter threshold the same join must split — proving
+    // the threshold is the detection dial, not a hard-coded constant.
+    const auto fine = curve.splitAtTangentDiscontinuities(1e-12);
+    ASSERT_EQ(fine.size(), 2u);
+}
+
+TEST(NurbsCurveGeom, SplitPreservesRationalWeights) {
+    // Rational composite: non-unit weights must carry into both pieces.
+    NurbsCurve curve(
+        {RVec{0., 0.}, RVec{1., 0.}, RVec{2., 0.}, RVec{2., 1.}, RVec{2., 2.}},
+        {1., 0.7, 1.3, 0.9, 1.1},
+        {0., 0., 0., 0.5, 0.5, 1., 1., 1.}, 2);
+    const auto pieces = curve.splitAtTangentDiscontinuities();
+    ASSERT_EQ(pieces.size(), 2u);
+    for (double u : {0.05, 0.3, 0.49}) {
+        expectVecNear(curve.evaluate(u), pieces[0].evaluate(u), 1e-12);
+    }
+    for (double u : {0.51, 0.8, 0.99}) {
+        expectVecNear(curve.evaluate(u), pieces[1].evaluate(u), 1e-12);
+    }
+}

@@ -621,3 +621,257 @@ TEST(MotionExecutor, NativeNurbsMultiSpanRepeatedKnotsPlan)
     ASSERT_NO_THROW(ex.flush());
     ASSERT_EQ(sink.plans.size(), 1u);
 }
+
+namespace {
+
+/// Sink retaining full plans (shared by the interior-corner tests).
+struct NurbsRetainingSink : IPlanSink<4, double> {
+    std::vector<std::unique_ptr<MotionPlanner::MotionPlan<4, double>>> plans;
+    void onPlan(MotionPlanner::MotionPlan<4, double> plan,
+                double) override
+    {
+        plans.push_back(std::make_unique<
+            MotionPlanner::MotionPlan<4, double>>(std::move(plan)));
+    }
+};
+
+/// Profile state at the first time the arc length reaches sTarget,
+/// located by bisection (uniform time sampling is not spatially uniform
+/// near velocity dips).
+inline auto stateAtArcLength(
+    const MotionPlanner::MotionPlan<4, double>& plan, double sTarget)
+{
+    const double duration = plan.totalDuration();
+    double lo = 0.0, hi = duration;
+    for (int it = 0; it < 100; ++it) {
+        const double mid = 0.5 * (lo + hi);
+        if (plan.evaluateAt(mid).arcLength < sTarget)
+            lo = mid;
+        else
+            hi = mid;
+    }
+    return plan.evaluateAt(0.5 * (lo + hi));
+}
+
+/// Bed-mesh-like two-span quadratic in the XZ subspace: X advances linearly
+/// while Z follows piecewise parabolas whose slopes break by `slopeBreak`
+/// at the join. The join sits at X = 5mm of a 10mm curve.
+struct MeshCornerCurve {
+    std::vector<Vec<4>> cps;
+    std::vector<double> knots{0., 0., 0., 0.5, 0.5, 1., 1., 1.};
+    std::vector<double> weights{1., 1., 1., 1., 1.};
+};
+
+/// Quadratic two-span curve in the XY plane with control edges arranged for
+/// a prescribed direction change at the join: incoming edge along +X,
+/// outgoing edge rotated by `turnRad`. Span lengths are symmetric so the
+/// join sits mid-curve; the corner point is (4,0).
+inline std::vector<Vec<4>> cornerControlPolygon(double turnRad)
+{
+    const double c = std::cos(turnRad), s = std::sin(turnRad);
+    return {
+        vec4(0., 0., 0., 0.),
+        vec4(2., 0., 0., 0.),
+        vec4(4., 0., 0., 0.),
+        vec4(4. + 2. * c, 2. * s, 0., 0.),
+        vec4(4. + 4. * c, 4. * s, 0., 0.),
+    };
+}
+
+} // namespace
+
+TEST(MotionExecutor, InteriorHardCornerStopsInExactStopMode)
+{
+    // THE #76 regression: a single multi-span NURBS input move with a
+    // genuine 90° tangent break at an interior full-multiplicity knot.
+    // Before the canonical split, the corner was hidden inside one piece
+    // and the scalar profile crossed it at speed — an unrepresentable
+    // instantaneous velocity-vector jump. ExactStop must certify v = 0
+    // at the corner arc length.
+    NurbsRetainingSink sink;
+    auto cfg = makeConfig();
+    cfg.plan.blendTolerance = 0.0;
+    cfg.limits.path.maxCentripetalAcceleration = 1000.0;
+    MotionExecutor<4> ex(sink, cfg);
+    ex.setPosition(vec4(0., 0., 0., 0.));
+
+    ex.moveNurbs(cornerControlPolygon(0.5 * M_PI), {1., 1., 1., 1., 1.},
+                 {0., 0., 0., 0.5, 0.5, 1., 1., 1.}, 2, 1800.);
+    ex.flush();
+
+    ASSERT_EQ(sink.plans.size(), 1u);
+    const auto& plan = *sink.plans[0];
+    ASSERT_GT(plan.totalDuration(), 0.);
+
+    // Span 1 is a collinear quadratic Bézier — geometrically a straight
+    // 4 mm line — so the corner sits at arc length exactly 4.0.
+    const auto st = stateAtArcLength(plan, 4.0);
+    EXPECT_NEAR(st.arcLength, 4.0, 1e-7);
+    EXPECT_NEAR(st.position[0], 4.0, 1e-6);
+    EXPECT_NEAR(st.position[1], 0.0, 1e-6);
+    EXPECT_NEAR(std::abs(st.pathVelocity), 0.0, 1e-6);
+}
+
+TEST(MotionExecutor, InteriorMicroCornerFastInJunctionDeviationMode)
+{
+    // Contract for tiny mesh-slope discontinuities: a 30 millirad slope
+    // break (a STEEP bed mesh) must pass at essentially unrestricted
+    // speed in junction-deviation mode — the velocity-vector change is
+    // physically tiny and the geometric blend radius is large. This
+    // regression also pins the corrected interior-angle formula: the
+    // inverted (complementary-angle) version limited this corner to
+    // ~1.5 mm/s.
+    NurbsRetainingSink sink;
+    auto cfg = makeConfig();
+    cfg.plan.blendTolerance = 0.0;
+    cfg.plan.cornerVelocityMode =
+        MotionPlanner::CornerVelocityMode::JunctionDeviation;
+    cfg.plan.junctionDeviation = 0.02;
+    cfg.limits.path.maxCentripetalAcceleration = 3000.0;
+    MotionExecutor<4> ex(sink, cfg);
+    ex.setPosition(vec4(0., 0., 0., 0.));
+
+    ex.moveNurbs(cornerControlPolygon(0.03), {1., 1., 1., 1., 1.},
+                 {0., 0., 0., 0.5, 0.5, 1., 1., 1.}, 2, 1800.);
+    ex.flush();
+
+    ASSERT_EQ(sink.plans.size(), 1u);
+    const auto& plan = *sink.plans[0];
+    ASSERT_GT(plan.totalDuration(), 0.);
+
+    const auto st = stateAtArcLength(plan, 4.0);
+    EXPECT_NEAR(st.arcLength, 4.0, 1e-7);
+    // Feed is 30 mm/s; the micro-corner must not dip below 80% of it.
+    EXPECT_GT(std::abs(st.pathVelocity), 24.0);
+}
+
+TEST(MotionExecutor, InteriorSharpCornerJunctionDeviationMatchesFormula)
+{
+    // A genuine 90° interior corner in junction-deviation mode: crossing
+    // speed must match sqrt(a·jd/(√2−1)) — the square-corner relation.
+    NurbsRetainingSink sink;
+    auto cfg = makeConfig();
+    cfg.plan.blendTolerance = 0.0;
+    cfg.plan.cornerVelocityMode =
+        MotionPlanner::CornerVelocityMode::JunctionDeviation;
+    cfg.plan.junctionDeviation = 0.05;
+    cfg.limits.path.maxCentripetalAcceleration = 1000.0;
+    MotionExecutor<4> ex(sink, cfg);
+    ex.setPosition(vec4(0., 0., 0., 0.));
+
+    ex.moveNurbs(cornerControlPolygon(0.5 * M_PI), {1., 1., 1., 1., 1.},
+                 {0., 0., 0., 0.5, 0.5, 1., 1., 1.}, 2, 1800.);
+    ex.flush();
+
+    ASSERT_EQ(sink.plans.size(), 1u);
+    const auto& plan = *sink.plans[0];
+    const auto st = stateAtArcLength(plan, 4.0);
+    EXPECT_NEAR(st.arcLength, 4.0, 1e-7);
+    EXPECT_NEAR(std::abs(st.pathVelocity),
+                std::sqrt(1000.0 * 0.05 / (std::sqrt(2.0) - 1.0)), 0.35);
+}
+
+TEST(MotionExecutor, NearReversalStopsInJunctionDeviationMode)
+{
+    // The complementary-angle inversion allowed near-reversals at full
+    // speed (1255 mm/s for 179° in the old formula where upstream allows
+    // 0.7 mm/s). A 179° turn is geometrically a cusp: no finite tangent
+    // blend exists, so the crossing speed must collapse towards zero.
+    NurbsRetainingSink sink;
+    auto cfg = makeConfig();
+    cfg.plan.blendTolerance = 0.0;
+    cfg.plan.cornerVelocityMode =
+        MotionPlanner::CornerVelocityMode::JunctionDeviation;
+    cfg.plan.junctionDeviation = 0.05;
+    cfg.limits.path.maxCentripetalAcceleration = 1000.0;
+    MotionExecutor<4> ex(sink, cfg);
+    ex.setPosition(vec4(0., 0., 0., 0.));
+
+    ex.moveNurbs(cornerControlPolygon(M_PI - 0.03), {1., 1., 1., 1., 1.},
+                 {0., 0., 0., 0.5, 0.5, 1., 1., 1.}, 2, 1800.);
+    ex.flush();
+
+    ASSERT_EQ(sink.plans.size(), 1u);
+    const auto& plan = *sink.plans[0];
+    const auto st = stateAtArcLength(plan, 4.0);
+    EXPECT_NEAR(st.arcLength, 4.0, 1e-7);
+    // Upstream-reference speed for 179° at jd=0.05, a=1000: ~0.9 mm/s.
+    EXPECT_LT(std::abs(st.pathVelocity), 2.0);
+}
+
+TEST(MotionExecutor, SmoothMultiSpanNurbsDoesNotStopAtSpans)
+{
+    // Guard the other direction: a genuinely C1 multi-span curve must not
+    // acquire any junction constraint from the canonical split — the spans
+    // stay inside one piece bitwise and the profile never dips.
+    NurbsRetainingSink sink;
+    auto cfg = makeConfig();
+    cfg.plan.blendTolerance = 0.0;
+    cfg.limits.path.maxCentripetalAcceleration = 1000.0;
+    MotionExecutor<4> ex(sink, cfg);
+    ex.setPosition(vec4(0., 0., 0., 0.));
+
+    // Collinear control polygon edges at the join: exactly G1-continuous.
+    ex.moveNurbs({vec4(0., 0., 0., 0.), vec4(2.5, 0., 1., 0.),
+                  vec4(5., 0., 1., 0.), vec4(7.5, 0., 1., 0.),
+                  vec4(10., 0., 0., 0.)},
+                 {1., 1., 1., 1., 1.},
+                 {0., 0., 0., 0.5, 0.5, 1., 1., 1.}, 2, 1800.);
+    ex.flush();
+
+    ASSERT_EQ(sink.plans.size(), 1u);
+    const auto& plan = *sink.plans[0];
+    const double duration = plan.totalDuration();
+    ASSERT_GT(duration, 0.);
+    // Mid-cruise the profile must reach a substantial fraction of the feed.
+    double vmax = 0.0;
+    for (int i = 0; i <= 400; ++i) {
+        vmax = std::max(vmax,
+            std::abs(plan.evaluateAt(duration * i / 400.0).pathVelocity));
+    }
+    EXPECT_GT(vmax, 20.0);
+}
+
+TEST(MotionExecutor, InteriorHardCornerBlendsWithinToleranceInBlendMode)
+{
+    // Blending contract: with certified geometric blending enabled the
+    // interior hard corner is rounded within the blend tolerance and the
+    // profile no longer stops — the defined escape from exact-stop cost.
+    NurbsRetainingSink sink;
+    auto cfg = makeConfig();
+    cfg.plan.blendTolerance = 0.1;
+    cfg.limits.path.maxCentripetalAcceleration = 1000.0;
+    MotionExecutor<4> ex(sink, cfg);
+    ex.setPosition(vec4(0., 0., 0., 0.));
+
+    ex.moveNurbs(cornerControlPolygon(0.5 * M_PI), {1., 1., 1., 1., 1.},
+                 {0., 0., 0., 0.5, 0.5, 1., 1., 1.}, 2, 1800.);
+    ex.flush();
+
+    ASSERT_EQ(sink.plans.size(), 1u);
+    const auto& plan = *sink.plans[0];
+    const double duration = plan.totalDuration();
+    ASSERT_GT(duration, 0.);
+
+    // The profile must carry nonzero speed everywhere in the corner
+    // region (arc length 4 ± 1 mm): blending exists precisely to avoid
+    // the exact stop.
+    double minV = std::numeric_limits<double>::max();
+    for (int i = 0; i <= 2000; ++i) {
+        const auto st = plan.evaluateAt(duration * i / 2000.0);
+        if (st.arcLength > 3.0 && st.arcLength < 5.0)
+            minV = std::min(minV, std::abs(st.pathVelocity));
+    }
+    EXPECT_GT(minV, 1.0);
+
+    // The corner point (4,0) itself is intentionally departed from —
+    // bounded by the blend tolerance.
+    double minDist = std::numeric_limits<double>::max();
+    for (int i = 0; i <= 2000; ++i) {
+        const auto pos = plan.positionAt(duration * i / 2000.0);
+        minDist = std::min(minDist,
+            std::hypot(pos[0] - 4.0, pos[1]));
+    }
+    EXPECT_GT(minDist, 1e-3);
+    EXPECT_LT(minDist, 0.1 + 1e-3);
+}

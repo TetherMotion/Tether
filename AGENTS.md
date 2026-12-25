@@ -241,6 +241,28 @@ corner velocities + dwell points) →
   whose derivative control differences round to zero. Multi-span repeated
   knots are regression-pinned in `MotionExecutorTests.cpp` and
   `NurbsCurveTests.cpp`.
+- **Interior C0 knots (issue #76)**: multi-span NURBS inputs are
+  canonicalized in `PathBuilderAdapter::build` by
+  `NurbsCurve::splitAtTangentDiscontinuities` — exact Bézier control-net
+  surgery at interior full-multiplicity knots whose one-sided unit
+  tangents differ (no fitting, bitwise passthrough for genuinely C1
+  curves like arcs). Tangent comparison uses the chord form
+  `|t1−t2|/2` — cancellation-free down to micro-corners where the
+  dot-product form rounds to zero below ~1e-8 rad. Collinear joins
+  (sin half-angle < 1e-10) are NOT split, so redundant knots don't
+  force spurious stops. The split pieces make interior hard corners
+  first-class planner junctions: `exact_stop` enforces zero vector
+  velocity, `junction_deviation` admits the corner speed, blending
+  rounds within tolerance — uniformly for piece boundaries and interior
+  knots. CRITICAL fix that came with this: the geometric
+  junction-deviation corner velocity used the COMPLEMENTARY angle —
+  inverted vs upstream Klipper (micro-corners crawled at ~1 mm/s while
+  near-reversals passed nearly unrestricted). Correct upstream
+  semantics: sin(θ/2) with θ the interior angle = `0.5·|tEnd + tStart|`
+  in chord form (π straight, π/2 quarter turn, 0 reversal — shallow
+  corners fast, reversals stop). Regression-pinned in
+  `MotionExecutorTests.cpp` (`Interior*`) and TetherKlipper's
+  `MeshCrossing*CornerContractEndToEnd`.
 - **Solver model**: one scalar `(V, A, J, snap)` bound per piece via
   `globalBounds()` over the *certified* envelope's candidate set. Pure
   time-optimal weights first run `solveSplitTopra`: exact split positions

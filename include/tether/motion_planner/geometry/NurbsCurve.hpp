@@ -220,6 +220,35 @@ public:
      */
     std::vector<NurbsCurve> bezierDecompose() const;
 
+    /**
+     * @brief Split the curve at interior tangent discontinuities.
+     *
+     * Detection is exact: the curve is Bézier-decomposed (closed-form knot
+     * insertion) and at every span join the end/start tangent directions
+     * are compared. Rational end tangents run along the control-polygon
+     * edges (the weights scale magnitude, not direction), so no numerical
+     * differentiation is involved. A join whose tangent angle has
+     * sin(half-angle) >= @p sinHalfThetaEps is a hard corner.
+     *
+     * The result is a sequence of clamped multi-span pieces whose
+     * concatenation reproduces this curve EXACTLY: pieces are reassembled
+     * directly from the Bézier control net (full-multiplicity joins), no
+     * re-fitting or approximation is involved. Interior joins smoother
+     * than the threshold stay inside their piece — the pieces are the
+     * maximal C1-continuous runs of the curve.
+     *
+     * Returns {*this} (representation preserved bitwise, including any
+     * circular-arc detection) when no discontinuity is found, so the
+     * common smooth case costs one decomposition and nothing else.
+     *
+     * The default threshold separates floating-point noise (~1e-12 for
+     * exactly-constructed C1 joins) from physical tangent jumps: even a
+     * shallow bed-mesh slope break of 1e-4 rad has sin(half-angle)
+     * ~5e-5, five orders of magnitude above the noise floor.
+     */
+    std::vector<NurbsCurve> splitAtTangentDiscontinuities(
+        double sinHalfThetaEps = 1e-9) const;
+
 private:
     // Homogeneous control point: (w·P, w) with dim+1 ≤ 6 components.
     struct HomPoint {
