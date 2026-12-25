@@ -23,6 +23,7 @@
 #if TETHER_ENABLE_SII
 #include "tether/sii/SIIParser.hpp"
 #include "tether/sii/EEPROMReactor.hpp"
+#include "tether/ethercat/BeckhoffFleet.hpp"
 #endif
 
 namespace EtherCAT {
@@ -49,6 +50,24 @@ static std::string latin1ToUtf8(const char* str) {
         }
     }
     return out;
+}
+
+/**
+ * Fill `device_name` from the Beckhoff ESI catalog when the SII strings did
+ * not provide one but the exact vendor/product/revision triple is catalogued.
+ * This keeps terminals such as EL2904 identifiable even when the device name
+ * string is absent or unreadable.
+ */
+static void applyCatalogDeviceName(DiscoveredSlave& out,
+                                   uint32_t vendor_id,
+                                   uint32_t product_code,
+                                   uint32_t revision_number) {
+    if (out.device_name && !out.device_name->empty()) return;
+    const auto* d = ::tether::ethercat::beckhoff::detail::deviceForIdentity(
+        vendor_id, product_code, revision_number);
+    if (d && d->part && d->part[0] != '\0') {
+        out.device_name = d->part;
+    }
 }
 #endif
 
@@ -394,6 +413,11 @@ void SlaveDiscoveryManager::readSlaveSii(DiscoveredSlave& out,
                 out.eeprom_size_kbits = data.eeprom_size_kbits;
             }
 
+            if (all || opts.has(DiscoveryOption::DeviceNames)) {
+                applyCatalogDeviceName(out, data.identity.vendor_id,
+                                       data.identity.product_code,
+                                       data.identity.revision_number);
+            }
             return;
         }
         // parseCategories failed — fall through to shallow reads
@@ -462,6 +486,22 @@ void SlaveDiscoveryManager::readSlaveSii(DiscoveredSlave& out,
         if (sii.readWord(SII::SII_SIZE_INFO, sz)) {
             out.eeprom_size_kbits = sz;
         }
+    }
+
+    // Shallow fallback for the same catalog-name resolution used on the
+    // deep path (relevant when the category parse failed).
+    if (all || opts.has(DiscoveryOption::DeviceNames)) {
+        auto identityWord = [&](uint16_t addr, std::optional<uint32_t> current,
+                                uint32_t& dst) {
+            uint32_t v = 0;
+            if (sii.readDWord(addr, v)) dst = v;
+            else dst = current.value_or(0);
+        };
+        uint32_t vendor = 0, product = 0, revision = 0;
+        identityWord(SII::SII_VENDOR_ID, out.vendor_id, vendor);
+        identityWord(SII::SII_PRODUCT_CODE, out.product_code, product);
+        identityWord(SII::SII_REVISION, out.revision_number, revision);
+        applyCatalogDeviceName(out, vendor, product, revision);
     }
 #else
     (void)opts;

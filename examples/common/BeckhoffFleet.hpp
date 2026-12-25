@@ -60,6 +60,7 @@ using tether::ethercat::beckhoff::detail::fleetInfosFromText;
 using tether::ethercat::beckhoff::detail::fleetInfosFromFile;
 using tether::ethercat::beckhoff::detail::FleetScanSlave;
 using tether::ethercat::beckhoff::detail::FleetScanResult;
+using tether::ethercat::beckhoff::detail::deviceForIdentity;
 using tether::ethercat::beckhoff::detail::fleetModuleForProduct;
 using tether::ethercat::beckhoff::detail::fleetIsCouplerProduct;
 using tether::ethercat::beckhoff::detail::fleetTextFromScan;

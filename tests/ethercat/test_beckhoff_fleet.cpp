@@ -242,6 +242,42 @@ TEST(FleetScan, ProductLookup) {
     EXPECT_FALSE(d::fleetIsCouplerProduct(b::kEL1014Product));
 }
 
+TEST(FleetScan, ExactIdentityLookup) {
+    namespace d = tether::examples::detail;
+    namespace b = beckhoff_ids;
+    const auto* el2904 = d::deviceForIdentity(b::kVendor, 0x0B583052u,
+                                              0x00130000u);
+    ASSERT_NE(el2904, nullptr);
+    EXPECT_EQ(std::string(el2904->part), "EL2904");
+
+    // Revision and vendor are part of the match, not just product.
+    EXPECT_EQ(d::deviceForIdentity(b::kVendor, 0x0B583052u, 0x00120000u),
+              nullptr);
+    EXPECT_EQ(d::deviceForIdentity(0x00001234u, 0x0B583052u, 0x00130000u),
+              nullptr);
+}
+
+TEST(FleetScan, RevisionAwareTextFromScan) {
+    namespace d = tether::examples::detail;
+    namespace b = beckhoff_ids;
+    std::vector<d::FleetScanSlave> chain = {
+        {b::kVendor, b::kEK1100Product, ""},
+        // EL2904 with no SII name: exact V/P/R still resolves the part.
+        {b::kVendor, 0x0B583052u, "", 0x00130000u},
+        // Catalogued infrastructure (EJ1100) is not a fleet module.
+        {b::kVendor, 0x044C2852u, "", 0x00110000u},
+        // Same product/revision under a different vendor is not Beckhoff.
+        {0x00001234u, b::kEL1014Product, "", 0x0013000au},
+    };
+    const auto r = d::fleetTextFromScan(chain);
+    EXPECT_EQ(r.text, "EK1100\nEL2904\n");
+    EXPECT_EQ(r.couplers, 1u);
+    EXPECT_EQ(r.modules, 1u);
+    ASSERT_EQ(r.unknown.size(), 2u);
+    EXPECT_EQ(r.unknown[0].product, 0x044C2852u);
+    EXPECT_EQ(r.unknown[1].vendor, 0x00001234u);
+}
+
 TEST(FleetScan, TextFromScanRoundTrip) {
     namespace d = tether::examples::detail;
     namespace b = beckhoff_ids;

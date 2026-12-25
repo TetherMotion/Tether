@@ -142,6 +142,26 @@ TEST(SiiProcessTopology, TopologyAssignsCouplerSegmentedKeys) {
     EXPECT_FALSE(topo_result[1].entries.empty());
 }
 
+TEST(SiiProcessTopology, PartForSlaveUsesExactCatalogIdentity) {
+    namespace ids = tether::ethercat::beckhoff::ids;
+    DiscoveredSlave s;
+    s.vendor_id = ids::kVendor;
+    s.product_code = ids::kEK1100Product;
+    s.revision_number = 0x00120000u;
+    // EK1100 is not in the terminal-driver registries, so this can only come
+    // from the exact vendor/product/revision catalog match — no SII strings.
+    EXPECT_EQ(topo::partForSlave(s), "EK1100");
+
+    s.product_code = 0x0B583052u;   // EL2904
+    s.revision_number = 0x00130000u;
+    EXPECT_EQ(topo::partForSlave(s), "EL2904");
+
+    // A non-catalogued revision falls back to the product-keyed path.
+    s.product_code = ids::kEK1100Product;
+    s.revision_number = 0x00130000u;
+    EXPECT_EQ(topo::partForSlave(s), "P044C2C52");
+}
+
 TEST(SiiProcessTopology, DeepSiiUsableRejectsEmptyDiscovery) {
     EXPECT_FALSE(topo::deepSiiUsable({}));
     DiscoveredSlave s;  // identity missing -> unusable

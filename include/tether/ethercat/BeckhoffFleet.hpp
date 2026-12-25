@@ -17,8 +17,8 @@
  *     PDO endpoint keys auto-suffix (`el1014.c1`, `el1014.c1.2`, …)
  *   - detail::fleetTextFromScan/fleetModuleForProduct/
  *     fleetIsCouplerProduct: inverse mapping — discovered
- *     (vendor, product) identities back onto fleet text, for bus
- *     autodiscovery (`tplc-ec-pump --scan` / `--fleet auto`)
+ *     (vendor, product[, revision]) identities back onto fleet text,
+ *     for bus autodiscovery (`tplc-ec-pump --scan` / `--fleet auto`)
  *   - detail::fleetTextFromInfos: canonical re-emit of resolved
  *     FleetSlaveInfos (stable artifact for .fleet files)
  *
@@ -33,6 +33,7 @@
 #include <cstdint>
 #include <fstream>
 #include <map>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <cstring>
@@ -174,6 +175,19 @@ inline const FleetModuleType* fleetModuleType(const std::string& name) {
 }
 
 namespace esi = ::EtherCAT::Beckhoff::Esi;
+
+/// Exact Beckhoff catalog device for a discovered vendor/product/revision
+/// triple, or nullptr when the triple is not Beckhoff or is not catalogued.
+/// Unlike findByProduct(), this never confuses revisions or order variants.
+inline const esi::DeviceDef* deviceForIdentity(uint32_t vendor,
+                                              uint32_t product,
+                                              uint32_t revision) {
+    if (vendor != ids::kVendor) return nullptr;
+    for (const auto& d : esi::kDevices) {
+        if (d.product_code == product && d.revision == revision) return &d;
+    }
+    return nullptr;
+}
 
 struct EsiChannelLayout {
     uint16_t txBytes = 0, rxBytes = 0;
@@ -326,11 +340,13 @@ fleetInfosFromFile(const std::string& path, std::string* err = nullptr) {
    `--fleet auto`) instead of a hand-written fleet file. */
 
 /// One discovered slave's identity, reduced to what the catalog
-/// resolves. `name` is the optional SII device name (display only).
+/// resolves. `name` is the optional SII device name (display only);
+/// `revision` enables the exact vendor/product/revision catalog match.
 struct FleetScanSlave {
-    uint32_t    vendor  = 0;
-    uint32_t    product = 0;
-    std::string name;
+    uint32_t               vendor   = 0;
+    uint32_t               product  = 0;
+    std::string            name;
+    std::optional<uint32_t> revision;
 };
 
 struct FleetScanResult {
@@ -364,13 +380,35 @@ inline FleetScanResult fleetTextFromScan(
     const std::vector<FleetScanSlave>& slaves) {
     FleetScanResult r;
     for (const auto& s : slaves) {
+        if (s.vendor != ids::kVendor) {
+            r.unknown.push_back(s);
+            continue;
+        }
         if (fleetIsCouplerProduct(s.product)) {
             r.text += "EK1100\n";
             ++r.couplers;
             continue;
         }
-        if (const esi::DeviceDef* t = fleetModuleForProduct(s.product)) {
-            r.text += t->part;
+
+        /* Prefer the exact vendor/product/revision catalog entry when the
+           scan carried a revision.  A catalogued non-module (entry_count 0)
+           stays unresolved rather than falling through to a different
+           revision's process image; only a completely unknown triple may
+           use the legacy product-only lookup. */
+        const esi::DeviceDef* module = nullptr;
+        if (s.revision) {
+            if (const auto* d = deviceForIdentity(s.vendor, s.product,
+                                                  *s.revision)) {
+                if (d->entry_count != 0) module = d;
+            } else {
+                module = fleetModuleForProduct(s.product);
+            }
+        } else {
+            module = fleetModuleForProduct(s.product);
+        }
+
+        if (module) {
+            r.text += module->part;
             r.text += '\n';
             ++r.modules;
             continue;

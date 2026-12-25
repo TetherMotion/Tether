@@ -130,6 +130,20 @@ inline std::string fallbackPart(uint32_t product) {
 }
 
 inline std::string partForSlave(const EtherCAT::DiscoveredSlave& s) {
+    /* An exact vendor/product/revision catalog hit is authoritative and does
+       not depend on any SII string being present.  Order-option suffixes are
+       stripped so endpoint keys keep the canonical family spelling. */
+    if (s.vendor_id && s.product_code && s.revision_number) {
+        if (const auto* d = tether::ethercat::beckhoff::detail::deviceForIdentity(
+                *s.vendor_id, *s.product_code, *s.revision_number);
+            d && d->part) {
+            std::string part = d->part;
+            const size_t dash = part.find('-');
+            if (dash != std::string::npos) part.resize(dash);
+            if (!part.empty()) return part;
+        }
+    }
+
     const uint32_t product = s.product_code.value_or(0);
     if (const auto* d = lookupBeckhoffIdentity(product); d && d->name)
         return d->name;
