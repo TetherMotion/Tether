@@ -84,6 +84,8 @@ static std::string moduleStates(
         for (size_t k = 0; k < mod.channelCount(); ++k) {
             if (k) out += ",";
             out += std::format("{:+d}", mod.value(k));
+            if (mod.hasStatus(k))
+                out += std::format("[st=0x{:04X}]", mod.status(k));
         }
     }
     return out;
