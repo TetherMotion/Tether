@@ -237,13 +237,25 @@ Findings from live bring-up against an EK1100 chain with EL1904
   `0xF050:2`=200 (watchdog ms), `0xF010:2`=200.
 - `0xF880` — `:1` u32 `0x00260988` (same value as `0xF980:2`),
   `:2`=`0x1021`, `:3`=`0x0914`. **Writable but guarded**: write aborts
-  `0x08000021` (local control) — the formal parameter-injection path
-  the TwinSAFE logic terminal would use.
+  `0x08000021` (local control) in both OP and SafeOp regardless of
+  value — the formal parameter-injection path the TwinSAFE logic
+  terminal would use.
+- `0xF008` — u32, **writable** (verified: write + read-back). Its
+  role is unknown (possibly a command/mode register); keep it at 0 —
+  the EL1904 reads `0`.
 - `0xF980` — `:1` safety address, `:2` 4-byte connection parameter.
 - `0x6000`/`0x7000`/`0x7001`/`0x7010` — the PDO-mapped objects above,
   SDO-readable, output objects SDO-write-rejected.
 - `0x10E0` (store code / project CRC) and `0x10F3` (diagnosis
   history) do **not** exist on this unit.
+
+EL1904 (the fully operational input terminal) for comparison:
+`0xF880:1`=`0xF980:2`=`0x0011D6B0` (device-specific, no `:2`/`:3`),
+`0x8000` has only `:1`, `0xA000` identical baseline, `0xF008`=`0`.
+It runs cyclic ProcessData with the same empty parameterization —
+"no stored project" alone does not block an *input* terminal; the
+output terminal's extra gate is a terminal error and/or the missing
+ErrAck.
 
 ### App-parameter content validation
 

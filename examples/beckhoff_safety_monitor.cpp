@@ -469,6 +469,11 @@ int main(int argc, char** argv) {
         .help("Standard (non-safe) output bytes at the tail of SM2, hex, "
               "e.g. \"03 00\" — poked after each exchange")
         .default_value(std::string{});
+    program.add_argument("--sdo-read")
+        .help("SDO read, repeatable: \"index:subindex[:len]\" "
+              "e.g. --sdo-read 800E:3")
+        .default_value(std::vector<std::string>{})
+        .append();
     program.add_argument("--sdo-write")
         .help("SDO write, repeatable: \"index:subindex:hexbytes\" "
               "e.g. --sdo-write 1011:1:6C6F6164")
@@ -683,6 +688,37 @@ int main(int argc, char** argv) {
     }
 
     applySdoWrites(program.get<std::vector<std::string>>("--sdo-write"));
+
+    for (const auto& spec :
+         program.get<std::vector<std::string>>("--sdo-read")) {
+        unsigned index = 0, sub = 0, len = 16;
+        const int n = std::sscanf(spec.c_str(), "%x:%x:%u", &index, &sub,
+                                  &len);
+        if (n < 2) {
+            TETHER_LOGE(TAG, "bad sdo-read spec '{}'", spec);
+            continue;
+        }
+        std::vector<uint8_t> buf(len, 0);
+        size_t size = buf.size();
+        auto& sl = safe.slave();
+        auto err = sl.sdoRead(static_cast<uint16_t>(index),
+                              static_cast<uint8_t>(sub),
+                              buf.data(), size);
+        if (err != EtherCAT::SlaveError::Ok) {
+            TETHER_LOGI(TAG, "SDO read 0x{:04X}:{} -> {} abort=0x{:08X}",
+                        index, sub, static_cast<int>(err),
+                        sl.lastSdoAbortCode());
+        } else {
+            std::string hex;
+            char b[4];
+            for (size_t i = 0; i < size; ++i) {
+                snprintf(b, sizeof(b), "%02X", buf[i]);
+                hex += b;
+            }
+            TETHER_LOGI(TAG, "SDO read 0x{:04X}:{} = {} byte(s): 0x{}",
+                        index, sub, size, hex);
+        }
+    }
 
     for (const auto& spec :
          program.get<std::vector<std::string>>("--apwr")) {
