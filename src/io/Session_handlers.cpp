@@ -94,7 +94,8 @@ void putEntryType(BufWriter& w, const EntryView& e, const SchemaCatalog* catalog
     w.putU8(schemaTyped ? 0 : static_cast<uint8_t>(e.valueType()));
     w.putU8(schemaTyped ? 0 : static_cast<uint8_t>(e.elementType()));
     w.putU8(schemaTyped ? 0 : e.valueSize());
-    w.putU16(schemaTyped ? 0 : e.maxValueSize());
+    // Flat entries are capped at MAX_FLAT_VALUE_SIZE by Registry::add*, so this fits U16.
+    w.putU16(schemaTyped ? 0 : static_cast<uint16_t>(e.maxValueSize()));
 }
 
 } // namespace

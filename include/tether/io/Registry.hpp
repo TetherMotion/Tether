@@ -82,6 +82,10 @@ using VarWriteFn = std::function<void(const void* src, size_t len)>;
 // ---------------------------------------------------------------------------
 
 /**A single parameter definition. */
+/**Largest maxValueSize of a flat (non-schema) entry: its descriptor carries
+ * max_value_size as U16 on the wire. Schema-typed entries have no such cap. */
+inline constexpr uint32_t MAX_FLAT_VALUE_SIZE = 0xFFFF;
+
 struct ParamEntry {
     uint64_t    id;
     std::string name;
@@ -92,7 +96,11 @@ struct ParamEntry {
     WriteFn     writeFn; /**< nullptr = read-only parameter */
     VarReadFn   varReadFn; /**< For String/Binary */
     VarWriteFn  varWriteFn; /**< For String/Binary */
-    uint16_t    maxValueSize = 0; /**< 0 for fixed-size; max bytes for variable-length */
+    /**0 for fixed-size; max bytes for variable-length. 32-bit so schema-typed
+     * values (e.g. camera images) can exceed 64 KiB; flat (non-schema)
+     * entries announce it as U16 on the wire and stay <= MAX_FLAT_VALUE_SIZE
+     * (Registry::addParam rejects larger ones). */
+    uint32_t    maxValueSize = 0;
 #if TETHER_IO_METADATA_ENABLED
     std::map<std::string, std::string> metadata;
 #endif
@@ -130,7 +138,8 @@ struct SignalEntry {
     ValueType   valueType;
     ReadFn      readFn;
     VarReadFn   varReadFn;
-    uint16_t    maxValueSize = 0;
+    /**Max bytes for variable-length values; same rules as ParamEntry. */
+    uint32_t    maxValueSize = 0;
 #if TETHER_IO_METADATA_ENABLED
     std::map<std::string, std::string> metadata;
 #endif
@@ -188,7 +197,7 @@ public:
     bool writable() const { return param_ ? param_->writable() : false; }
     uint8_t flags() const { return param_ ? param_->flags() : signal_->flags(); }
     bool isVariableLength() const { return param_ ? param_->isVariableLength() : signal_->isVariableLength(); }
-    uint16_t maxValueSize() const { return param_ ? param_->maxValueSize : signal_->maxValueSize; }
+    uint32_t maxValueSize() const { return param_ ? param_->maxValueSize : signal_->maxValueSize; }
 
     std::string_view name() const {
         return param_ ? std::string_view(param_->name) : std::string_view(signal_->name);

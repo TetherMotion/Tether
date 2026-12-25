@@ -77,7 +77,7 @@ struct CollectSlot {
     uint8_t   valueSize;
     EntryView entry;
     bool      isVariable = false;
-    uint16_t  maxValueSize = 0;
+    uint32_t  maxValueSize = 0;
 };
 
 /**Callback returning current time in microseconds. */

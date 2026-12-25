@@ -6,6 +6,7 @@
  */
 
 #include "tether/io/Session.hpp"
+#include <atomic>
 #include "tether/io/SchemaValueCodec.hpp"
 #include "SLIPStream/Buffer.hpp"
 
@@ -186,8 +187,14 @@ void Session::handleCreateInputStreamReq(const uint8_t* body, size_t len) {
         return;
     }
 
-    if (nextInputStreamId_ == 0) nextInputStreamId_ = 1;
-    const uint32_t streamId = nextInputStreamId_++;
+    // Stream ids must be unique across ALL sessions of the process, not
+    // just within this session: consumers routing input streams by id
+    // (e.g. TetherServerHost's inputStreamOwners_ map) key them globally.
+    // The per-session counter starting at 1 hands id 1 to every
+    // connection, so two clients' streams alias. Ids are opaque tokens —
+    // allocating them from a process-wide counter is backward compatible.
+    static std::atomic<uint32_t> processInputStreamIds{1};
+    const uint32_t streamId = processInputStreamIds.fetch_add(1, std::memory_order_relaxed);
     if (!inputStreamCreateFn_(streamId, manifest->ref, epoch, slot,
                               maxValueSize, maxBatchSize)) {
         sendError(ErrorCode::InternalError, "Input stream rejected");
