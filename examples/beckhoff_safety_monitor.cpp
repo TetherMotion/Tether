@@ -23,7 +23,10 @@
 
 #include <atomic>
 #include <chrono>
+#include <cctype>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <iostream>
 #include <optional>
 #include <string>
@@ -160,9 +163,23 @@ static void runTui(Beckhoff::SafetyTerminal& s,
 }
 #endif // TETHER_HAS_TERMINAL_UI
 
-static void runStream(Beckhoff::SafetyTerminal& s, double duration_sec) {
+static int g_out_byte = -1;
+
+static void runStream(Beckhoff::SafetyTerminal& s, double duration_sec,
+                      bool failsafe_at_data) {
+    bool failsafe_triggered = false;
     Tether::Platform::runCancellableLoop(
         g_cancel, duration_sec, 15, [&](double t) {
+            if (failsafe_at_data && !failsafe_triggered &&
+                s.fsoeState() == FSoE::ConnectionState::Data) {
+                s.fsoe().triggerFailSafe();
+                failsafe_triggered = true;
+                TETHER_LOGI(TAG, "fail-safe triggered on Data state entry");
+            }
+            s.setSafeOutputBit(0, g_out0.load());
+            if (g_out_byte >= 0) {
+                s.setSafeOutputByte(0, static_cast<uint8_t>(g_out_byte));
+            }
             const auto ms = static_cast<uint64_t>(t * 1000.0);
             const bool ok = s.exchange(ms);
             Tether::Utils::printTimestamped(t, statusLine(s, ok));
@@ -251,9 +268,39 @@ static void dumpSafetyCoE(EtherCAT::Slave& sl, uint16_t idx) {
     };
     uint16_t v = 0;
     TETHER_LOGI(TAG, "slave {} CoE 0xF980 (FSoE safety) subindices:", idx);
-    for (uint8_t sub = 0; sub <= 8; ++sub) {
-        if (rd16(0xF980, sub, v)) {
-            TETHER_LOGI(TAG, "  0xF980:{} = 0x{:04X}", sub, v);
+    for (uint8_t sub = 0; sub <= 12; ++sub) {
+        uint8_t buf[64]{};
+        size_t size = sizeof(buf);
+        if (sl.sdoRead(0xF980, sub, buf, size) == EtherCAT::SlaveError::Ok) {
+            std::string hex;
+            char b[4];
+            for (size_t i = 0; i < size; ++i) {
+                snprintf(b, sizeof(b), "%02X", buf[i]);
+                hex += b;
+            }
+            TETHER_LOGI(TAG, "  0xF980:{} = {} byte(s): 0x{}", sub, size, hex);
+        }
+    }
+    for (uint16_t index : {0xE800, 0xE801, 0xF900, 0xF981, 0xF982}) {
+        uint8_t buf[64]{};
+        size_t size = sizeof(buf);
+        if (sl.sdoRead(index, 0, buf, size) != EtherCAT::SlaveError::Ok)
+            continue;
+        TETHER_LOGI(TAG, "slave {} CoE 0x{:04X} exists (count {}), subindices:",
+                    idx, index, buf[0]);
+        for (uint8_t sub = 1; sub <= buf[0] && sub <= 12; ++sub) {
+            uint8_t sbuf[64]{};
+            size_t ssize = sizeof(sbuf);
+            if (sl.sdoRead(index, sub, sbuf, ssize) == EtherCAT::SlaveError::Ok) {
+                std::string hex;
+                char b[4];
+                for (size_t i = 0; i < ssize; ++i) {
+                    snprintf(b, sizeof(b), "%02X", sbuf[i]);
+                    hex += b;
+                }
+                TETHER_LOGI(TAG, "  0x{:04X}:{} = {} byte(s): 0x{}",
+                            index, sub, ssize, hex);
+            }
         }
     }
     for (uint16_t assign : {0x1C12, 0x1C13}) {
@@ -280,6 +327,83 @@ static void dumpSafetyCoE(EtherCAT::Slave& sl, uint16_t idx) {
                             "(obj=0x{:04X} sub={} bits={})",
                             pdo, i, e, (e >> 16) & 0xFFFF,
                             (e >> 8) & 0xFF, e & 0xFF);
+            }
+        }
+    }
+    // 0x10E0 = TwinSAFE "store code"/"project CRC" per Beckhoff docs.
+    {
+        uint8_t buf[8]{};
+        size_t size = sizeof(buf);
+        if (sl.sdoRead(0x10E0, 0, buf, size) == EtherCAT::SlaveError::Ok) {
+            TETHER_LOGI(TAG, "slave {} CoE 0x10E0 exists (count {})", idx,
+                        buf[0]);
+            for (uint8_t sub = 1; sub <= buf[0] && sub <= 8; ++sub) {
+                uint8_t sbuf[64]{};
+                size_t ssize = sizeof(sbuf);
+                if (sl.sdoRead(0x10E0, sub, sbuf, ssize) ==
+                    EtherCAT::SlaveError::Ok) {
+                    std::string hex;
+                    char b[4];
+                    for (size_t i = 0; i < ssize; ++i) {
+                        snprintf(b, sizeof(b), "%02X", sbuf[i]);
+                        hex += b;
+                    }
+                    TETHER_LOGI(TAG, "  0x10E0:{} = {} byte(s): 0x{}",
+                                sub, ssize, hex);
+                }
+            }
+        }
+        // Probe whether TwinSAFE parameter objects are SDO-writable.
+        auto wr = sl.sdoWriteU8(0x8000, 3, 1);
+        TETHER_LOGI(TAG, "slave {} SDO write 0x8000:3=1 -> {} abort=0x{:08X}",
+                    idx, static_cast<int>(wr), sl.lastSdoAbortCode());
+    }
+    // Diagnosis history (ETG.1000.6): each subentry is a diagnosis message.
+    uint8_t diag_count = 0;
+    if (sl.sdoReadU8(0x10F3, 0, diag_count) == EtherCAT::SlaveError::Ok) {
+        TETHER_LOGI(TAG, "slave {} CoE 0x10F3 diagnosis history: {} entries",
+                    idx, diag_count);
+        for (uint8_t sub = 1; sub <= diag_count && sub <= 20; ++sub) {
+            uint8_t sbuf[64]{};
+            size_t ssize = sizeof(sbuf);
+            if (sl.sdoRead(0x10F3, sub, sbuf, ssize) == EtherCAT::SlaveError::Ok) {
+                std::string hex;
+                char b[4];
+                for (size_t i = 0; i < ssize; ++i) {
+                    snprintf(b, sizeof(b), "%02X", sbuf[i]);
+                    hex += b;
+                }
+                TETHER_LOGI(TAG, "  0x10F3:{} = {} byte(s): 0x{}",
+                            sub, ssize, hex);
+            }
+        }
+    }
+    // Probe vendor/TwinSAFE object ranges — log existing objects only.
+    for (const auto& [lo, hi] : {std::pair{0x8000, 0x88FF},
+                                 std::pair{0xA000, 0xA0FF},
+                                 std::pair{0xF000, 0xF9FF}}) {
+        for (uint32_t index = lo; index <= static_cast<uint32_t>(hi); ++index) {
+            uint8_t buf[8]{};
+            size_t size = sizeof(buf);
+            if (sl.sdoRead(static_cast<uint16_t>(index), 0, buf, size) ==
+                EtherCAT::SlaveError::Ok) {
+                TETHER_LOGI(TAG, "slave {} CoE 0x{:04X} exists ({} byte(s))",
+                            idx, index, size);
+                for (uint8_t sub = 1; sub <= buf[0] && sub <= 32; ++sub) {
+                    uint8_t sbuf[64]{};
+                    size_t ssize = sizeof(sbuf);
+                    if (sl.sdoRead(static_cast<uint16_t>(index), sub,
+                                   sbuf, ssize) == EtherCAT::SlaveError::Ok) {
+                        std::string hex;
+                        char b[4];
+                        for (size_t i = 0; i < ssize; ++i) {
+                            snprintf(b, sizeof(b), "%02X", sbuf[i]);
+                            hex += b;
+                        }
+                        TETHER_LOGI(TAG, "  0x{:04X}:{} = {} byte(s): 0x{}",
+                                    index, sub, ssize, hex);
+                    }
+                }
             }
         }
     }
@@ -317,6 +441,19 @@ int main(int argc, char** argv) {
     program.add_argument("--watchdog-ms")
         .help("FSoE watchdog timeout in ms")
         .default_value(200)
+        .scan<'i', int>();
+    program.add_argument("--app-params")
+        .help("SR-AppParams as hex bytes, e.g. \"0102 0304\"")
+        .default_value(std::string{});
+    program.add_argument("--failsafe")
+        .help("Send FailSafeData instead of ProcessData in Data state")
+        .flag();
+    program.add_argument("--out0")
+        .help("Drive safe output bit 0 high once Data state is reached")
+        .flag();
+    program.add_argument("--out-byte")
+        .help("Safe output byte 0 value in Data state (hex/dec)")
+        .default_value(-1)
         .scan<'i', int>();
     program.add_argument("--device")
         .help("TwinSAFE part name to monitor (e.g. EL2904); "
@@ -358,6 +495,22 @@ int main(int argc, char** argv) {
         static_cast<uint8_t>(program.get<int>("--safety-level"));
     scfg.watchdog_timeout_ms =
         static_cast<uint16_t>(program.get<int>("--watchdog-ms"));
+    {
+        const std::string hex = program.get<std::string>("--app-params");
+        const char* p = hex.c_str();
+        while (*p) {
+            while (*p && !std::isxdigit(static_cast<unsigned char>(*p))) ++p;
+            if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) p += 2;
+            if (!std::isxdigit(static_cast<unsigned char>(p[0]))) break;
+            char tmp[3] = {p[0], '\0', '\0'};
+            if (std::isxdigit(static_cast<unsigned char>(p[1]))) tmp[1] = p[1];
+            scfg.app_parameters.push_back(
+                static_cast<uint8_t>(std::strtoul(tmp, nullptr, 16)));
+            p += std::strlen(tmp);
+        }
+    }
+    if (program.get<bool>("--out0")) g_out0.store(true);
+    g_out_byte = program.get<int>("--out-byte");
     const std::string device_filter = program.get<std::string>("--device");
 
     const bool interactive =
@@ -469,7 +622,7 @@ int main(int argc, char** argv) {
     } else
 #endif
     {
-        runStream(safe, duration_sec);
+        runStream(safe, duration_sec, program.get<bool>("--failsafe"));
     }
 
     safe.stop();

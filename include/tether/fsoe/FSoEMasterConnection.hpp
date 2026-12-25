@@ -452,6 +452,7 @@ private:
     uint16_t parameter_crc_ = 0; /**< Legacy: parameter CRC (diagnostics) */
     uint16_t param_tx_idx_ = 0; /**< TX byte offset into param_tx_buf_ */
     uint16_t param_rx_idx_ = 0; /**< RX echo byte offset into param_rx_buf_ */
+    uint8_t param_settle_cycles_ = 0; /**< EXPERIMENT: extra Parameter cycles after echo completes */
     static constexpr uint16_t PARAM_BUF_SIZE = 256 + 6; /**< 6-byte header + max app params */
     std::vector<uint8_t> param_tx_buf_; /**< Full parameter payload to send */
     std::vector<uint8_t> param_rx_buf_; /**< Accumulated echo from slave */

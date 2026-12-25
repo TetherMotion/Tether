@@ -392,6 +392,10 @@ void FSoEMasterConnection::initParameterTxBuf()
     param_tx_idx_ = 0;
     param_rx_idx_ = 0;
     param_rx_buf_.assign(param_tx_buf_.size(), 0);
+    {
+        const char* env = std::getenv("TETHER_FSOE_PARAM_SETTLE");
+        param_settle_cycles_ = env ? static_cast<uint8_t>(std::atoi(env)) : 0;
+    }
 }
 
 void FSoEMasterConnection::handleError(uint16_t error_code,

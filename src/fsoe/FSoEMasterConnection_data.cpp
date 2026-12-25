@@ -305,6 +305,15 @@ bool FSoEMasterConnection::exchangeViaPDO(uint8_t* rx_pdo_out, size_t rx_pdo_max
             cached_tx_pdo_state_ = current_state;
             tx_cache_dirty_ = false;
         }
+        if (trace_callback_) {
+            std::string hex;
+            char b[4];
+            for (size_t i = 0; i < tx_len; ++i) {
+                snprintf(b, sizeof(b), "%02X", rx_pdo_out[i]);
+                hex += b;
+            }
+            trace("PDO TX raw: %s", hex.c_str());
+        }
     }
 
     // Zero-fill any remaining PDO bytes after the frame.
@@ -468,6 +477,15 @@ bool FSoEMasterConnection::exchangeViaPDO(uint8_t* rx_pdo_out, size_t rx_pdo_max
         return false;
     }
 
+    if (trace_callback_) {
+        std::string hex;
+        char b[4];
+        for (size_t i = 0; i < tx_pdo_len; ++i) {
+            snprintf(b, sizeof(b), "%02X", tx_pdo_in[i]);
+            hex += b;
+        }
+        trace("PDO RX raw: %s", hex.c_str());
+    }
     trace("PDO RX: processing frame cmd=%s(0x%02X) len=%zu state=%s",
           commandName(rx_cmd), rx_cmd, tx_pdo_len, stateName(status_.state));
 

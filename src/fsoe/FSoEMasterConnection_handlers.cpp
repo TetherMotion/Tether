@@ -454,9 +454,20 @@ void FSoEMasterConnection::handleParameterState(uint8_t cmd, const uint8_t* data
                     return;
                 }
             }
-            trace("RX Parameter(0x52): all %zu bytes echoed correctly, "
-                  "moving to Data", total_len);
-            transitionTo(ConnectionState::Data);
+            // EXPERIMENT: hold Parameter state for extra cycles so the
+            // slave keeps receiving Parameter (zero-padded) frames while
+            // it finishes parameter processing, before the first
+            // ProcessData arrives.
+            if (param_settle_cycles_ > 0) {
+                --param_settle_cycles_;
+                trace("RX Parameter(0x52): echoed, settling "
+                      "(%u cycle(s) left)", param_settle_cycles_);
+                tx_cache_dirty_ = true;
+            } else {
+                trace("RX Parameter(0x52): all %zu bytes echoed correctly, "
+                      "moving to Data", total_len);
+                transitionTo(ConnectionState::Data);
+            }
         } else {
             // More cycles needed — invalidate TX cache to send next chunk.
             trace("RX Parameter(0x52): multi-cycle transfer in progress "

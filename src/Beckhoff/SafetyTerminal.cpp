@@ -177,6 +177,14 @@ Result<> SafetyTerminal::configure(const Config& cfg) {
         : (derived_out ? derived_out : 1);
     fc.fail_safe_values = cfg.fail_safe_values;
     fc.app_parameters = cfg.app_parameters;
+    // Beckhoff TwinSAFE slaves reject entry to Data (Reset/InvalidCommand)
+    // unless the Parameter phase declares exactly the app-param length they
+    // expect; EL19xx/EL29xx want 8 bytes. Default to eight zeroed
+    // SR-AppParams so an empty Config still establishes the connection.
+    if (fc.app_parameters.empty() && info_ &&
+        info_->hasVendorId(0x00000002)) {
+        fc.app_parameters.assign(8, 0);
+    }
     fc.initial_seq_no = cfg.initial_seq_no;
 
     fsoe_ = std::make_unique<FSoE::FSoEMasterConnection>(fc);
