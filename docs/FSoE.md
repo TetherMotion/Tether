@@ -257,13 +257,22 @@ FailSafeData — parameter content is necessary-but-not-sufficient.
 
 ### The pad nibble is live — and can latch the terminal
 
-The 4 "padding" bits in the master→slave data byte are validated by
-the slave: data byte `0xFF` made the EL2904 **stop updating SM3
-entirely** (frozen last frame, then zeros) — a latched fault in the
-safety task. It survives AL-INIT transitions and an ESC reset
+The 4 "padding" bits in the master→slave data byte are strictly
+validated by the slave: data byte `0xFF` *and* `0x10` alone each made
+the EL2904 **stop updating SM3 entirely** (frozen last frame, then
+zeros) immediately after the first ProcessData — a latched internal
+terminal error (Diag 3 lit + Diag 4 flashing = µC1 fault per the
+EL2904 manual). It survives AL-INIT transitions and an ESC reset
 (`0x0040` 'R','E','S'); `0x0041` (μC/PDI reset) is write-protected
 and `0x1011` is absent. **Only a power cycle revives it.** Keep the
-upper nibble at 0 (`--out-byte` ≤ `0x0F`).
+upper nibble at 0 (`--out-byte` ≤ `0x0F`) — there is no hidden
+ErrAck bit in the pad nibble.
+
+Ruled out while probing: driving `0x1601` standard outputs
+(`--std-bytes`) is ignored because stored param "Standard outputs
+active"=0; the master sending FailSafeData (`--failsafe`) changes
+nothing; `0xF880` writes are rejected with `0x08000021` (local
+control) in both OP and SafeOp.
 
 ### Why the EL2904 stays in FailSafeData
 
@@ -275,9 +284,27 @@ start, and a failure **ErrAck** (plus `Run`) is required at startup
 — driven via TwinSAFE group alias ports, not the FSoE payload. The
 stored safety params (`0x8000`) are CoE read-only and no valid
 project CRC exists on the device, so outputs hold safe state by
-design. Whether ErrAck can be reproduced without a logic terminal
-(pad-bit? `0x7010`? `0xF880` parameter injection?) is an open
-experiment — the EL2904 LEDs encode the actual wait-state reason.
+design.
+
+Two more manual facts that matter here:
+
+- **"Error acknowledge active" (default `false`)**: "terminal errors
+  can only be reset by switching the power supply off and on again."
+  Any latched terminal error (e.g. missing field voltage on the
+  power contacts, output faults — Diag 2 flash codes 1–6) therefore
+  holds the terminal in FailSafeData *permanently* until a power
+  cycle with the fault removed. The EL2904 needs 24 V field voltage
+  (Up) on its power contacts for output supervision; a bench setup
+  without Up hits exactly this.
+- Diag LEDs: Diag 1 (green) = TwinSAFE interface "in preparation",
+  Diag 2 (red) = output/field-voltage errors (flash codes), Diag 3+4
+  (red) = internal terminal faults (Diag 3 lit + Diag 4 flashing =
+  µC1 error code + argument — the latch signature).
+
+Remaining open vectors for unlocking outputs without a logic
+terminal: writing the guarded `0xF880` parameter block (needs the
+right unlock condition), or a valid project CRC — both normally
+produced only by a TwinSAFE project activation.
 
 ### Monitor diagnostic flags (all in `beckhoff_safety_monitor`)
 

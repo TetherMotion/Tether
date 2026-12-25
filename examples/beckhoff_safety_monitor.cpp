@@ -474,6 +474,11 @@ int main(int argc, char** argv) {
               "e.g. --sdo-write 1011:1:6C6F6164")
         .default_value(std::vector<std::string>{})
         .append();
+    program.add_argument("--preop-write")
+        .help("Like --sdo-write but applied while the slave is still "
+              "in PREOP, before the FSoE connection starts")
+        .default_value(std::vector<std::string>{})
+        .append();
     program.add_argument("--apwr")
         .help("Raw register write on the selected slave, repeatable: "
               "\"ado:hexbytes\" e.g. --apwr 0041:52")
@@ -615,6 +620,44 @@ int main(int argc, char** argv) {
     }
     auto& safe = *s_opt;
 
+    auto applySdoWrites = [&](const std::vector<std::string>& specs) {
+        for (const auto& spec : specs) {
+            unsigned index = 0, sub = 0;
+            char hex[256]{};
+            if (std::sscanf(spec.c_str(), "%x:%x:%255s", &index, &sub,
+                            hex) != 3) {
+                TETHER_LOGE(TAG, "bad sdo-write spec '{}'", spec);
+                continue;
+            }
+            std::vector<uint8_t> data;
+            for (const char* p = hex; p[0] && p[1]; p += 2) {
+                data.push_back(static_cast<uint8_t>(
+                    std::strtoul(std::string(p, 2).c_str(), nullptr, 16)));
+            }
+            auto& sl = safe.slave();
+            auto err = sl.sdoWrite(static_cast<uint16_t>(index),
+                                   static_cast<uint8_t>(sub),
+                                   data.data(), data.size());
+            TETHER_LOGI(TAG, "SDO write 0x{:04X}:{} ({} byte(s)) -> {} "
+                        "abort=0x{:08X}", index, sub, data.size(),
+                        static_cast<int>(err), sl.lastSdoAbortCode());
+        }
+    };
+
+    const auto preop_writes =
+        program.get<std::vector<std::string>>("--preop-write");
+    if (!preop_writes.empty()) {
+        // configure() leaves the slave in SafeOp: mailbox up, but the
+        // FSoE exchange isn't pumping yet — the closest we get to a
+        // "no connection" state for guarded parameter objects.
+        if (auto r = safe.configure(scfg); !r) {
+            TETHER_LOGE(TAG, "configure() for preop writes failed: {}",
+                        Beckhoff::errorToString(r.error()));
+        } else {
+            applySdoWrites(preop_writes);
+        }
+    }
+
     if (auto r = safe.start(scfg); !r) {
         TETHER_LOGE(TAG, "Safety terminal bring-up failed: {}",
                     Beckhoff::errorToString(r.error()));
@@ -639,27 +682,7 @@ int main(int argc, char** argv) {
         dumpSafetyCoE(safe.slave(), safe.slaveIndex());
     }
 
-    for (const auto& spec :
-         program.get<std::vector<std::string>>("--sdo-write")) {
-        unsigned index = 0, sub = 0;
-        char hex[256]{};
-        if (std::sscanf(spec.c_str(), "%x:%x:%255s", &index, &sub, hex) != 3) {
-            TETHER_LOGE(TAG, "bad --sdo-write spec '{}'", spec);
-            continue;
-        }
-        std::vector<uint8_t> data;
-        for (const char* p = hex; p[0] && p[1]; p += 2) {
-            data.push_back(static_cast<uint8_t>(
-                std::strtoul(std::string(p, 2).c_str(), nullptr, 16)));
-        }
-        auto& sl = safe.slave();
-        auto err = sl.sdoWrite(static_cast<uint16_t>(index),
-                               static_cast<uint8_t>(sub),
-                               data.data(), data.size());
-        TETHER_LOGI(TAG, "SDO write 0x{:04X}:{} ({} byte(s)) -> {} "
-                    "abort=0x{:08X}", index, sub, data.size(),
-                    static_cast<int>(err), sl.lastSdoAbortCode());
-    }
+    applySdoWrites(program.get<std::vector<std::string>>("--sdo-write"));
 
     for (const auto& spec :
          program.get<std::vector<std::string>>("--apwr")) {
