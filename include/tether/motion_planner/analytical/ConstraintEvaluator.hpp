@@ -409,6 +409,17 @@ public:
         auto coeffs = computeCoefficients(s, v, T(0), path);
         double v2 = static_cast<double>(v) * static_cast<double>(v);
 
+        Vec<Dim, T> tangentVec{};
+        Vec<Dim, T> curvatureVec{};
+        for (std::size_t i = 0; i < Dim; ++i) {
+            tangentVec[i] = static_cast<T>(coeffs.tangent[i]);
+            curvatureVec[i] = static_cast<T>(coeffs.curvature[i]);
+        }
+        const auto [subspaceLo, subspaceHi] =
+            limits_.subspaceAccelerationBounds(tangentVec, curvatureVec, v);
+        a_min = std::max(a_min, subspaceLo);
+        a_max = std::min(a_max, subspaceHi);
+
         const std::size_t dim = coeffs.dim;
         for (std::size_t i = 0; i < dim && i < Dim; ++i) {
             double Ti = coeffs.tangent[i];

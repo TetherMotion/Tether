@@ -17,11 +17,14 @@
  *   the sink decides how to realize it (queue_step scheduling, native
  *   axis setpoints, logging, ...).
  *
- * - Windows are planned independently: each MotionPlan starts and ends
- *   at rest, so window boundaries are velocity breaks. Choose
- *   maxMovesPerWindow / maxWindowPathLengthMm large enough that
- *   boundaries are rare, or flush() only at semantic stops (dwell,
- *   setPosition, end of stream).
+ * - flush() emits a final rest-to-rest window. flushRolling() is the
+ *   continuous-path streaming operation: it profiles the currently known
+ *   lookahead to rest, emits only a dynamically quiet prefix whose final
+ *   velocity/acceleration/jerk match the retained tail boundary, and
+ *   reoptimizes the unemitted tail when more input arrives. Rolling cuts
+ *   therefore avoid the historical rest-to-rest velocity break at
+ *   buffered-window boundaries without committing motion that might need
+ *   to be reoptimized.
  *
  * - Feed rates are carried per move in mm/min (klippy convention);
  *   the planner consumes mm/s internally via the segment converter.
@@ -44,9 +47,11 @@
 
 #include <array>
 #include <cmath>
+#include <limits>
 #include <cstddef>
 #include <stdexcept>
 #include <string>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -213,7 +218,6 @@ public:
         pm.target = target;
         pm.feedMmPerMin = feedMmPerMin_;
         pm.isPrintMove = isPrintMove;
-        pending_.push_back(std::move(pm));
 
         // Window trigger bookkeeping: path length chains through the
         // pending moves (planPos_ is the window's geometric start).
@@ -222,12 +226,14 @@ public:
             const T d = target[i] - chainPos_[i];
             segLenSq += d * d;
         }
-        pendingPathLengthMm_ += std::sqrt(segLenSq);
+        pm.lengthMm = std::sqrt(segLenSq);
+        pendingPathLengthMm_ += pm.lengthMm;
+        pending_.push_back(std::move(pm));
         chainPos_ = target;
         commandedPos_ = target;
 
         if (windowFull())
-            planWindow();
+            flush();
     }
 
     /**
@@ -276,16 +282,17 @@ public:
         pm.arcCenter = center;
         pm.arcPlane = plane;
         pm.arcClockwise = clockwise;
-        pending_.push_back(std::move(pm));
-
-        pendingPathLengthMm_ +=
+        pm.lengthMm =
             estimateArcLength(chainPos_, target, center, plane,
                               clockwise);
+        pendingPathLengthMm_ += pm.lengthMm;
+        pending_.push_back(std::move(pm));
+
         chainPos_ = target;
         commandedPos_ = target;
 
         if (windowFull())
-            planWindow();
+            flush();
     }
 
     /**
@@ -318,12 +325,148 @@ public:
         commandedPos_ = pos;
         planPos_ = pos;
         chainPos_ = pos;
+        rollingStartVelocity_ = 0.0;
     }
 
     /**
-     * @brief Plan and emit every buffered move.
+     * @brief Plan and emit every buffered move, ending at rest.
+     * @return Number of input moves consumed (normally all pending moves).
      */
-    void flush() { planWindow(); }
+    size_t flush()
+    {
+        const size_t count = planWindow(
+            pending_.size(), static_cast<T>(rollingStartVelocity_), T(0));
+        rollingStartVelocity_ = 0.0;
+        return count;
+    }
+
+    /** Number of input moves a flushRolling() call would emit. Zero means
+     * no pending motion. The count includes the all-motion fallback used
+     * when insufficient lookahead exists for a safe nonzero-velocity cut.
+     */
+    size_t rollingFlushMoveCount() const
+    {
+        if (pending_.empty())
+            return 0;
+        const size_t prefix = rollingPrefixCount();
+        return prefix == 0 ? pending_.size() : prefix;
+    }
+
+    /**
+     * @brief Rolling buffered flush preserving scalar velocity across the
+     * emitted/tail boundary when enough lookahead is available.
+     *
+     * The executor first profiles all currently buffered motion to rest,
+     * samples the velocity at a move boundary ahead of a retained braking
+     * tail, emits only the prefix with that boundary velocity, and carries
+     * the velocity into the next rolling plan. The unemitted tail is
+     * reoptimized when more input arrives; if input ends, the ordinary
+     * flush() plans it to rest. This is the rolling-lookahead analogue of
+     * upstream trapq flushing and avoids rest-to-rest velocity breaks at
+     * buffered-window boundaries.
+     *
+     * Rolling cuts are currently supported only in ExactPath mode because
+     * geometrically blended pieces span input-move boundaries. Blended
+     * windows fall back to a final rest-to-rest flush rather than cutting
+     * approximate geometry incorrectly.
+     *
+     * @return Number of input moves consumed by the emitted window.
+     */
+    size_t flushRolling()
+    {
+        if (pending_.empty())
+            return 0;
+        const size_t prefix = rollingPrefixCount();
+        if (prefix == 0 || prefix >= pending_.size())
+            return flush();
+
+        // Profile all currently known motion to rest. The retained tail
+        // makes this boundary velocity safe by construction: if no further
+        // input ever arrives, the tail itself is sufficient braking room.
+        auto fullPlan = buildPlan(pending_.size(),
+                                  static_cast<T>(rollingStartVelocity_),
+                                  T(0));
+        if (!fullPlan.profile() ||
+            fullPlan.numSegments() != pending_.size()) {
+            return flush();
+        }
+        double cutArcLength = 0.0;
+        const auto& pieces = fullPlan.path().inner().pieces();
+        if (pieces.size() != pending_.size())
+            return flush();
+        for (size_t i = 0; i < prefix; ++i)
+            cutArcLength += pieces[i].length();
+        // Scalar velocity alone is not a complete dynamical boundary
+        // state. Independently replanning the tail from velocity but with
+        // zero boundary acceleration/jerk would turn an accelerating or
+        // braking cut into a jerk impulse. Choose the closest retained
+        // boundary whose full lookahead trajectory is dynamically quiet
+        // (cruise-like: nonzero velocity, zero acceleration/jerk), then
+        // verify the actually emitted prefix plan satisfies the same
+        // contract. If no such boundary exists, fall back to a final
+        // rest-to-rest flush rather than manufacturing a discontinuity.
+        const auto& profile = *fullPlan.profile();
+        double cumulative = 0.0;
+        std::vector<double> pieceEnd(prefix + 1, 0.0);
+        for (size_t i = 0; i < prefix; ++i) {
+            cumulative += pieces[i].length();
+            pieceEnd[i + 1] = cumulative;
+        }
+
+        constexpr double kVelocityEpsilon = 1e-7;
+        constexpr double kAccelEpsilon = 1e-6;
+        constexpr double kJerkEpsilon = 1e-5;
+        const double previousStartVelocity = rollingStartVelocity_;
+        size_t chosenPrefix = 0;
+        double chosenBoundaryVelocity = 0.0;
+        std::optional<Plan> chosenPlan;
+
+        for (size_t candidate = prefix; candidate >= 1; --candidate) {
+            const double s = pieceEnd[candidate];
+            const double boundaryVelocity = profile.velocityAt(s);
+            if (!std::isfinite(boundaryVelocity) ||
+                boundaryVelocity < 1e-9)
+                continue;
+            if (std::abs(profile.accelerationAt(s)) > kAccelEpsilon ||
+                (profile.hasJerk() &&
+                 std::abs(profile.jerkAt(s)) > kJerkEpsilon))
+                continue;
+
+            auto candidatePlan = buildPlan(
+                candidate, static_cast<T>(previousStartVelocity),
+                static_cast<T>(boundaryVelocity));
+            const double duration =
+                static_cast<double>(candidatePlan.totalDuration());
+            if (!(duration > 0.0))
+                continue;
+            const auto endState = candidatePlan.evaluateAt(
+                static_cast<T>(duration));
+            if (!std::isfinite(endState.pathVelocity) ||
+                std::abs(endState.pathVelocity - boundaryVelocity) >
+                        std::max(kVelocityEpsilon,
+                                 1e-7 * std::abs(boundaryVelocity)) ||
+                std::abs(endState.pathAcceleration) > kAccelEpsilon ||
+                (fullPlan.profile()->hasJerk() &&
+                 std::abs(endState.pathJerk) > kJerkEpsilon))
+                continue;
+
+            chosenPrefix = candidate;
+            chosenBoundaryVelocity = boundaryVelocity;
+            chosenPlan = std::move(candidatePlan);
+            break;
+        }
+
+        if (!chosenPlan)
+            return flush();
+
+        const size_t emitted = emitWindow(chosenPrefix,
+                                          std::move(*chosenPlan));
+        if (emitted == chosenPrefix)
+            rollingStartVelocity_ = chosenBoundaryVelocity;
+        else
+            rollingStartVelocity_ = 0.0;
+        return emitted;
+    }
 
     /**
      * @brief Drop all buffered (not yet planned) moves.
@@ -338,6 +481,7 @@ public:
         pending_.clear();
         pendingPathLengthMm_ = 0.0;
         chainPos_ = planPos_;
+        rollingStartVelocity_ = 0.0;
     }
 
     // ------------------------------------------------------------------
@@ -354,6 +498,11 @@ public:
     Limits& limits() { return limits_; }
     /**@return Current kinematic limits. */
     const Limits& limits() const { return limits_; }
+
+    /**@return Mutable MotionPlan configuration for subsequently planned windows. */
+    MotionPlanner::MotionPlanConfig<T>& planConfig() { return cfg_.plan; }
+    /**@return Current MotionPlan configuration. */
+    const MotionPlanner::MotionPlanConfig<T>& planConfig() const { return cfg_.plan; }
 
     /**
      * @brief Set the global speed factor applied to subsequently planned
@@ -393,6 +542,7 @@ private:
         double feedMmPerMin = 0.0;
         bool isPrintMove = true;
         bool isArc = false;
+        double lengthMm = 0.0;
         Vec arcCenter{};
         MotionPlanner::ArcPlane arcPlane = MotionPlanner::ArcPlane::XY;
         bool arcClockwise = false;
@@ -456,21 +606,83 @@ private:
         return false;
     }
 
-    /// Build one MotionPlan over all pending moves and hand it to the
-    /// sink. Window boundaries are velocity breaks (each plan starts
-    /// and ends at rest).
-    void planWindow()
+    /// Choose a prefix boundary that leaves enough unemitted tail motion
+    /// to brake safely if no further input arrives. Returns zero when no
+    /// useful rolling cut exists (including blended geometry, whose pieces
+    /// span input-move boundaries).
+    size_t rollingPrefixCount() const
     {
-        if (pending_.empty())
-            return;
+        if (pending_.size() < 2 || cfg_.plan.blendTolerance != T(0))
+            return 0;
 
+        const double feedMmS =
+            std::max(1e-9, feedMmPerMin_ * cfg_.speedOverride / 60.0);
+        double vMax = feedMmS;
+        if (limits_.path.maxPathVelocity > T(0) &&
+            std::isfinite(static_cast<double>(limits_.path.maxPathVelocity)))
+            vMax = std::min(
+                vMax, static_cast<double>(limits_.path.maxPathVelocity));
+        // Use the tightest positive scalar acceleration authority for the
+        // braking-tail estimate. Klipper-style configurations often keep
+        // the Euclidean path cap deliberately inflated because per-axis or
+        // spatial-subspace constraints do the real limiting; using that
+        // inflated cap here would underestimate the required retained tail
+        // and needlessly degenerate rolling cuts into rest-to-rest
+        // flushes. Axis minima are conservative for mixed-direction
+        // moves (a direction-aligned axis is the worst case), which is the
+        // correct side for a lookahead-retention heuristic.
+        double aMax = std::numeric_limits<double>::infinity();
+        const auto tightenPositive = [&aMax](double value) {
+            if (value > 0.0 && std::isfinite(value))
+                aMax = std::min(aMax, value);
+        };
+        tightenPositive(
+            static_cast<double>(limits_.path.maxPathAcceleration));
+        tightenPositive(
+            static_cast<double>(limits_.maxSubspaceAcceleration));
+        for (size_t axis = 0; axis < Dim; ++axis) {
+            tightenPositive(
+                static_cast<double>(limits_.axis.maxAcceleration[axis]));
+        }
+        if (!(vMax > 0.0) || !(aMax > 0.0) ||
+            !std::isfinite(aMax))
+            return 0;
+
+        // Trapezoidal braking distance, doubled as a simple conservative
+        // allowance for jerk-limited accel removal, plus a short time tail.
+        // The exact safety proof does not rely on this estimate: the
+        // boundary velocity is sampled from a plan that reaches rest inside
+        // the retained tail. This estimate only keeps the tail large enough
+        // for that velocity to be usefully nonzero.
+        const double tailLength =
+            vMax * vMax / aMax + 0.25 * vMax;
+
+        double tail = 0.0;
+        size_t tailCount = 0;
+        for (auto it = pending_.rbegin(); it != pending_.rend(); ++it) {
+            tail += it->lengthMm;
+            ++tailCount;
+            if (tail >= tailLength)
+                break;
+        }
+        if (tailCount == 0 || tailCount >= pending_.size())
+            return 0;
+        return pending_.size() - tailCount;
+    }
+
+    /// Build (but do not emit) the plan over the first count pending
+    /// input moves with explicit scalar boundary velocities.
+    Plan buildPlan(size_t count, T startVelocity, T endVelocity) const
+    {
         MotionPlanner::MotionSegmentList segments;
         Vec chain = planPos_;
-        const double override = cfg_.speedOverride;
-        for (const auto& pm : pending_) {
+        const double speedOverride = cfg_.speedOverride;
+        count = std::min(count, pending_.size());
+        for (size_t i = 0; i < count; ++i) {
+            const auto& pm = pending_[i];
             // MotionSegment::feedrate is mm/s (see GCodeAdapter, which
             // stores F in mm/min and divides by 60 at segment creation).
-            const double feedMmS = pm.feedMmPerMin * override / 60.0;
+            const double feedMmS = pm.feedMmPerMin * speedOverride / 60.0;
             if (pm.isArc) {
                 if (pm.arcClockwise) {
                     segments.append(MotionPlanner::MotionSegment::arcCW(
@@ -493,18 +705,47 @@ private:
         // build()'s feedRate argument is the path-level default in mm/s;
         // per-segment feedrates (mm/min, converted internally) dominate.
         const T defaultFeedMmS =
-            static_cast<T>(feedMmPerMin_ * override / 60.0);
-        auto plan = builder.build(segments, defaultFeedMmS);
+            static_cast<T>(feedMmPerMin_ * speedOverride / 60.0);
+        return builder.build(segments, defaultFeedMmS,
+                             startVelocity, endVelocity);
+    }
+
+    /// Emit an already-built plan over the first count pending moves.
+    /// Consumed moves are erased; unemitted tail moves remain pending for
+    /// rolling reoptimization. Returns the consumed input-move count.
+    size_t emitWindow(size_t count, Plan plan)
+    {
+        if (pending_.empty() || count == 0)
+            return 0;
+        count = std::min(count, pending_.size());
+
         const T duration = plan.totalDuration();
         if (duration > T(0)) {
             sink_.onPlan(std::move(plan), timeSec_);
             timeSec_ += static_cast<double>(duration);
         }
 
-        planPos_ = commandedPos_;
-        chainPos_ = commandedPos_;
-        pending_.clear();
+        const Vec emittedEnd = pending_[count - 1].target;
+        pending_.erase(pending_.begin(), pending_.begin() + count);
+        planPos_ = emittedEnd;
+        if (pending_.empty())
+            chainPos_ = planPos_;
         pendingPathLengthMm_ = 0.0;
+        for (const auto& pm : pending_)
+            pendingPathLengthMm_ += pm.lengthMm;
+        return count;
+    }
+
+    /// Build and emit a plan over the first count pending moves. Consumed
+    /// moves are erased; unemitted tail moves remain pending for rolling
+    /// reoptimization. Returns the consumed input-move count.
+    size_t planWindow(size_t count, T startVelocity, T endVelocity)
+    {
+        if (pending_.empty() || count == 0)
+            return 0;
+        count = std::min(count, pending_.size());
+        return emitWindow(count,
+                          buildPlan(count, startVelocity, endVelocity));
     }
 
     IPlanSink<Dim, T>& sink_;
@@ -520,6 +761,8 @@ private:
 
     double feedMmPerMin_ = 0.0;
     double timeSec_ = 0.0;
+    /// Scalar path velocity carried into the next rolling window.
+    double rollingStartVelocity_ = 0.0;
     double pendingPathLengthMm_ = 0.0;
     std::vector<PendingMove> pending_;
 };

@@ -88,6 +88,18 @@ struct PathAdapterSegment {
  * Adapter wrapping `tether::motion::PiecewiseNurbsPath` with the old
  * `PiecewiseNURBSPath<Dim, T>` API.
  */
+/** Corner-velocity stamping policy for exact/unblended junctions. */
+enum class CornerVelocityMode {
+    /// Do not infer a junction speed constraint (legacy behavior).
+    LegacyUnconstrained,
+    /// Stop at tangent-discontinuous corners; physically valid exact path.
+    ExactStop,
+    /// Geometric/Klipper junction-deviation speed heuristic.
+    JunctionDeviation,
+    /// Legacy Tether inverse-angle heuristic retained for existing callers.
+    LegacyJunctionDeviation,
+};
+
 template <size_t Dim, typename T = double>
 class PathAdapter {
 public:
@@ -318,6 +330,36 @@ public:
             path_->evaluatePosition(static_cast<double>(s)));
     }
 
+    struct PositionSegmentEvaluation {
+        Point position{};
+        size_t segmentIndex = 0;
+        T segmentProgress = T(0); ///< local arc length / piece length
+    };
+
+    /** Position-only evaluation plus piece-local execution metadata.
+     * This is the same order-0/non-throwing path as
+     * evaluatePositionOnlyAtArcLength(), but avoids a second piece lookup
+     * for consumers that attach per-piece synchronization metadata. */
+    PositionSegmentEvaluation evaluatePositionAndSegmentAtArcLength(T s) const {
+        if (!path_ || path_->numPieces() == 0)
+            return {};
+        const T total = totalLength();
+        if (s < T(0))
+            s = T(0);
+        if (s > total)
+            s = total;
+        const auto loc = path_->locate(static_cast<double>(s));
+        const auto& piece = path_->piece(loc.piece);
+        const double u = piece.invertLength(loc.localS);
+        const double len = piece.length();
+        PositionSegmentEvaluation out;
+        out.position = toVec<Dim, T>(piece.evaluate(u));
+        out.segmentIndex = loc.piece;
+        out.segmentProgress = len > 0.0
+            ? static_cast<T>(loc.localS / len) : T(0);
+        return out;
+    }
+
     SourceReference sourceRefAtArcLength(T s) const {
         return evaluateFullAtArcLength(s).sourceRef;
     }
@@ -400,18 +442,13 @@ public:
     }
 
     /**
-     * Compute corner velocities at all junctions using the junction
-     * deviation model (Marlin-style):
- *
-     *   v_corner = sqrt(a_max * delta / sin(theta/2))
- *
-     * where theta is the junction angle between consecutive segment
-     * tangents, delta is the allowed junction deviation, and a_max is
-     * the maximum centripetal acceleration.
- *
-     * For collinear segments (theta = 0), no corner limit is applied.
-     * For 180-degree reversals, v_corner = sqrt(a_max * delta).
- *
+     * Compute legacy corner velocities using Tether's historical
+     * inverse-angle heuristic v = sqrt(a delta / sin(theta/2)). This
+     * method is retained for compatibility with existing planner callers;
+     * it is not the geometric/Klipper junction-deviation model and does
+     * not round the path. New CNC code should use ExactStop, certified
+     * blending, or computeGeometricCornerVelocities().
+     *
      * @param junctionDeviation Allowed junction deviation (mm). Typical
      *        values: 0.01–0.1 mm. 0 disables cornering.
      * @param maxCentripetalAccel Maximum centripetal acceleration (mm/s²).
@@ -420,76 +457,85 @@ public:
                                  double maxCentripetalAccel) {
         if (!path_ || path_->numPieces() == 0) return;
         if (junctionDeviation <= 0.0 || maxCentripetalAccel <= 0.0) return;
+        junctionDeviation_ = junctionDeviation;
+        cornerVelocityMode_ = CornerVelocityMode::LegacyJunctionDeviation;
 
         const size_t N = path_->numPieces();
         cornerVelocities_.assign(N + 1,
                                  std::numeric_limits<double>::infinity());
-
-        // Compute start/end tangents for each segment. The junction
-        // angle that matters is the tangent discontinuity AT the
-        // junction — for curved pieces the midpoint tangent can both
-        // hide a real corner (e.g. a rapid entering a semicircle
-        // measures ~0 deg against the arc's mid-tangent while the true
-        // entry is 90 deg) and invent one on a tangent-continuous
-        // blend. For degree-1 (polyline) pieces start/end tangents
-        // are the first/last chord directions; for arcs, derivatives
-        // at the knot ends.
-        std::vector<tether::motion::RVec> tStart(N), tEnd(N);
-        for (size_t i = 0; i < N; ++i) {
-            const auto& piece = path_->piece(i);
-            const auto fallback = [&]() {
-                tether::motion::RVec t =
-                    tether::motion::RVec::zero(piece.dim());
-                t[0] = 1.0;
-                return t;
-            };
-            if (piece.isPolyline() && piece.numControlPoints() >= 2) {
-                const auto& cps = piece.controlPoints();
-                tether::motion::RVec dIn = cps[1] - cps.front();
-                tether::motion::RVec dOut =
-                    cps.back() - cps[cps.size() - 2];
-                tStart[i] = dIn.norm() > 1e-12
-                    ? dIn.normalized() : fallback();
-                tEnd[i] = dOut.norm() > 1e-12
-                    ? dOut.normalized() : fallback();
-            } else {
-                try {
-                    tether::motion::RVec dIn =
-                        piece.derivative(piece.knotMin(), 1);
-                    tether::motion::RVec dOut =
-                        piece.derivative(piece.knotMax(), 1);
-                    tStart[i] = dIn.norm() > 1e-12
-                        ? dIn.normalized() : fallback();
-                    tEnd[i] = dOut.norm() > 1e-12
-                        ? dOut.normalized() : fallback();
-                } catch (...) {
-                    tStart[i] = tEnd[i] = fallback();
-                }
-            }
-        }
-
-        // Path start and end: no corner limit (boundary conditions).
-        cornerVelocities_[0] = std::numeric_limits<double>::infinity();
-        cornerVelocities_[N] = std::numeric_limits<double>::infinity();
-
-        // Compute corner velocity at each interior junction.
+        const auto sinHalfTheta = computeJunctionSinHalfTheta();
         const double kMinSinHalfTheta = 1e-12;
-        for (size_t i = 0; i + 1 < N; ++i) {
-            double dot = tEnd[i].dot(tStart[i + 1]);
-            // Clamp dot product to [-1, 1] for numerical safety.
-            dot = std::clamp(dot, -1.0, 1.0);
-            // sin(theta/2) = sqrt((1 - cos(theta)) / 2) = sqrt((1 - dot) / 2)
-            double sinHalfTheta = std::sqrt(std::max(0.0, (1.0 - dot) / 2.0));
-            if (sinHalfTheta < kMinSinHalfTheta) {
-                // Collinear — no corner limit.
-                cornerVelocities_[i + 1] = std::numeric_limits<double>::infinity();
+        for (size_t i = 1; i < N; ++i) {
+            const double sht = sinHalfTheta[i];
+            if (sht < kMinSinHalfTheta) {
+                cornerVelocities_[i] = std::numeric_limits<double>::infinity();
             } else {
-                double vCorner = std::sqrt(
-                    maxCentripetalAccel * junctionDeviation / sinHalfTheta);
-                cornerVelocities_[i + 1] = vCorner;
+                cornerVelocities_[i] = std::sqrt(
+                    maxCentripetalAccel * junctionDeviation / sht);
             }
         }
 
+        hasPerSegmentLimits_ = true;
+        updateSegmentVelocityFields();
+    }
+
+    /** Compute corner velocities with the geometric junction-deviation
+     * model also used by Klipper:
+     *
+     *   delta = R (1/sin(theta/2) - 1),  v² = a R
+     *   v_corner = sqrt(a delta sin(theta/2) / (1 - sin(theta/2)))
+     *
+     * At theta=90° this is sqrt(a delta/(sqrt(2)-1)), matching the
+     * square_corner_velocity/junction_deviation relationship. A reversal
+     * has no finite tangent circular blend and receives zero speed. This
+     * remains an unrounded-path compatibility heuristic; exact CNC corner
+     * handling is ExactStop or certified geometric blending.
+     */
+    void computeGeometricCornerVelocities(double junctionDeviation,
+                                          double maxCentripetalAccel) {
+        if (!path_ || path_->numPieces() == 0) return;
+        if (junctionDeviation <= 0.0 || maxCentripetalAccel <= 0.0) return;
+        junctionDeviation_ = junctionDeviation;
+        cornerVelocityMode_ = CornerVelocityMode::JunctionDeviation;
+
+        const size_t N = path_->numPieces();
+        cornerVelocities_.assign(N + 1,
+                                 std::numeric_limits<double>::infinity());
+        const auto sinHalfTheta = computeJunctionSinHalfTheta();
+        const double kMinSinHalfTheta = 1e-12;
+        for (size_t i = 1; i < N; ++i) {
+            const double sht = sinHalfTheta[i];
+            if (sht < kMinSinHalfTheta) {
+                cornerVelocities_[i] = std::numeric_limits<double>::infinity();
+            } else {
+                cornerVelocities_[i] = std::sqrt(
+                    maxCentripetalAccel * junctionDeviation * sht /
+                    std::max(1e-12, 1.0 - sht));
+            }
+        }
+        hasPerSegmentLimits_ = true;
+        updateSegmentVelocityFields();
+    }
+
+    /** Stamp zero velocity at every tangent-discontinuous interior
+     * junction. This is the physically valid ExactPath/ExactStop corner
+     * contract: sharp corners cannot be traversed at nonzero vector
+     * velocity without an infinite acceleration impulse. Tangent-
+     * continuous joints remain unconstrained here; curvature limits are
+     * enforced separately by the velocity planner. */
+    void computeExactStopCornerVelocities() {
+        if (!path_ || path_->numPieces() == 0) return;
+        const size_t N = path_->numPieces();
+        cornerVelocities_.assign(N + 1,
+                                 std::numeric_limits<double>::infinity());
+        const auto sinHalfTheta = computeJunctionSinHalfTheta();
+        constexpr double kMinSinHalfTheta = 1e-10;
+        for (size_t i = 1; i < N; ++i) {
+            if (sinHalfTheta[i] >= kMinSinHalfTheta)
+                cornerVelocities_[i] = 0.0;
+        }
+        junctionDeviation_ = 0.0;
+        cornerVelocityMode_ = CornerVelocityMode::ExactStop;
         hasPerSegmentLimits_ = true;
         updateSegmentVelocityFields();
     }
@@ -589,6 +635,16 @@ public:
         return cornerVelocities_;
     }
 
+    /** Junction deviation used for the current corner-velocity stamps,
+     * or 0 when computeCornerVelocities() has not run. Split/sub-path
+     * builders use this to avoid silently reverting to a global default. */
+    double junctionDeviation() const noexcept { return junctionDeviation_; }
+
+    /** Active corner stamping policy (None before stamping). */
+    CornerVelocityMode cornerVelocityMode() const noexcept {
+        return cornerVelocityMode_;
+    }
+
     // ========================================================================
     // Dwell Points (G4 dwell commands)
     // ========================================================================
@@ -664,6 +720,57 @@ public:
     }
 
 private:
+    /** Sine of half the tangent discontinuity angle at every junction.
+     * Interior entries use endpoint tangents (not midpoint tangents) so
+     * curved pieces neither hide nor invent corners. Boundary entries
+     * are zero/unused. */
+    std::vector<double> computeJunctionSinHalfTheta() const {
+        const size_t N = path_ ? path_->numPieces() : 0;
+        std::vector<double> out(N + 1, 0.0);
+        if (N == 0)
+            return out;
+        std::vector<tether::motion::RVec> tStart(N), tEnd(N);
+        for (size_t i = 0; i < N; ++i) {
+            const auto& piece = path_->piece(i);
+            const auto fallback = [&]() {
+                tether::motion::RVec t =
+                    tether::motion::RVec::zero(piece.dim());
+                t[0] = 1.0;
+                return t;
+            };
+            if (piece.isPolyline() && piece.numControlPoints() >= 2) {
+                const auto& cps = piece.controlPoints();
+                tether::motion::RVec dIn = cps[1] - cps.front();
+                tether::motion::RVec dOut =
+                    cps.back() - cps[cps.size() - 2];
+                tStart[i] = dIn.norm() > 1e-12
+                    ? dIn.normalized() : fallback();
+                tEnd[i] = dOut.norm() > 1e-12
+                    ? dOut.normalized() : fallback();
+            } else {
+                try {
+                    tether::motion::RVec dIn =
+                        piece.derivative(piece.knotMin(), 1);
+                    tether::motion::RVec dOut =
+                        piece.derivative(piece.knotMax(), 1);
+                    tStart[i] = dIn.norm() > 1e-12
+                        ? dIn.normalized() : fallback();
+                    tEnd[i] = dOut.norm() > 1e-12
+                        ? dOut.normalized() : fallback();
+                } catch (...) {
+                    tStart[i] = tEnd[i] = fallback();
+                }
+            }
+        }
+        for (size_t i = 0; i + 1 < N; ++i) {
+            double dot = tEnd[i].dot(tStart[i + 1]);
+            dot = std::clamp(dot, -1.0, 1.0);
+            out[i + 1] = std::sqrt(
+                std::max(0.0, (1.0 - dot) / 2.0));
+        }
+        return out;
+    }
+
     std::optional<tether::motion::PiecewiseNurbsPath> path_;
     std::vector<SourceReference> sourceRefs_;
     std::vector<SegmentInfo> segments_;
@@ -683,6 +790,9 @@ private:
      * Empty = not set.
      */
     std::vector<double> cornerVelocities_;
+    double junctionDeviation_ = 0.0;
+    CornerVelocityMode cornerVelocityMode_ =
+        CornerVelocityMode::LegacyUnconstrained;
 
     /**Dwell points: (arcLength, duration) pairs from G4 commands. */
     std::vector<std::pair<double, double>> dwellPoints_;

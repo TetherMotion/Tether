@@ -1610,6 +1610,52 @@ TEST(AnalyticalTOPPRAContract, NoJerkLimitProducesSecondOrderTrapezoid) {
     EXPECT_NEAR(profile->totalTime(), 1.6, 0.02);
 }
 
+
+TEST(ParetoTimeEnergyTest, SpatialSubspaceAccelerationIsDirectionIndependent)
+{
+    const auto makeLine4D = [](const tether::motion::RVec& end) {
+        std::vector<tether::motion::NurbsCurve> pieces;
+        pieces.push_back(tether::motion::NurbsCurve::fromLine(
+            tether::motion::RVec{0.0, 0.0, 0.0, 0.0}, end));
+        return PathAdapter<4, double>(
+            tether::motion::PiecewiseNurbsPath(std::move(pieces)));
+    };
+
+    const auto makeLimits = [] {
+        KinematicLimits<4, double> limits;
+        limits.path.maxPathVelocity = 400.0;
+        limits.path.maxPathAcceleration = 40.0;
+        limits.path.maxPathJerk = 1e12;
+        limits.path.maxPathSnap = 1e15;
+        limits.path.maxCentripetalAcceleration = 10.0;
+        limits.axis.maxVelocity = {100.0, 100.0, 10.0, 200.0};
+        limits.axis.maxAcceleration = {10.0, 10.0, 10.0, 2000.0};
+        limits.subspaceAxisMask = 0x7;
+        limits.maxSubspaceVelocity = 100.0;
+        limits.maxSubspaceAcceleration = 10.0;
+        return limits;
+    };
+
+    const double invSqrt2 = 1.0 / std::sqrt(2.0);
+    auto xPath = makeLine4D({10.0, 0.0, 0.0, 0.0});
+    auto diagonalPath = makeLine4D(
+        {10.0 * invSqrt2, 10.0 * invSqrt2, 0.0, 0.0});
+
+    ParetoTimeEnergyOptimalVelocityPlanner<4, double> xPlanner(makeLimits());
+    ParetoTimeEnergyOptimalVelocityPlanner<4, double> diagonalPlanner(makeLimits());
+    auto xProfile = xPlanner.computeProfile(xPath, 100.0, 0.0, 0.0, 100);
+    auto diagonalProfile = diagonalPlanner.computeProfile(
+        diagonalPath, 100.0, 0.0, 0.0, 100);
+    ASSERT_FALSE(xProfile->points().empty()) << xPlanner.failureReason();
+    ASSERT_FALSE(diagonalProfile->points().empty())
+        << diagonalPlanner.failureReason();
+
+    EXPECT_NEAR(diagonalProfile->totalTime(), xProfile->totalTime(),
+                0.02 * xProfile->totalTime())
+        << "x=" << xProfile->totalTime()
+        << " diagonal=" << diagonalProfile->totalTime();
+}
+
 TEST(ParetoTimeEnergyTest, StandaloneFullCircleArcSolvesExactly)
 {
     MotionSegmentList segments;

@@ -10,8 +10,7 @@
  * points and linearly interpolates between them.
  *
  * Kinematic limit structures (`KinematicLimits`, `AxisLimits`, `PathLimits`)
- * remain in this header because they are consumed throughout the planner and
- * are intentionally kept unchanged.
+ * remain in this header because they are consumed throughout the planner.
  *
  * @see VelocityProfiler.hpp for the abstract profiler interface.
  * @see SampledVelocityProfile for the tabulated concrete type.
@@ -210,6 +209,109 @@ template<size_t NumAxes, typename T = double>
 struct KinematicLimits {
     AxisLimits<NumAxes, T> axis;
     PathLimits<T> path;
+
+    /**
+     * Optional Euclidean norm limits over a subset of axes. This models
+     * machine-tool/Cartesian limits correctly when additional synchronized
+     * process axes (notably extrusion) are represented in the path
+     * coordinate vector: bit i selects axis i, and the corresponding
+     * velocity/acceleration caps apply to the Euclidean norm of the
+     * selected components rather than to the full path coordinate norm.
+     * Zero mask or non-positive limits disable the subspace constraint.
+     */
+    uint32_t subspaceAxisMask = 0;
+    T maxSubspaceVelocity = T(0);
+    T maxSubspaceAcceleration = T(0);
+
+    /** Euclidean norm of the tangent components selected by
+        subspaceAxisMask. */
+    T subspaceTangentNorm(const Vec<NumAxes, T>& tangent) const {
+        if (!subspaceAxisMask)
+            return T(0);
+        T sumSq = T(0);
+        for (size_t i = 0; i < NumAxes && i < 32; ++i) {
+            if (subspaceAxisMask & (uint32_t(1) << i))
+                sumSq += tangent[i] * tangent[i];
+        }
+        return std::sqrt(sumSq);
+    }
+
+    /** Scalar-path velocity cap implied by the configured subspace
+        Euclidean velocity limit. Returns infinity when disabled or when
+        the path has no component in the limited subspace. */
+    T maxSubspaceVelocityForDirection(
+        const Vec<NumAxes, T>& tangent) const {
+        const T n = subspaceTangentNorm(tangent);
+        if (n <= MathConstants::EPSILON || maxSubspaceVelocity <= T(0))
+            return std::numeric_limits<T>::infinity();
+        return maxSubspaceVelocity / n;
+    }
+
+    /** Scalar-path tangential-acceleration cap implied by the configured
+        subspace Euclidean acceleration limit. Returns infinity when
+        disabled or when the path has no component in the subspace. */
+    T maxSubspaceAccelerationForDirection(
+        const Vec<NumAxes, T>& tangent) const {
+        const T n = subspaceTangentNorm(tangent);
+        if (n <= MathConstants::EPSILON || maxSubspaceAcceleration <= T(0))
+            return std::numeric_limits<T>::infinity();
+        return maxSubspaceAcceleration / n;
+    }
+
+    /**
+     * Exact scalar-acceleration interval imposed by the Euclidean
+     * subspace acceleration limit.
+     *
+     * For arc-length speed v and scalar tangential acceleration a, the
+     * axis-space acceleration is qddot = T·a + K·v², where K is the
+     * curvature vector d²p/ds². Restricting the Euclidean norm of the
+     * components selected by subspaceAxisMask gives the quadratic
+     * inequality
+     *
+     *   (T·T) a² + 2v²(T·K)a + v⁴(K·K) ≤ Amax²
+     *
+     * over the selected subspace. Unlike a direction-only cap, this
+     * accounts for curvature consuming acceleration authority and for
+     * the selected-subspace tangential/curvature cross term that appears
+     * when synchronized non-spatial axes participate in the path
+     * parameterization. Returns lo > hi when the velocity itself is
+     * infeasible at this point.
+     */
+    std::pair<T, T> subspaceAccelerationBounds(
+        const Vec<NumAxes, T>& tangent,
+        const Vec<NumAxes, T>& curvature,
+        T velocity) const {
+        constexpr T inf = std::numeric_limits<T>::infinity();
+        if (!subspaceAxisMask || maxSubspaceAcceleration <= T(0))
+            return {-inf, inf};
+
+        T tt = T(0), tk = T(0), kk = T(0);
+        for (size_t i = 0; i < NumAxes && i < 32; ++i) {
+            if (!(subspaceAxisMask & (uint32_t(1) << i)))
+                continue;
+            tt += tangent[i] * tangent[i];
+            tk += tangent[i] * curvature[i];
+            kk += curvature[i] * curvature[i];
+        }
+
+        const T v2 = velocity * velocity;
+        const T v4 = v2 * v2;
+        const T limit2 =
+            maxSubspaceAcceleration * maxSubspaceAcceleration;
+        if (tt <= MathConstants::EPSILON) {
+            if (v4 * kk > limit2)
+                return {T(1), T(-1)};
+            return {-inf, inf};
+        }
+
+        // discriminant of tt·a² + 2v²tk·a + (v⁴kk − Amax²) = 0
+        const T disc = v4 * (tk * tk - tt * kk) + tt * limit2;
+        if (disc < T(0))
+            return {T(1), T(-1)};
+        const T root = std::sqrt(std::max(T(0), disc));
+        const T center = -v2 * tk;
+        return {(center - root) / tt, (center + root) / tt};
+    }
     
     /**
      * @brief Compute maximum velocity at a path point given direction
@@ -222,6 +324,7 @@ struct KinematicLimits {
      */
     T maxVelocityForDirection(const Vec<NumAxes, T>& tangent) const {
         T minVel = path.maxPathVelocity;
+        minVel = std::min(minVel, maxSubspaceVelocityForDirection(tangent));
         
         for (size_t i = 0; i < NumAxes; ++i) {
             if (std::abs(tangent[i]) > MathConstants::EPSILON) {
@@ -269,6 +372,10 @@ struct KinematicLimits {
             availableTangential = std::sqrt(aPath * aPath
                                             - centripetalAccel * centripetalAccel);
         }
+
+        availableTangential = std::min(
+            availableTangential,
+            maxSubspaceAccelerationForDirection(tangent));
 
         // Per-axis acceleration limits (tangential projection).
         for (size_t i = 0; i < NumAxes; ++i) {

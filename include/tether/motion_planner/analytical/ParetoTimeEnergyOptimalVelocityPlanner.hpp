@@ -100,6 +100,39 @@
 
 namespace MotionPlanner::analytical {
 
+namespace detail {
+
+/// Reapply the source path's corner-velocity contract to a copied or
+/// split path. Junction-deviation values propagate exactly; the legacy
+/// 0.05 mm fallback is retained only for pre-existing callers that used
+/// the heuristic without recording a deviation on the adapter.
+template<typename PathT>
+void reapplyCornerVelocityStamps(PathT& dst, const PathT& src,
+                                 double maxCentripetalAccel)
+{
+    switch (src.cornerVelocityMode()) {
+    case CornerVelocityMode::ExactStop:
+        dst.computeExactStopCornerVelocities();
+        break;
+    case CornerVelocityMode::JunctionDeviation:
+        dst.computeGeometricCornerVelocities(
+            src.junctionDeviation() > 0.0 ? src.junctionDeviation()
+                                          : 0.05,
+            maxCentripetalAccel);
+        break;
+    case CornerVelocityMode::LegacyJunctionDeviation:
+        dst.computeCornerVelocities(
+            src.junctionDeviation() > 0.0 ? src.junctionDeviation()
+                                          : 0.05,
+            maxCentripetalAccel);
+        break;
+    case CornerVelocityMode::LegacyUnconstrained:
+        break;
+    }
+}
+
+} // namespace detail
+
 // ============================================================================
 // Section 5: Data Structures
 // ============================================================================
@@ -3892,8 +3925,21 @@ private:
      */
     std::pair<double, double> accelBoundsFromCoeffs(
         const KinematicCoefficients& c, double v, double etaBudget = 0.0) const {
-        double a_min = -static_cast<double>(limits_.path.maxPathAcceleration);
-        double a_max =  static_cast<double>(limits_.path.maxPathAcceleration);
+        Vec<Dim, T> tangentVec;
+        for (std::size_t i = 0; i < Dim; ++i)
+            tangentVec[i] = static_cast<T>(c.tangent[i]);
+        Vec<Dim, T> curvatureVec;
+        for (std::size_t i = 0; i < Dim; ++i)
+            curvatureVec[i] = static_cast<T>(c.curvature[i]);
+        const double aScalarMax =
+            static_cast<double>(limits_.path.maxPathAcceleration);
+        double a_min = -aScalarMax;
+        double a_max =  aScalarMax;
+        const auto [subspaceLo, subspaceHi] =
+            limits_.subspaceAccelerationBounds(tangentVec, curvatureVec,
+                                               static_cast<T>(v));
+        a_min = std::max(a_min, static_cast<double>(subspaceLo));
+        a_max = std::min(a_max, static_cast<double>(subspaceHi));
 
         double v2 = v * v;
         double v3 = v2 * v;
@@ -5255,8 +5301,8 @@ public:
                     // (0.05 mm) is a fixed default — PathAdapter doesn't
                     // store the value used by the caller, so we use the
                     // same default as GCodeProcessor.
-                    pc.adapter->computeCornerVelocities(
-                        0.05,
+                    detail::reapplyCornerVelocityStamps(
+                        *pc.adapter, *pathCopy,
                         static_cast<double>(
                             limits_.path.maxCentripetalAcceleration));
                 }
@@ -5974,8 +6020,8 @@ public:
                                 : std::numeric_limits<double>::infinity());
                     }
                     pc.adapter->setSegmentVelocityLimits(subFeedRates);
-                    pc.adapter->computeCornerVelocities(
-                        0.05,
+                    detail::reapplyCornerVelocityStamps(
+                        *pc.adapter, *pathCopy,
                         static_cast<double>(
                             limits_.path.maxCentripetalAcceleration));
                 }
@@ -9300,8 +9346,8 @@ public:
             if (pathCopy->hasPerSegmentVelocityLimits()) {
                 wssPath->setSegmentVelocityLimits(
                     pathCopy->segmentMaxVelocities());
-                wssPath->computeCornerVelocities(
-                    0.05,
+                detail::reapplyCornerVelocityStamps(
+                    *wssPath, *pathCopy,
                     static_cast<double>(
                         limits_.path.maxCentripetalAcceleration));
                 // Do NOT call setDwellPoints — we want clean corner velocities.

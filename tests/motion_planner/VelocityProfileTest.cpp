@@ -151,6 +151,45 @@ TEST(SampledVelocityProfile, TotalTimeAndLengthMonotonic) {
     EXPECT_EQ(profile.totalTime(), 5.0);
 }
 
+
+TEST(KinematicLimits, SubspaceAccelerationBoundsAreEuclidean)
+{
+    KinematicLimits<4, double> limits;
+    limits.subspaceAxisMask = 0x7;
+    limits.maxSubspaceAcceleration = 10.0;
+
+    const double invSqrt2 = 1.0 / std::sqrt(2.0);
+
+    // A Cartesian diagonal must use the spatial resultant acceleration,
+    // not sqrt(2)-times independent per-axis acceleration authority.
+    Vec<4, double> diagonal{invSqrt2, invSqrt2, 0.0, 0.0};
+    Vec<4, double> straightCurvature{0.0, 0.0, 0.0, 0.0};
+    auto diagonalBounds = limits.subspaceAccelerationBounds(
+        diagonal, straightCurvature, 0.0);
+    EXPECT_NEAR(diagonalBounds.first, -10.0, 1e-12);
+    EXPECT_NEAR(diagonalBounds.second, 10.0, 1e-12);
+
+    // Extrusion is a synchronized process axis, not a fourth spatial
+    // dimension: when X and E each contribute 1/sqrt(2) of the 4D path
+    // tangent, the scalar-path acceleration may rise to 10/(1/sqrt(2))
+    // while the physical X/Y/Z resultant remains exactly 10.
+    Vec<4, double> extruding{invSqrt2, 0.0, 0.0, invSqrt2};
+    auto extrudingBounds = limits.subspaceAccelerationBounds(
+        extruding, straightCurvature, 0.0);
+    EXPECT_NEAR(extrudingBounds.first, -10.0 * std::sqrt(2.0), 1e-12);
+    EXPECT_NEAR(extrudingBounds.second, 10.0 * std::sqrt(2.0), 1e-12);
+
+    // Curvature consumes spatial acceleration authority exactly. With
+    // v²K = (0,6), only 8 mm/s² of the 10 mm/s² Euclidean budget remains
+    // tangential to an X-directed path.
+    Vec<4, double> tangentX{1.0, 0.0, 0.0, 0.0};
+    Vec<4, double> curvatureY{0.0, 1.5, 0.0, 0.0};
+    auto curvedBounds = limits.subspaceAccelerationBounds(
+        tangentX, curvatureY, 2.0);
+    EXPECT_NEAR(curvedBounds.first, -8.0, 1e-12);
+    EXPECT_NEAR(curvedBounds.second, 8.0, 1e-12);
+}
+
 TEST(VelocityProfilePoint, LimitTypeValues) {
     VelocityProfilePoint pt;
     pt.limitedBy = VelocityProfilePoint::LimitType::AxisAcceleration;

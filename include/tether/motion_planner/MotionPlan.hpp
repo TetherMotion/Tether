@@ -56,6 +56,7 @@
 #include "analytical/AnalyticalTOPPRA.hpp"
 #include "analytical/ParetoTimeEnergyOptimalVelocityPlanner.hpp"
 #include "analytical/TrajectorySampler.hpp"
+#include <cmath>
 #include <optional>
 #include <functional>
 #include <memory>
@@ -159,6 +160,17 @@ struct MotionPlanConfig {
        stay sharp.  Geometric blending is expensive in unoptimized
        builds, so test/simulation frontends may want 0 here. */
     T blendTolerance = T(0.1);
+
+    /**Junction deviation used when cornerVelocityMode is
+       JunctionDeviation. This is a velocity-planning heuristic only —
+       it does not round the path. */
+    T junctionDeviation = T(0.0);
+
+    /** Corner velocity contract at unblended tangent discontinuities.
+       ExactStop is the CNC-correct default: exact sharp corners cannot
+       be traversed at nonzero vector velocity without an impulse. */
+    CornerVelocityMode cornerVelocityMode =
+        CornerVelocityMode::ExactStop;
 
     /**
      * ReNURBS configuration (analytical NURBS representation of the
@@ -336,6 +348,25 @@ public:
         return path_.evaluatePositionOnlyAtArcLength(arcLength);
     }
 
+    /** Position-only evaluation plus piece-local execution metadata.
+     * ExactPath executor windows keep one piece per input move, allowing
+     * sinks to apply move-local synchronization metadata without the
+     * order-2 cost of evaluateAt(). segmentProgress is the piece-local
+     * arc-length fraction and therefore disambiguates coincident start/end
+     * positions on closed arcs. */
+    typename Path::PositionSegmentEvaluation positionAndSegmentAt(T t) const {
+        if (path_.numSegments() == 0 || !profile_) {
+            return {};
+        }
+        T effectiveTime = computeEffectiveTime(t);
+        if (isReverse_) {
+            effectiveTime = profile_->totalTime() - effectiveTime;
+        }
+        effectiveTime = clamp(effectiveTime, T(0), profile_->totalTime());
+        const T arcLength = profile_->arcLengthAt(effectiveTime);
+        return path_.evaluatePositionAndSegmentAtArcLength(arcLength);
+    }
+
     /**
      * @brief Get total duration of motion plan
      * @return Duration of the whole plan [s].
@@ -495,6 +526,20 @@ public:
     // ========================================================================
     // Segment Queries
     // ========================================================================
+
+    /**
+     * @brief Time at which the trajectory reaches an arc-length position.
+     * At repeated arc-length positions (dwell/pause points) this is the
+     * left/entry time, matching move-end callback semantics.
+     */
+    std::optional<T> timeAtArcLength(T arcLength) const {
+        if (!profile_)
+            return std::nullopt;
+        const T total = path_.totalLength();
+        arcLength = std::clamp(arcLength, T(0), total);
+        return static_cast<T>(profile_->timeAtLeft(
+            static_cast<double>(arcLength)));
+    }
 
     /**
      * @brief Find time at which a G-code line is reached
@@ -804,7 +849,8 @@ public:
      * @param feedRate Default feed rate
      * @return Complete motion plan
      */
-    Plan build(const MotionSegmentList& segments, T feedRate) {
+    Plan build(const MotionSegmentList& segments, T feedRate,
+               T startVelocity = T(0), T endVelocity = T(0)) {
         // Build path with corner blending using the new geometry core.
         PathBuilderAdapter<Dim, T> pathBuilder;
         tether::motion::BlendSpec blendSpec;
@@ -823,13 +869,40 @@ public:
             return Plan{};
         }
 
+        // Stamp geometric corner velocities before profiling. Without
+        // this step exact-path adjacent pieces have no junction speed
+        // constraint at all: the scalar profile can carry feed speed
+        // through an instantaneous tangent reversal/corner, which is a
+        // velocity-vector discontinuity even when positions are exact.
+        switch (config_.cornerVelocityMode) {
+        case CornerVelocityMode::ExactStop:
+            pathResult.path.computeExactStopCornerVelocities();
+            break;
+        case CornerVelocityMode::JunctionDeviation:
+            if (config_.junctionDeviation > T(0) &&
+                limits_.path.maxCentripetalAcceleration > T(0) &&
+                std::isfinite(static_cast<double>(
+                    limits_.path.maxCentripetalAcceleration))) {
+                pathResult.path.computeGeometricCornerVelocities(
+                    static_cast<double>(config_.junctionDeviation),
+                    static_cast<double>(
+                        limits_.path.maxCentripetalAcceleration));
+            }
+            break;
+        case CornerVelocityMode::LegacyUnconstrained:
+        case CornerVelocityMode::LegacyJunctionDeviation:
+            break;
+        }
+
         // Compute velocity profile using the selected profiler.
         std::unique_ptr<VelocityProfile> profile;
         if (customProfiler_) {
-            profile = customProfiler_->computeProfile(pathResult.path, feedRate);
+            profile = customProfiler_->computeProfile(
+                pathResult.path, feedRate, startVelocity, endVelocity);
         } else {
             auto profiler = createProfiler(profilerType_);
-            profile = profiler->computeProfile(pathResult.path, feedRate);
+            profile = profiler->computeProfile(
+                pathResult.path, feedRate, startVelocity, endVelocity);
         }
 
         // Create motion plan with the adapted path and kinematic limits.
