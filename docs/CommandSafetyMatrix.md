@@ -117,7 +117,7 @@ limited, but do **not** require an authority lease:
 1. Per-axis velocity/position bounds — the simulated dispatcher accepts raw
    i32 values; real axes need rated limits before `JogStart`/`StepMove`/
    `MoveToPosition` ship to hardware.
-2. ~~`GroupMove` and `CancelOperation`~~ — implemented in the simulated
+2. `GroupMove` and `CancelOperation` — *implemented* in the simulated
    dispatcher (group move applies position/delta to all targets;
    CancelOperation halts targets and cancels sibling Running operations).
 3. Lease duration policy (current max 30 s) and takeover rules

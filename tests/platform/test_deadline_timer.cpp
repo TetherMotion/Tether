@@ -69,6 +69,17 @@ TEST_F(DeadlineTimerTest, DeadlinesAdvanceByExactPeriod) {
     // exactly period_ns — no drift accumulation.
     ASSERT_TRUE(timer_->start(kPeriodNs));
 
+    // Drain ticks until one reports no missed deadlines.  Instrumented
+    // CI builds can oversleep the first periods after start(), which the
+    // timer correctly reports as missed — measuring from a clean tick
+    // keeps the strict assertions below meaningful.
+    IDeadlineTimer::Tick drain{};
+    for (int i = 0; i < 1000; ++i) {
+        ASSERT_TRUE(timer_->waitNext(drain));
+        if (drain.missed == 0) break;
+    }
+    ASSERT_EQ(drain.missed, 0u) << "timer never reached a clean tick";
+
     IDeadlineTimer::Tick a{}, b{}, c{};
     ASSERT_TRUE(timer_->waitNext(a));
     ASSERT_TRUE(timer_->waitNext(b));

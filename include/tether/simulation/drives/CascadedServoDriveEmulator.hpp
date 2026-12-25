@@ -225,7 +225,10 @@ class CascadedServoDriveEmulator {
 public:
     explicit CascadedServoDriveEmulator(ServoDriveEmulatorConfig cfg = {})
         : m_cfg(cfg), m_rng(cfg.encoder.noiseSeed),
-          m_noise(0.0, cfg.encoder.noiseStdRad) {
+          // std::normal_distribution asserts stddev > 0; the sampler is
+          // only invoked when noiseStdRad > 0 (see measurePosition()).
+          m_noise(0.0, cfg.encoder.noiseStdRad > 0.0
+                            ? cfg.encoder.noiseStdRad : 1.0) {
         validate();
         resetDelayLine();
     }

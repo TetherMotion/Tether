@@ -18,6 +18,20 @@ using namespace EtherCAT::slave;
 
 static constexpr size_t kBufSize = 4096;
 
+/// Wrap a mailbox payload (FoE/SoE PDU) in the 6-byte MbxHeader the
+/// slave handlers require: len(2) | addr 0x1000(2) | prio(1) | type(1).
+inline std::vector<uint8_t> wrapMailboxFrame(const std::vector<uint8_t>& payload,
+                                             uint8_t mbxType) {
+    std::vector<uint8_t> frame(6 + payload.size());
+    frame[0] = uint8_t(payload.size());
+    frame[1] = uint8_t(payload.size() >> 8);
+    frame[2] = 0x00; frame[3] = 0x10;
+    frame[4] = 0;
+    frame[5] = mbxType;
+    memcpy(frame.data() + 6, payload.data(), payload.size());
+    return frame;
+}
+
 // ============================================================================
 // FoE Constants & Helpers
 // ============================================================================
@@ -267,6 +281,36 @@ protected:
         memset(resp, 0, sizeof(resp));
         respLen = sizeof(resp);
     }
+
+    /// Dispatch a raw FoE payload wrapped in a mailbox frame, then
+    /// strip the response MbxHeader so assertions see the FoE payload.
+    bool processFoE(const std::vector<uint8_t>& foePayload) {
+        auto frame = wrapMailboxFrame(foePayload, 0x04);
+        memset(resp, 0, sizeof(resp));
+        respLen = sizeof(resp);
+        bool ok = handler->processRequest(frame.data(), frame.size(), resp, respLen);
+        if (ok) stripRespHeader();
+        return ok;
+    }
+
+    void stripRespHeader() {
+        if (respLen >= 6) {
+            memmove(resp, resp + 6, respLen - 6);
+            respLen -= 6;
+        } else {
+            respLen = 0;
+        }
+    }
+
+    /// Fetch one queued unsolicited response (a complete SM1 frame).
+    std::vector<uint8_t> pendingFrame() {
+        std::vector<uint8_t> buf(256);
+        size_t len = buf.size();
+        EXPECT_TRUE(handler->getPendingResponse(buf.data(), len));
+        buf.resize(len);
+        return buf;
+    }
+
     std::unique_ptr<IMailboxHandler> handler;
     uint8_t resp[kBufSize];
     size_t respLen;
@@ -283,23 +327,30 @@ TEST_F(FoEHandlerTest, ResetDoesNotCrash) {
 }
 
 TEST_F(FoEHandlerTest, TooShortRequest) {
-    uint8_t req[4] = {1, 0, 0, 0};
-    bool ok = handler->processRequest(req, 4, resp, respLen);
+    // Declared FoE payload of 4 bytes inside a valid mailbox frame —
+    // too short for the 6-byte FoE header, so the handler reports
+    // FOE_ERR_ILLEGAL.
+    std::vector<uint8_t> frame(12, 0);
+    frame[0] = 4;                    // mbxLen = 4-byte FoE payload
+    frame[5] = 0x04;                 // FoE
+    frame[6] = FOE_OP_READ_REQUEST;
+    bool ok = handler->processRequest(frame.data(), frame.size(), resp, respLen);
     EXPECT_TRUE(ok);
+    stripRespHeader();
     // Should return error opcode
     EXPECT_EQ(resp[0], FOE_OP_ERROR);
 }
 
 TEST_F(FoEHandlerTest, InvalidOpcode) {
     auto req = buildFoERequest(0xFF, 0);
-    bool ok = handler->processRequest(req.data(), req.size(), resp, respLen);
+    bool ok = processFoE(req);
     EXPECT_TRUE(ok);
     EXPECT_EQ(resp[0], FOE_OP_ERROR);
 }
 
 TEST_F(FoEHandlerTest, ReadNonExistentFile) {
     auto req = buildFoERequest(FOE_OP_READ_REQUEST, 0, "noexist.bin");
-    bool ok = handler->processRequest(req.data(), req.size(), resp, respLen);
+    bool ok = processFoE(req);
     EXPECT_TRUE(ok);
     EXPECT_EQ(resp[0], FOE_OP_ERROR);
     // Error code should be "not found" (0x8001)
@@ -308,20 +359,26 @@ TEST_F(FoEHandlerTest, ReadNonExistentFile) {
 }
 
 TEST_F(FoEHandlerTest, ReadRegisteredFile) {
-    // "config.bin" is pre-registered, not bootstrap-only, empty by default
+    // "config.bin" is pre-registered, not bootstrap-only, empty by default.
+    // The RRQ is ACKed with the file size; the DATA block itself is
+    // queued as an unsolicited mailbox response.
     auto req = buildFoERequest(FOE_OP_READ_REQUEST, 0, "config.bin");
-    bool ok = handler->processRequest(req.data(), req.size(), resp, respLen);
+    bool ok = processFoE(req);
     EXPECT_TRUE(ok);
-    // Response should be DATA packet (opcode 3)
-    EXPECT_EQ(resp[0], FOE_OP_DATA);
-    // Packet number should be 1
-    uint32_t pktNum = resp[2] | (resp[3]<<8) | (resp[4]<<16) | (resp[5]<<24);
+    EXPECT_EQ(resp[0], FOE_OP_ACK);
+    EXPECT_TRUE(handler->hasPendingResponse());
+
+    auto frame = pendingFrame();
+    // frame[0..1] = FoE payload length, frame[6] = FoE opcode,
+    // frame[8..11] = packet number
+    EXPECT_EQ(frame[6], FOE_OP_DATA);
+    uint32_t pktNum = frame[8] | (frame[9]<<8) | (frame[10]<<16) | (frame[11]<<24);
     EXPECT_EQ(pktNum, 1u);
 }
 
 TEST_F(FoEHandlerTest, WriteRequestForNewFile) {
     auto req = buildFoERequest(FOE_OP_WRITE_REQUEST, 0, "newfile.bin");
-    bool ok = handler->processRequest(req.data(), req.size(), resp, respLen);
+    bool ok = processFoE(req);
     EXPECT_TRUE(ok);
     // Response should be ACK for packet 0
     EXPECT_EQ(resp[0], FOE_OP_ACK);
@@ -332,30 +389,38 @@ TEST_F(FoEHandlerTest, WriteRequestForNewFile) {
 TEST_F(FoEHandlerTest, WriteDataCompleteTransfer) {
     // Start write
     auto req = buildFoERequest(FOE_OP_WRITE_REQUEST, 0, "newfile.bin");
-    handler->processRequest(req.data(), req.size(), resp, respLen);
+    processFoE(req);
     EXPECT_EQ(resp[0], FOE_OP_ACK);
 
-    // Send short data packet (< 506 bytes == transfer complete)
+    // Data packet is ACKed but does not terminate the transfer —
+    // completion requires an explicit empty DATA block.
     std::vector<uint8_t> payload = {0xDE, 0xAD, 0xBE, 0xEF};
     auto dataPkt = buildFoEData(1, payload);
-    respLen = sizeof(resp);
-    bool ok = handler->processRequest(dataPkt.data(), dataPkt.size(), resp, respLen);
+    bool ok = processFoE(dataPkt);
     EXPECT_TRUE(ok);
     EXPECT_EQ(resp[0], FOE_OP_ACK);
     uint32_t ackPkt = resp[2] | (resp[3]<<8) | (resp[4]<<16) | (resp[5]<<24);
     EXPECT_EQ(ackPkt, 1u);
+
+    // Empty DATA packet terminates the write transfer.
+    auto term = buildFoEData(2, {});
+    ok = processFoE(term);
+    EXPECT_TRUE(ok);
+    EXPECT_EQ(resp[0], FOE_OP_ACK);
+    ackPkt = resp[2] | (resp[3]<<8) | (resp[4]<<16) | (resp[5]<<24);
+    EXPECT_EQ(ackPkt, 2u);
 }
 
 TEST_F(FoEHandlerTest, AckWithoutActiveReadTransfer) {
     auto ack = buildFoERequest(FOE_OP_ACK, 1);
-    bool ok = handler->processRequest(ack.data(), ack.size(), resp, respLen);
+    bool ok = processFoE(ack);
     EXPECT_TRUE(ok);
     EXPECT_EQ(resp[0], FOE_OP_ERROR);
 }
 
 TEST_F(FoEHandlerTest, DataWithoutActiveWriteTransfer) {
     auto dataPkt = buildFoEData(1, {0x01, 0x02});
-    bool ok = handler->processRequest(dataPkt.data(), dataPkt.size(), resp, respLen);
+    bool ok = processFoE(dataPkt);
     EXPECT_TRUE(ok);
     EXPECT_EQ(resp[0], FOE_OP_ERROR);
 }
@@ -363,12 +428,11 @@ TEST_F(FoEHandlerTest, DataWithoutActiveWriteTransfer) {
 TEST_F(FoEHandlerTest, WrongPacketNumberOnData) {
     // Start write
     auto req = buildFoERequest(FOE_OP_WRITE_REQUEST, 0, "test.bin");
-    handler->processRequest(req.data(), req.size(), resp, respLen);
+    processFoE(req);
 
     // Send packet with wrong number (expect 1, send 5)
     auto dataPkt = buildFoEData(5, {0xAA});
-    respLen = sizeof(resp);
-    bool ok = handler->processRequest(dataPkt.data(), dataPkt.size(), resp, respLen);
+    bool ok = processFoE(dataPkt);
     EXPECT_TRUE(ok);
     EXPECT_EQ(resp[0], FOE_OP_ERROR);
     uint32_t errCode = resp[2] | (resp[3]<<8) | (resp[4]<<16) | (resp[5]<<24);
@@ -378,27 +442,35 @@ TEST_F(FoEHandlerTest, WrongPacketNumberOnData) {
 TEST_F(FoEHandlerTest, ReadThenAckCycle) {
     // config.bin is pre-registered, zero-length
     auto req = buildFoERequest(FOE_OP_READ_REQUEST, 0, "config.bin");
-    bool ok = handler->processRequest(req.data(), req.size(), resp, respLen);
+    bool ok = processFoE(req);
     EXPECT_TRUE(ok);
-    EXPECT_EQ(resp[0], FOE_OP_DATA);
-    // Data length is 0 (empty file), so response should be 6 bytes header only
-    EXPECT_EQ(respLen, 6u);
+    // RRQ is ACKed with the file size (0 for the empty file)
+    EXPECT_EQ(resp[0], FOE_OP_ACK);
+    EXPECT_EQ(respLen, 10u);
+    uint32_t fileSize = resp[6] | (resp[7]<<8) | (resp[8]<<16) | (resp[9]<<24);
+    EXPECT_EQ(fileSize, 0u);
 
-    // ACK packet 1
+    // The single (empty) DATA block is queued unsolicited
+    EXPECT_TRUE(handler->hasPendingResponse());
+    auto frame = pendingFrame();
+    EXPECT_EQ(frame[6], FOE_OP_DATA);
+
+    // ACK packet 1 completes the transfer — the handler produces no
+    // response, so processRequest reports false.
     auto ack = buildFoERequest(FOE_OP_ACK, 1);
-    respLen = sizeof(resp);
-    ok = handler->processRequest(ack.data(), ack.size(), resp, respLen);
-    EXPECT_TRUE(ok);
-    // Transfer should be complete (offset >= data.size()==0)
+    ok = processFoE(ack);
+    EXPECT_FALSE(ok);
+    EXPECT_FALSE(handler->hasPendingResponse());
 }
 
 TEST_F(FoEHandlerTest, BootstrapFileReadAllowedWithoutCore) {
     // "firmware.bin" is bootstrapOnly=true, but core_ is null so bypass check
     auto req = buildFoERequest(FOE_OP_READ_REQUEST, 0, "firmware.bin");
-    bool ok = handler->processRequest(req.data(), req.size(), resp, respLen);
+    bool ok = processFoE(req);
     EXPECT_TRUE(ok);
-    // Should succeed (null check bypass) with DATA response
-    EXPECT_EQ(resp[0], FOE_OP_DATA);
+    // RRQ handshake succeeds; the DATA block is queued unsolicited
+    EXPECT_EQ(resp[0], FOE_OP_ACK);
+    EXPECT_TRUE(handler->hasPendingResponse());
 }
 
 TEST_F(FoEHandlerTest, FileCountCapRejectsNewFiles) {
@@ -408,18 +480,19 @@ TEST_F(FoEHandlerTest, FileCountCapRejectsNewFiles) {
     for (int i = 0; i < 29; ++i) {
         std::string name = "f" + std::to_string(i) + ".bin";
         auto wrq = buildFoERequest(FOE_OP_WRITE_REQUEST, 0, name);
-        respLen = sizeof(resp);
-        ASSERT_TRUE(handler->processRequest(wrq.data(), wrq.size(), resp, respLen));
+        ASSERT_TRUE(processFoE(wrq));
         ASSERT_EQ(resp[0], FOE_OP_ACK) << "WRQ refused for " << name;
         auto dataPkt = buildFoEData(1, {0xAA});
-        respLen = sizeof(resp);
-        ASSERT_TRUE(handler->processRequest(dataPkt.data(), dataPkt.size(), resp, respLen));
+        ASSERT_TRUE(processFoE(dataPkt));
+        ASSERT_EQ(resp[0], FOE_OP_ACK);
+        // Empty DATA block terminates the write and creates the file
+        auto term = buildFoEData(2, {});
+        ASSERT_TRUE(processFoE(term));
         ASSERT_EQ(resp[0], FOE_OP_ACK);
     }
 
     auto wrq = buildFoERequest(FOE_OP_WRITE_REQUEST, 0, "overflow.bin");
-    respLen = sizeof(resp);
-    ASSERT_TRUE(handler->processRequest(wrq.data(), wrq.size(), resp, respLen));
+    ASSERT_TRUE(processFoE(wrq));
     EXPECT_EQ(resp[0], FOE_OP_ERROR);
     uint32_t errCode = resp[2] | (resp[3]<<8) | (resp[4]<<16) | (resp[5]<<24);
     EXPECT_EQ(errCode, 0x8003u);  // FOE_ERR_DISK_FULL
@@ -431,15 +504,14 @@ TEST_F(FoEHandlerTest, ExistingFileWritableAtCap) {
     for (int i = 0; i < 29; ++i) {
         std::string name = "f" + std::to_string(i) + ".bin";
         auto wrq = buildFoERequest(FOE_OP_WRITE_REQUEST, 0, name);
-        respLen = sizeof(resp);
-        ASSERT_TRUE(handler->processRequest(wrq.data(), wrq.size(), resp, respLen));
+        ASSERT_TRUE(processFoE(wrq));
         auto dataPkt = buildFoEData(1, {0xAA});
-        respLen = sizeof(resp);
-        ASSERT_TRUE(handler->processRequest(dataPkt.data(), dataPkt.size(), resp, respLen));
+        ASSERT_TRUE(processFoE(dataPkt));
+        auto term = buildFoEData(2, {});
+        ASSERT_TRUE(processFoE(term));
     }
     auto wrq = buildFoERequest(FOE_OP_WRITE_REQUEST, 0, "config.bin");
-    respLen = sizeof(resp);
-    ASSERT_TRUE(handler->processRequest(wrq.data(), wrq.size(), resp, respLen));
+    ASSERT_TRUE(processFoE(wrq));
     EXPECT_EQ(resp[0], FOE_OP_ACK);
 }
 
@@ -454,6 +526,27 @@ protected:
         memset(resp, 0, sizeof(resp));
         respLen = sizeof(resp);
     }
+
+    /// Dispatch a raw SoE PDU wrapped in a mailbox frame, then strip
+    /// the response MbxHeader so assertions see the SoE payload.
+    bool processSoE(const std::vector<uint8_t>& soePdu) {
+        auto frame = wrapMailboxFrame(soePdu, 0x05);
+        memset(resp, 0, sizeof(resp));
+        respLen = sizeof(resp);
+        bool ok = handler->processRequest(frame.data(), frame.size(), resp, respLen);
+        if (ok) stripRespHeader();
+        return ok;
+    }
+
+    void stripRespHeader() {
+        if (respLen >= 6) {
+            memmove(resp, resp + 6, respLen - 6);
+            respLen -= 6;
+        } else {
+            respLen = 0;
+        }
+    }
+
     std::unique_ptr<IMailboxHandler> handler;
     uint8_t resp[kBufSize];
     size_t respLen;
@@ -469,8 +562,11 @@ TEST_F(SoEHandlerTest, ResetDoesNotCrash) {
 }
 
 TEST_F(SoEHandlerTest, TooShortRequest) {
-    uint8_t req[3] = {1, 0, 0};
-    bool ok = handler->processRequest(req, 3, resp, respLen);
+    // WRITE_REQUEST with a DATA element but no element bytes — the PDU
+    // ends inside the element header, so the handler reports an error.
+    std::vector<uint8_t> pdu = {SOE_OP_WRITE_REQUEST, 0, SOE_ELEM_DATA,
+                                0x20, 0x00, 0};
+    bool ok = processSoE(pdu);
     EXPECT_TRUE(ok);
     // Error response has error flag (0x10) set
     EXPECT_NE(resp[0] & 0x10, 0);
@@ -478,7 +574,7 @@ TEST_F(SoEHandlerTest, TooShortRequest) {
 
 TEST_F(SoEHandlerTest, ReadNonExistentIDN) {
     auto req = buildSoEReadReq(0xFFFF, SOE_ELEM_DATA);
-    bool ok = handler->processRequest(req.data(), req.size(), resp, respLen);
+    bool ok = processSoE(req);
     EXPECT_TRUE(ok);
     EXPECT_NE(resp[0] & 0x10, 0); // error flag
     // IDN in response
@@ -492,7 +588,7 @@ TEST_F(SoEHandlerTest, ReadNonExistentIDN) {
 TEST_F(SoEHandlerTest, ReadDataElement) {
     // Read NC cycle time (IDN 0x0001) data element
     auto req = buildSoEReadReq(0x0001, SOE_ELEM_DATA);
-    bool ok = handler->processRequest(req.data(), req.size(), resp, respLen);
+    bool ok = processSoE(req);
     EXPECT_TRUE(ok);
     EXPECT_EQ(resp[0] & 0x07, SOE_OP_READ_RESPONSE);
     EXPECT_EQ(resp[0] & 0x10, 0); // no error
@@ -506,7 +602,7 @@ TEST_F(SoEHandlerTest, ReadDataElement) {
 
 TEST_F(SoEHandlerTest, ReadNameElement) {
     auto req = buildSoEReadReq(0x0001, SOE_ELEM_NAME);
-    bool ok = handler->processRequest(req.data(), req.size(), resp, respLen);
+    bool ok = processSoE(req);
     EXPECT_TRUE(ok);
     // Name at offset 6: [len:2][name:N]
     uint16_t nameLen = resp[6] | (resp[7] << 8);
@@ -517,7 +613,7 @@ TEST_F(SoEHandlerTest, ReadNameElement) {
 
 TEST_F(SoEHandlerTest, ReadAttributeElement) {
     auto req = buildSoEReadReq(0x0001, SOE_ELEM_ATTRIBUTE);
-    bool ok = handler->processRequest(req.data(), req.size(), resp, respLen);
+    bool ok = processSoE(req);
     EXPECT_TRUE(ok);
     // Attribute at offset 6: [attr:4]
     uint32_t attr = resp[6] | (resp[7]<<8) | (resp[8]<<16) | (resp[9]<<24);
@@ -527,7 +623,7 @@ TEST_F(SoEHandlerTest, ReadAttributeElement) {
 TEST_F(SoEHandlerTest, ReadUnitElement) {
     // Velocity command (IDN 0x0024) has unit "rpm"
     auto req = buildSoEReadReq(0x0024, SOE_ELEM_UNIT);
-    bool ok = handler->processRequest(req.data(), req.size(), resp, respLen);
+    bool ok = processSoE(req);
     EXPECT_TRUE(ok);
     uint16_t unitLen = resp[6] | (resp[7] << 8);
     std::string unit(reinterpret_cast<char*>(resp + 8), unitLen);
@@ -538,7 +634,7 @@ TEST_F(SoEHandlerTest, WriteIDN) {
     // Write to primary operation mode (IDN 0x0020), writable
     std::vector<uint8_t> newData = {0x05};
     auto req = buildSoEWriteReq(0x0020, SOE_ELEM_DATA, newData);
-    bool ok = handler->processRequest(req.data(), req.size(), resp, respLen);
+    bool ok = processSoE(req);
     EXPECT_TRUE(ok);
     EXPECT_EQ(resp[0] & 0x07, SOE_OP_WRITE_RESPONSE);
     EXPECT_EQ(resp[0] & 0x10, 0); // no error
@@ -546,7 +642,7 @@ TEST_F(SoEHandlerTest, WriteIDN) {
     // Read back to verify
     respLen = sizeof(resp);
     auto rdReq = buildSoEReadReq(0x0020, SOE_ELEM_DATA);
-    ok = handler->processRequest(rdReq.data(), rdReq.size(), resp, respLen);
+    ok = processSoE(rdReq);
     EXPECT_TRUE(ok);
     uint16_t dataLen = resp[6] | (resp[7] << 8);
     EXPECT_EQ(dataLen, 1u);
@@ -557,7 +653,7 @@ TEST_F(SoEHandlerTest, WriteReadOnlyIDN) {
     // NC cycle time (0x0001) is readOnly
     std::vector<uint8_t> newData = {0x01, 0x00, 0x00, 0x00};
     auto req = buildSoEWriteReq(0x0001, SOE_ELEM_DATA, newData);
-    bool ok = handler->processRequest(req.data(), req.size(), resp, respLen);
+    bool ok = processSoE(req);
     EXPECT_TRUE(ok);
     EXPECT_NE(resp[0] & 0x10, 0); // error flag
     uint16_t errCode = resp[6] | (resp[7] << 8);
@@ -568,7 +664,7 @@ TEST_F(SoEHandlerTest, UnknownOpcode) {
     std::vector<uint8_t> req(6, 0);
     req[0] = 0x06; // emergency (6) - not handled as request
     req[3] = 0x01; // IDN low
-    bool ok = handler->processRequest(req.data(), req.size(), resp, respLen);
+    bool ok = processSoE(req);
     EXPECT_TRUE(ok);
     EXPECT_NE(resp[0] & 0x10, 0); // error flag
 }
@@ -576,7 +672,7 @@ TEST_F(SoEHandlerTest, UnknownOpcode) {
 TEST_F(SoEHandlerTest, ReadMultipleElements) {
     // Read both data and name for velocity command (0x0024)
     auto req = buildSoEReadReq(0x0024, SOE_ELEM_DATA | SOE_ELEM_NAME);
-    bool ok = handler->processRequest(req.data(), req.size(), resp, respLen);
+    bool ok = processSoE(req);
     EXPECT_TRUE(ok);
     EXPECT_EQ(resp[0] & 0x10, 0); // no error
 
@@ -593,7 +689,7 @@ TEST_F(SoEHandlerTest, WriteVelocityCommand) {
     // Write 4 bytes to velocity command (0x0024)
     std::vector<uint8_t> vel = {0xE8, 0x03, 0x00, 0x00}; // 1000 rpm
     auto req = buildSoEWriteReq(0x0024, SOE_ELEM_DATA, vel);
-    bool ok = handler->processRequest(req.data(), req.size(), resp, respLen);
+    bool ok = processSoE(req);
     EXPECT_TRUE(ok);
     EXPECT_EQ(resp[0] & 0x07, SOE_OP_WRITE_RESPONSE);
     EXPECT_EQ(resp[0] & 0x10, 0);

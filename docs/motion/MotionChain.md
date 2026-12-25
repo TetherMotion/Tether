@@ -694,6 +694,6 @@ See `docs/LiveTune.md` for details.
 | [GeometryFoundations.md](GeometryFoundations.md) | NURBS geometry core math |
 | [AlgorithmComparison.md](AlgorithmComparison.md) | Design decisions and rejected alternatives |
 | [ImplementationGuide.md](ImplementationGuide.md) | How to read and extend the motion planner code |
-| [KlipperArchitecture.md](../KlipperArchitecture.md) | Klipper module architecture and threading |
+| [KlipperArchitecture.md](https://github.com/TetherMotion/tether_klipper/blob/main/docs/KlipperArchitecture.md) | Klipper module architecture and threading (TetherKlipper repo) |
 | [LiveTune.md](../LiveTune.md) | Feedback analysis & parameter tuning |
 | [Extrusion docs](../extrusion/NonNewtonianPressureAdvance.md) | Pressure advance and non-Newtonian compensation |
