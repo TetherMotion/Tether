@@ -16,7 +16,7 @@ TEST(RVec, ZeroFactory) {
     EXPECT_EQ(v.dim(), 3u);
     for (std::size_t i = 0; i < 3; ++i) EXPECT_DOUBLE_EQ(v[i], 0.0);
     EXPECT_THROW(RVec::zero(0), std::invalid_argument);
-    EXPECT_THROW(RVec::zero(6), std::invalid_argument);
+    EXPECT_THROW(RVec::zero(RVec::kMaxDim + 1), std::invalid_argument);
 }
 
 TEST(RVec, InitializerListSetsDimension) {
@@ -25,7 +25,7 @@ TEST(RVec, InitializerListSetsDimension) {
     EXPECT_EQ(a.dim(), 2u);
     EXPECT_EQ(b.dim(), 5u);
     EXPECT_THROW(RVec({}), std::invalid_argument);
-    EXPECT_THROW((RVec{1, 2, 3, 4, 5, 6}), std::invalid_argument);
+    EXPECT_THROW((RVec{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13}), std::invalid_argument);
 }
 
 TEST(RVec, Arithmetic) {

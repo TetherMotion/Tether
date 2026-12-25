@@ -232,7 +232,7 @@ int main(int argc, char* argv[]) {
                 break;
             }
             case GCode::SegmentMotionType::Dwell: {
-                std::array<double, 9> pos{};
+                std::array<double, mp::MAX_MOTION_AXES> pos{};
                 pos[0] = s.end.x(); pos[1] = s.end.y(); pos[2] = s.end.z();
                 list.append(mp::MotionSegment::dwell(s.segmentTime, pos));
                 break;

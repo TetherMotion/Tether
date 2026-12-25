@@ -44,6 +44,7 @@
 #pragma once
 
 #include "../MathTypes.hpp"
+#include "../geometry/Vector.hpp"
 #include "../VelocityProfile.hpp"
 #include "../SourceReference.hpp"
 
@@ -125,8 +126,10 @@ inline const char* controlModeName(ControlMode mode) {
 struct KinematicCoefficients {
     // Fixed storage — this struct is produced several times per
     // integration substep, so heap-allocating vectors showed up in
-    // profiles. Capacity matches RVec::kMaxDim (axes never exceed 5).
-    static constexpr std::size_t kMaxDim = 5;
+    // profiles. Capacity MUST match RVec::kMaxDim: the constraint
+    // evaluator writes per-axis coefficients indexed by curve dimension
+    // without bounds checks — a smaller cap is silent memory corruption.
+    static constexpr std::size_t kMaxDim = tether::motion::RVec::kMaxDim;
 
     /**Tangent vector T = dp/ds (unit, from arcDerivatives order 1) */
     std::array<double, kMaxDim> tangent{};    // first dim entries valid

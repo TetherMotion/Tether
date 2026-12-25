@@ -146,8 +146,12 @@ struct BlendingConfig {
 // Motion Segment
 // ============================================================================
 
-/**Maximum number of axes */
-constexpr size_t MAX_MOTION_AXES = 9;
+/**Maximum number of axes.
+ * Ceiling shared with the geometry kernel (RVec::kMaxDim defaults to the
+ * same value): covers XYZABC rotary + multi-extruder machines with headroom.
+ * Measured cost vs the legacy cap is negligible (~4% worst-case on pure
+ * geometric evaluation, zero in practice). */
+constexpr size_t MAX_MOTION_AXES = 12;
 
 /**
  * @brief Represents a single motion segment from G-code

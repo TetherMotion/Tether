@@ -5,13 +5,15 @@
  * @details
  * `RVec` is the coordinate type of the rewritten path-blending stack
  * (namespace `tether::motion`). Unlike the legacy templated `Vec<N>` in
- * `MathTypes.hpp`, the dimension is a *runtime* value (1..5) with a fixed
- * compile-time capacity of 5 doubles. This lets one non-templated code path
- * handle 2-, 3-, 4- and 5-axis geometry without instantiating templates per
+ * `MathTypes.hpp`, the dimension is a *runtime* value with a fixed
+ * compile-time capacity (12 doubles by default, override with
+ * TETHER_RVEC_MAX_DIM — ABI-relevant, must match across linked TUs). This
+ * lets one non-templated code path handle geometry of any axis count up to
+ * the ceiling without instantiating templates per
  * dimension, so all non-template code can live in compiled .cpp files.
  *
  * Properties:
- * - No heap allocation, no templates: `std::array<double, 5>` + `uint8_t` dim.
+ * - No heap allocation, no templates: `std::array<double, kMaxDim>` + `uint8_t` dim.
  * - All arithmetic validates that both operands have the same dimension and
  *   throws `std::invalid_argument` otherwise (dimension mismatch is a
  *   programming error and must never silently compute garbage).
@@ -35,8 +37,13 @@ namespace tether::motion {
 
 class RVec {
 public:
-    /**Maximum supported dimension (number of axes). */
-    static constexpr std::size_t kMaxDim = 5;
+    /**Maximum supported dimension (number of axes).
+     * Compile-time configurable via TETHER_RVEC_MAX_DIM; must match across
+     * all translation units linking together (ABI-relevant). */
+#ifndef TETHER_RVEC_MAX_DIM
+#define TETHER_RVEC_MAX_DIM 12
+#endif
+    static constexpr std::size_t kMaxDim = TETHER_RVEC_MAX_DIM;
 
     // ========================================================================
     // Construction
@@ -60,7 +67,7 @@ public:
     RVec(std::initializer_list<double> init) : data_{}, dim_(0) {
         if (init.size() < 1 || init.size() > kMaxDim) {
             throw std::invalid_argument(
-                "RVec: initializer list size must be in 1..5, got " +
+                "RVec: initializer list size must be in 1.." + std::to_string(kMaxDim) + ", got " +
                 std::to_string(init.size()));
         }
         std::size_t i = 0;
@@ -212,7 +219,7 @@ public:
 private:
     static void checkDim(std::size_t dim) {
         if (dim < 1 || dim > kMaxDim) {
-            throw std::invalid_argument("RVec: dimension must be in 1..5, got " +
+            throw std::invalid_argument("RVec: dimension must be in 1.." + std::to_string(kMaxDim) + ", got " +
                                         std::to_string(dim));
         }
     }

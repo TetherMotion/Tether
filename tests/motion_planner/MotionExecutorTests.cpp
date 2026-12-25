@@ -875,3 +875,121 @@ TEST(MotionExecutor, InteriorHardCornerBlendsWithinToleranceInBlendMode)
     EXPECT_GT(minDist, 1e-3);
     EXPECT_LT(minDist, 0.1 + 1e-3);
 }
+
+// ============================================================================
+// Multi-axis dimension generalization (#71 Phase B)
+// ============================================================================
+
+namespace {
+
+/// Dimension-generic recording sink.
+template <size_t Dim>
+struct RecordingSinkN : IPlanSink<Dim, double> {
+    struct Emitted {
+        double startSec = 0.0;
+        double durationSec = 0.0;
+        Vec<Dim, double> endPos{};
+    };
+    std::vector<Emitted> plans;
+    void onPlan(MotionPlanner::MotionPlan<Dim, double> plan,
+                double startTimeSec) override
+    {
+        Emitted e;
+        e.startSec = startTimeSec;
+        e.durationSec = plan.totalDuration();
+        if (e.durationSec > 0.0)
+            e.endPos = plan.positionAt(plan.totalDuration());
+        plans.push_back(e);
+    }
+};
+
+template <size_t Dim>
+MotionExecutorConfig<Dim> makeConfigN()
+{
+    MotionExecutorConfig<Dim> cfg;
+    cfg.limits.axis = MotionPlanner::AxisLimits<Dim>(300.0, 3000.0);
+    cfg.limits.path = MotionPlanner::PathLimits<double>{300.0, 3000.0};
+    cfg.defaultFeedMmPerMin = 1800.0;
+    cfg.maxMovesPerWindow = 0;
+    return cfg;
+}
+
+template <size_t Dim>
+void exerciseHighAxes()
+{
+    RecordingSinkN<Dim> sink;
+    MotionExecutor<Dim> ex(sink, makeConfigN<Dim>());
+
+    // Move purely on the highest axis index: before the capacity fixes
+    // (KinematicCoefficients/GeometryGrid hardcoded caps) the constraint
+    // evaluator wrote out of bounds and the plan corrupted or crashed.
+    Vec<Dim, double> target{};
+    target[Dim - 1] = 20.0;
+    ex.move(target, 1800.0);
+
+    // Mixed move: low axes + extruder-like axis 3 + high axis together.
+    Vec<Dim, double> target2 = target;
+    target2[0] = 10.0;
+    target2[1] = -5.0;
+    target2[3] = 4.0;
+    target2[Dim - 1] = 35.0;
+    ex.move(target2, 1800.0);
+    ex.flush();
+
+    ASSERT_EQ(sink.plans.size(), 1u);
+    const auto end = sink.plans[0].endPos;
+    for (size_t axis = 0; axis < Dim; ++axis) {
+        EXPECT_NEAR(end[axis], target2[axis], 1e-3)
+            << "axis " << axis << " of dim-" << Dim << " executor";
+    }
+    EXPECT_GT(sink.plans[0].durationSec, 0.0);
+    EXPECT_TRUE(ex.drained());
+}
+
+} // namespace
+
+TEST(MotionExecutorMultiDim, Dim5HighAxesPlanCorrectly)
+{
+    exerciseHighAxes<5>();
+}
+
+TEST(MotionExecutorMultiDim, Dim6HighAxesPlanCorrectly)
+{
+    exerciseHighAxes<6>();
+}
+
+TEST(MotionExecutorMultiDim, Dim9HighAxesPlanCorrectly)
+{
+    exerciseHighAxes<9>();
+}
+
+TEST(MotionExecutorMultiDim, Dim12HighAxesPlanCorrectly)
+{
+    exerciseHighAxes<12>();
+}
+
+TEST(MotionExecutorMultiDim, StationaryIntermediateAxesStayConstant)
+{
+    // A move on axes 0 and 5 only (axes 1-4 stationary): the compressed
+    // geometry must embed into the correct slots — no axis crosstalk.
+    RecordingSinkN<6> sink;
+    MotionExecutor<6> ex(sink, makeConfigN<6>());
+
+    Vec<6, double> start{};
+    for (size_t i = 0; i < 6; ++i) start[i] = 100.0 * i;  // distinct per axis
+    ex.setPosition(start);
+
+    Vec<6, double> target = start;
+    target[0] += 10.0;
+    target[5] += 7.0;
+    ex.move(target, 1800.0);
+    ex.flush();
+
+    ASSERT_EQ(sink.plans.size(), 1u);
+    const auto end = sink.plans[0].endPos;
+    EXPECT_NEAR(end[0], start[0] + 10.0, 1e-3);
+    EXPECT_NEAR(end[5], start[5] + 7.0, 1e-3);
+    for (size_t axis : {1u, 2u, 3u, 4u})
+        EXPECT_NEAR(end[axis], start[axis], 1e-6)
+            << "stationary axis " << axis << " moved";
+}

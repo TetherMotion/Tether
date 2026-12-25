@@ -250,9 +250,11 @@ public:
         double sinHalfThetaEps = 1e-9) const;
 
 private:
-    // Homogeneous control point: (w·P, w) with dim+1 ≤ 6 components.
+    // Homogeneous control point: (w·P, w) with dim+1 components.
+    // Capacity is the axis ceiling plus the homogeneous weight channel —
+    // a smaller cap is silent de Boor stack corruption.
     struct HomPoint {
-        double c[6]; // c[0..dim-1] = w·P, c[dim] = w
+        double c[RVec::kMaxDim + 1]; // c[0..dim-1] = w·P, c[dim] = w
     };
 
     int findSpan(double u) const;

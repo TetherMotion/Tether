@@ -562,9 +562,11 @@ public:
 private:
     /// Interpolated arc-derivative geometry at one s position.
     struct GridGeom {
-        std::array<double, 3> tangent{};   // unit tangent T (renormalized)
-        std::array<double, 3> curvature{}; // curvature vector κ⃗
-        std::array<double, 3> jounce{};    // jounce vector j⃗
+        // Capacity must fit the executor dimension ceiling: writes are
+        // indexed by curve/executor dimension without bounds checks.
+        std::array<double, tether::motion::RVec::kMaxDim> tangent{};   // unit tangent T (renormalized)
+        std::array<double, tether::motion::RVec::kMaxDim> curvature{}; // curvature vector κ⃗
+        std::array<double, tether::motion::RVec::kMaxDim> jounce{};    // jounce vector j⃗
         double kappa = 0.0;                // |κ⃗|
     };
 
@@ -574,9 +576,15 @@ private:
         double sBegin = 0.0;
         double dsInv = 0.0;
         std::size_t n = 0;
-        std::vector<std::array<double, 3>> tangent;
-        std::vector<std::array<double, 3>> curvature;
-        std::vector<std::array<double, 3>> jounce;
+        // Per-node coefficient vectors. Capacity is the axis ceiling —
+        // a smaller cap is silent memory corruption: node i's overflow
+        // lands in node i+1's first component and is then overwritten,
+        // so the corruption is invisible except at the last node (heap
+        // overflow) and for readers of the higher axis coefficients
+        // (which would silently read the NEXT node's low-axis values).
+        std::vector<std::array<double, tether::motion::RVec::kMaxDim>> tangent;
+        std::vector<std::array<double, tether::motion::RVec::kMaxDim>> curvature;
+        std::vector<std::array<double, tether::motion::RVec::kMaxDim>> jounce;
         std::vector<double> kappa;
         // Node velocity limits (feed/path/centripetal/axis, no segment
         // feed) and per-cell minimum segment feed — together they let

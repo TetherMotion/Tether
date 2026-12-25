@@ -157,8 +157,11 @@ TEST(PiecewiseNurbsPath, HugePathLazinessAndMemory) {
 
     // Memory: O(pieces), no per-point sample tables. Even a tiny 100-entry
     // sample table per piece would add 1e6 * 100 * 16 bytes = 1.6 GB; the
-    // path stores only control points/weights/knots (<< 400 MB total).
-    EXPECT_LT(path.estimatedMemoryBytes(), 400u * 1024u * 1024u);
+    // path stores only control points/weights/knots. The budget scales with
+    // RVec's fixed capacity (sizeof grew with the dimension ceiling, which
+    // is the price for multi-axis headroom — still far below any sampled
+    // representation).
+    EXPECT_LT(path.estimatedMemoryBytes(), 700u * 1024u * 1024u);
 
     // Total length is exact closed form for lines — zero quadrature calls.
     EXPECT_NEAR(path.totalLength(), kNumPieces * kSegLen, 1e-3);
