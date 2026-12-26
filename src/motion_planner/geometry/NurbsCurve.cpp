@@ -577,6 +577,89 @@ double NurbsCurve::speed(double u) const {
             }
         }
     }
+    // General-degree Bézier-span hot path: the same direct rational
+    // quotient evaluation as the quadratic path above, generalized to
+    // degrees 3..10. Blend pieces (degree 5-7) dominate arc-length
+    // quadrature cost in exact planning — every envelope candidate
+    // conversion integrates this function — and the generic A2.3
+    // derivative machinery carries knot-structure generality that
+    // single-span Bézier curves never use. Mathematically identical to
+    // the generic path (same rational arithmetic, different evaluation
+    // order).
+    if (g_->degree >= 3 && g_->degree <= 10) {
+        const int p = g_->degree;
+        const int n = static_cast<int>(g_->controlPoints.size()) - 1;
+        const int span = findSpan(u);
+        const double u0 = g_->knots[span];
+        const double u1 = g_->knots[span + 1];
+        const bool leftBezier =
+            (span == g_->degree) || (span > 0 && g_->knots[span - 1] == u0);
+        const bool rightBezier =
+            (span == n) ||
+            (static_cast<std::size_t>(span + 2) < g_->knots.size() &&
+             g_->knots[span + 2] == u1);
+        if (leftBezier && rightBezier && u1 > u0) {
+            const double width = u1 - u0;
+            const double t = std::clamp((u - u0) / width, 0.0, 1.0);
+            const int i0 = span - p;
+
+            // Bernstein basis rows B^p and B^{p-1} at t, shared across
+            // channels. In-place recurrence descending in i:
+            // B_i^j = (1-t)·B_i^{j-1} + t·B_{i-1}^{j-1}.
+            constexpr int kMaxP = 10;
+            double bp[kMaxP + 2] = {};
+            double bm[kMaxP + 2] = {};
+            bp[0] = 1.0;
+            for (int j = 1; j <= p; ++j) {
+                for (int i = j; i >= 1; --i) {
+                    bp[i] = (1.0 - t) * bp[i] + t * bp[i - 1];
+                }
+                bp[0] = (1.0 - t) * bp[0];
+            }
+            bm[0] = 1.0;
+            for (int j = 1; j <= p - 1; ++j) {
+                for (int i = j; i >= 1; --i) {
+                    bm[i] = (1.0 - t) * bm[i] + t * bm[i - 1];
+                }
+                bm[0] = (1.0 - t) * bm[0];
+            }
+
+            // w(t), w'(t) — the latter as the Bernstein polynomial with
+            // coefficients p·(w_{i+1} − w_i).
+            double w = 0.0, wp = 0.0;
+            for (int i = 0; i <= p; ++i) {
+                w += bp[i] * g_->weights[static_cast<std::size_t>(i0 + i)];
+            }
+            for (int i = 0; i <= p - 1; ++i) {
+                wp += bm[i] * static_cast<double>(p) *
+                      (g_->weights[static_cast<std::size_t>(i0 + i + 1)] -
+                       g_->weights[static_cast<std::size_t>(i0 + i)]);
+            }
+            if (std::abs(w) >= std::numeric_limits<double>::min()) {
+                double sumSq = 0.0;
+                for (std::size_t mi = 0; mi < g_->numMoving; ++mi) {
+                    const std::size_t c = g_->movingChannels[mi];
+                    double A = 0.0, Ap = 0.0;
+                    double aPrev = g_->weights[static_cast<std::size_t>(i0)] *
+                        g_->controlPoints[static_cast<std::size_t>(i0)].unchecked(c);
+                    double ai = aPrev;
+                    for (int i = 0; i <= p; ++i) {
+                        ai = g_->weights[static_cast<std::size_t>(i0 + i)] *
+                             g_->controlPoints[static_cast<std::size_t>(i0 + i)].unchecked(c);
+                        A += bp[i] * ai;
+                        if (i > 0) {
+                            Ap += bm[i - 1] * static_cast<double>(p) * (ai - aPrev);
+                            aPrev = ai;
+                        }
+                    }
+                    const double dCdt = (Ap * w - A * wp) / (w * w);
+                    const double dCdu = dCdt / width;
+                    sumSq += dCdu * dCdu;
+                }
+                return std::sqrt(sumSq);
+            }
+        }
+    }
     return derivative(u, 1).norm();
 }
 
