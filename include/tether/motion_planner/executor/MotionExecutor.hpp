@@ -590,6 +590,25 @@ public:
      */
     void setKinematicLimits(const Limits& limits) { limits_ = limits; }
 
+    /**
+     * @brief Adjust the runtime machine dimension for subsequently
+     *        planned windows.
+     *
+     * Read per plan build, so growing the axis space (an extruder slot
+     * appearing at runtime, #71 multi-extrusion) takes effect on the
+     * next window without disturbing in-flight plans. Positions are
+     * absolute per axis slot and ceiling-wide internally, so widening
+     * never loses state. Shrinking is the caller's responsibility —
+     * slots at or above the new dimension must carry no further motion.
+     */
+    void setMachineDim(size_t dim)
+    {
+        cfg_.machineDim = std::min(dim, static_cast<size_t>(Dim));
+    }
+
+    /**@return Runtime machine dimension used for new windows. */
+    size_t machineDim() const { return cfg_.machineDim; }
+
     /**@return Mutable kinematic limits (affects next planned window). */
     Limits& limits() { return limits_; }
     /**@return Current kinematic limits. */
