@@ -23,6 +23,20 @@
  * mutable per-curve cache, so concurrent queries on one shared curve race.
  * Convention for now: one path (and its curves) per thread.
  *
+ * Ownership model (copy-cost restructuring): the geometric data (control
+ * points, weights, knots, the constant-channel analysis) AND the lazy
+ * arc-length caches live in a shared immutable backing store — copies of
+ * a NurbsCurve are reference-count bumps, not deep copies. Curves are
+ * immutable after construction by design (no mutators exist), so sharing
+ * is semantically invisible; the caches are pure functions of the shared
+ * geometry, so they are shared too — one copy's arc-length LUT build
+ * serves every copy. SHARPENED THREAD HAZARD: copies now share the cache
+ * state — two copies racing on queries from different threads race the
+ * same cache. Keep one backing geometry per thread, exactly as before.
+ * In exchange, copying a pathful of curves (piece splitting, blending,
+ * adapter construction) no longer duplicates control-point vectors and
+ * arc-length tables — the dominant measured planning-cost churn.
+ *
  * Degenerate inputs are rejected with exceptions (std::invalid_argument /
  * std::domain_error), never undefined behavior.
  *
@@ -38,6 +52,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -113,23 +128,23 @@ public:
     // Properties
     // ========================================================================
 
-    int degree() const noexcept { return degree_; }
-    std::size_t numControlPoints() const noexcept { return controlPoints_.size(); }
-    std::size_t dim() const noexcept { return dim_; }
+    int degree() const noexcept { return g_->degree; }
+    std::size_t numControlPoints() const noexcept { return g_->controlPoints.size(); }
+    std::size_t dim() const noexcept { return g_->dim; }
 
-    const std::vector<RVec>& controlPoints() const noexcept { return controlPoints_; }
-    const std::vector<double>& weights() const noexcept { return weights_; }
-    const std::vector<double>& knots() const noexcept { return knots_; }
+    const std::vector<RVec>& controlPoints() const noexcept { return g_->controlPoints; }
+    const std::vector<double>& weights() const noexcept { return g_->weights; }
+    const std::vector<double>& knots() const noexcept { return g_->knots; }
 
     /**Parameter domain [knotMin, knotMax]. */
-    double knotMin() const noexcept { return knots_[degree_]; }
-    double knotMax() const noexcept { return knots_[knots_.size() - degree_ - 1]; }
+    double knotMin() const noexcept { return g_->knots[g_->degree]; }
+    double knotMax() const noexcept { return g_->knots[g_->knots.size() - g_->degree - 1]; }
 
     RVec startPoint() const { return evaluate(knotMin()); }
     RVec endPoint() const { return evaluate(knotMax()); }
 
     /**True for degree-1 curves (piecewise-linear; arc length is exact). */
-    bool isPolyline() const noexcept { return degree_ == 1; }
+    bool isPolyline() const noexcept { return g_->degree == 1; }
 
     // ========================================================================
     // Evaluation and derivatives
@@ -189,7 +204,7 @@ public:
      * (test/diagnostic counter proving laziness: 0 for pure line curves).
      */
     std::size_t arcLengthComputationCount() const noexcept {
-        return arcLengthComputations_;
+        return g_->arcLengthComputations;
     }
 
     /**Approximate memory footprint in bytes (object + heap), for tests. */
@@ -324,40 +339,52 @@ private:
      */
     void ensureArcLengthLut() const;
 
-    std::vector<RVec> controlPoints_;
-    std::vector<double> weights_;
-    std::vector<double> knots_;
-    int degree_;
-    std::size_t dim_;
+    /**
+     * Shared immutable geometry backing. Everything in here is written
+     * only during construction and is effectively const thereafter — the
+     * class exposes no mutators, so copies may share it safely. The lazy
+     * caches are mutable members because they are pure functions of the
+     * immutable geometry; sharing them across copies is semantically
+     * transparent (and avoids duplicating the arc-length LUT build).
+     */
+    struct GeometryData {
+        std::vector<RVec> controlPoints;
+        std::vector<double> weights;
+        std::vector<double> knots;
+        int degree = 0;
+        std::size_t dim = 0;
 
-    // Constant-channel analysis, computed once at construction. A channel
-    // is "constant" when every control point carries the same value in it
-    // — exactly the embedding pattern of axes that are stationary through
-    // the curve. Its spatial value is the constant everywhere and every
-    // derivative contribution is exactly zero, so evaluation hot loops
-    // iterate only the moving channels. This is exact, not approximate;
-    // it is what makes full-dimensional axis-space embedding affordable
-    // when the machine dimension exceeds the actively moving axes.
-    // Bitwise-equality detection is deliberately strict: near-constant
-    // channels simply do not participate in the optimization.
-    std::array<double, RVec::kMaxDim> constantValue_{};
-    std::array<std::uint8_t, RVec::kMaxDim> movingChannels_{};
-    std::uint8_t numMoving_ = 0;
-    // isConstant(c) <=> c not in movingChannels_[0, numMoving)
-    std::array<bool, RVec::kMaxDim> channelConstant_{};
+        // Constant-channel analysis, computed once at construction. A
+        // channel is "constant" when every control point carries the same
+        // value in it — exactly the embedding pattern of axes that are
+        // stationary through the curve. Its spatial value is the constant
+        // everywhere and every derivative contribution is exactly zero,
+        // so evaluation hot loops iterate only the moving channels. This
+        // is exact, not approximate; it is what makes full-dimensional
+        // axis-space embedding affordable when the machine dimension
+        // exceeds the actively moving axes. Bitwise-equality detection is
+        // deliberately strict: near-constant channels simply do not
+        // participate in the optimization.
+        std::array<double, RVec::kMaxDim> constantValue{};
+        std::array<std::uint8_t, RVec::kMaxDim> movingChannels{};
+        std::uint8_t numMoving = 0;
+        // isConstant(c) <=> c not in movingChannels[0, numMoving)
+        std::array<bool, RVec::kMaxDim> channelConstant{};
 
-    // Lazy arc-length cache (mutable; not thread-safe by design).
-    mutable double cachedLength_ = -1.0; // < 0 means "not computed"
-    mutable std::size_t arcLengthComputations_ = 0;
-    mutable std::vector<double> lutU_;
-    mutable std::vector<double> lutS_;
-    /// Inverse derivative du/ds at each LUT grid point. Used only to
-    /// construct a cubic-Hermite Newton seed; the Newton/bracket polish
-    /// below remains the exact inversion step.
-    mutable std::vector<double> lutDuDs_;
-    mutable double lutTol_ = 0.0;
-    mutable int circArcState_ = 0;
-    mutable CircArcParams circArc_{};
+        // Lazy arc-length cache (mutable; not thread-safe by design).
+        mutable double cachedLength = -1.0; // < 0 means "not computed"
+        mutable std::size_t arcLengthComputations = 0;
+        mutable std::vector<double> lutU;
+        mutable std::vector<double> lutS;
+        /// Inverse derivative du/ds at each LUT grid point. Used only to
+        /// construct a cubic-Hermite Newton seed; the Newton/bracket
+        /// polish remains the exact inversion step.
+        mutable std::vector<double> lutDuDs;
+        mutable double lutTol = 0.0;
+        mutable int circArcState = 0;
+        mutable CircArcParams circArc{};
+    };
+    std::shared_ptr<GeometryData> g_;
 };
 
 } // namespace tether::motion
