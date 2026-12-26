@@ -228,8 +228,8 @@ BlendGeometry BlendSolver::solveBezier(const BlendSpec& spec) const {
         DeviationCertificate dev;
         try {
             dev = isEar
-                ? cert.certify(*blend, *removedIn, *removedOut, &cutDir)
-                : cert.certify(*blend, *removedIn, *removedOut);
+                ? cert.certifyForThreshold(*blend, *removedIn, *removedOut, absTol, &cutDir)
+                : cert.certifyForThreshold(*blend, *removedIn, *removedOut, absTol);
         } catch (...) {
             speedHi2 = speed;
             continue;
@@ -360,8 +360,8 @@ BlendGeometry BlendSolver::solvePH(const BlendSpec& spec) const {
             DeviationCertificate dev;
             try {
                 dev = isEar
-                    ? cert.certify(cand.curve, *removedIn, *removedOut, &cutDir)
-                    : cert.certify(cand.curve, *removedIn, *removedOut);
+                    ? cert.certifyForThreshold(cand.curve, *removedIn, *removedOut, absTol, &cutDir)
+                    : cert.certifyForThreshold(cand.curve, *removedIn, *removedOut, absTol);
             } catch (...) {
                 continue;
             }

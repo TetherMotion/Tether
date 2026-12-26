@@ -79,6 +79,33 @@ public:
                                  const NurbsCurve& trimmedOut,
                                  const RVec* cutDirection = nullptr) const;
 
+    /**
+     * @brief Adaptive-threshold certification: refine only as far as the
+     *        comparison against `threshold` requires.
+     *
+     * @details
+     * certify() always computes an ε-tight certificate. When the caller
+     * only needs the *decision* `deviation ≤ threshold` (e.g. the blend
+     * bisection comparing against the deviation tolerance), that tightness
+     * is wasted work whenever the true deviation is far from the threshold:
+     * a coarse certificate already proves upper ≤ threshold (certain
+     * accept) or lower > threshold (certain reject).
+     *
+     * This method starts at a coarse grid and quadruples the resolution
+     * only while the certified interval [lower, upper] straddles the
+     * threshold, up to the same ε-tight maximum resolution certify()
+     * would use. Soundness is identical at every level — the Lipschitz
+     * upper bound is conservative at any resolution — so an accept
+     * decision is exactly as certified as before; only the cost adapts.
+     *
+     * The returned certificate is valid but may be looser than ε-tight
+     * when the decision was already certain at coarse resolution.
+     */
+    DeviationCertificate certifyForThreshold(
+        const NurbsCurve& blend, const NurbsCurve& trimmedIn,
+        const NurbsCurve& trimmedOut, double threshold,
+        const RVec* cutDirection = nullptr) const;
+
     double epsilon() const noexcept { return epsilon_; }
 
 private:

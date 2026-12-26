@@ -30,6 +30,8 @@
 
 #include "tether/motion_planner/geometry/NurbsCurve.hpp"
 
+#include <memory>
+
 namespace tether::motion {
 
 struct DistanceResult {
@@ -46,5 +48,49 @@ struct DistanceResult {
  * @return certified distance + achieving parameter + closest point.
  */
 DistanceResult pointCurveDistance(const NurbsCurve& c, const RVec& p);
+
+/**
+ * @brief Cached certified-distance oracle for repeated queries against
+ *        one fixed curve.
+ *
+ * @details
+ * pointCurveDistance() recomputes the Bézier decomposition and the
+ * query-independent Bernstein algebra (A_d = w·C_d coefficients and the
+ * degree-(2p−1) factors G_d = A_d′·w − A_d·w′ of eq. (G.30)) for every
+ * query point. When many points are certified against the same curve
+ * (e.g. DeviationCertifier grid sampling) that work is invariant — the
+ * oracle performs it once at construction.
+ *
+ * Per query, each span is first pruned by an exact conservative bound:
+ * the curve lies inside the convex hull of its control points (positive
+ * weights), hence inside their axis-aligned bounding box, so the box
+ * distance is a lower bound on the true span distance. Spans whose lower
+ * bound exceeds the best distance found so far cannot improve the result
+ * and are skipped — pruning never changes the certified result, only the
+ * cost. Surviving spans are processed with the identical certified root
+ * isolation as before.
+ *
+ * Certification property is identical to pointCurveDistance(): exact
+ * global minimum up to root-isolation width and round-off.
+ */
+class PointCurveDistanceOracle {
+public:
+    explicit PointCurveDistanceOracle(const NurbsCurve& c);
+    ~PointCurveDistanceOracle();
+    PointCurveDistanceOracle(PointCurveDistanceOracle&&) noexcept;
+    PointCurveDistanceOracle& operator=(PointCurveDistanceOracle&&) noexcept;
+    PointCurveDistanceOracle(const PointCurveDistanceOracle&) = delete;
+    PointCurveDistanceOracle& operator=(const PointCurveDistanceOracle&) = delete;
+
+    /** Certified distance of p to the curve — same result as
+        pointCurveDistance(). */
+    DistanceResult distance(const RVec& p) const;
+
+    std::size_t dim() const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
 
 } // namespace tether::motion

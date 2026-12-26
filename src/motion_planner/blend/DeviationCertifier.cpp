@@ -47,8 +47,8 @@ struct Sample {
 };
 
 std::vector<Sample> sampleBlend(const NurbsCurve& blend,
-                                const NurbsCurve& trimmedIn,
-                                const NurbsCurve& trimmedOut,
+                                const PointCurveDistanceOracle& inOracle,
+                                const PointCurveDistanceOracle& outOracle,
                                 std::size_t N,
                                 const RVec* cutDir,
                                 const RVec& vertex) {
@@ -58,8 +58,8 @@ std::vector<Sample> sampleBlend(const NurbsCurve& blend,
         const double t = static_cast<double>(i) / static_cast<double>(N);
         const RVec p = blend.evaluate(t);
         // dist to Ω = min(dist to trimmedIn, dist to trimmedOut).
-        const double dIn = pointCurveDistance(trimmedIn, p).distance;
-        const double dOut = pointCurveDistance(trimmedOut, p).distance;
+        const double dIn = inOracle.distance(p).distance;
+        const double dOut = outOracle.distance(p).distance;
         const double d = std::min(dIn, dOut);
         double side = 0.0;
         if (cutDir) {
@@ -81,7 +81,7 @@ struct OmegaSample {
     double side;
 };
 
-std::vector<OmegaSample> sampleOmega(const NurbsCurve& blend,
+std::vector<OmegaSample> sampleOmega(const PointCurveDistanceOracle& blendOracle,
                                      const NurbsCurve& piece,
                                      std::size_t N,
                                      const RVec* cutDir,
@@ -96,7 +96,7 @@ std::vector<OmegaSample> sampleOmega(const NurbsCurve& blend,
                          : (s >= L) ? piece.knotMax()
                                     : piece.invertLength(s);
         const RVec q = piece.evaluate(u);
-        const double d = pointCurveDistance(blend, q).distance;
+        const double d = blendOracle.distance(q).distance;
         double side = 0.0;
         if (cutDir) {
             side = (q - vertex).dot(*cutDir);
@@ -116,45 +116,34 @@ DeviationCertifier::DeviationCertifier(double epsilon)
     }
 }
 
-DeviationCertificate DeviationCertifier::certify(
+namespace {
+
+// Resolution-parameterized certification core. Oracles are built once by
+// the caller and shared across resolution levels; Nblend/Nomega control
+// the grid fineness. The returned certificate is a valid conservative
+// interval at any resolution — finer grids merely tighten it.
+DeviationCertificate certifyCore(
     const NurbsCurve& blend, const NurbsCurve& trimmedIn,
-    const NurbsCurve& trimmedOut, const RVec* cutDirection) const {
+    const NurbsCurve& trimmedOut,
+    const PointCurveDistanceOracle& inOracle,
+    const PointCurveDistanceOracle& outOracle,
+    const PointCurveDistanceOracle& blendOracle,
+    std::size_t Nblend, std::size_t Nomega,
+    const RVec* cutDirection, double epsilon) {
 
-    if (blend.dim() != trimmedIn.dim() || blend.dim() != trimmedOut.dim()) {
-        throw std::invalid_argument(
-            "DeviationCertifier: dimension mismatch");
-    }
-
-    // --- (M10) grid spacing for the blend term ---------------------------
-    // |f'| ≤ L = blendLipschitz; choose h so L·h/2 ≤ ε ⇒ N = ceil(L/(2ε)).
     const double L = blendLipschitz(blend);
-    std::size_t Nblend = 16; // minimum grid
-    if (L > 0.0) {
-        Nblend = std::max<std::size_t>(Nblend,
-                      static_cast<std::size_t>(std::ceil(L / (2.0 * epsilon_))));
-    }
-    Nblend = std::min<std::size_t>(Nblend, 100000); // safety cap
-
     const RVec vertex = trimmedIn.endPoint(); // junction = end of trimmedIn
 
     // --- Term 1: max_t dist(B(t), Ω) -------------------------------------
-    const auto bsamples = sampleBlend(blend, trimmedIn, trimmedOut, Nblend,
+    const auto bsamples = sampleBlend(blend, inOracle, outOracle, Nblend,
                                       cutDirection, vertex);
     double maxBlendDist = 0.0;
     for (const auto& s : bsamples) maxBlendDist = std::max(maxBlendDist, s.dist);
 
     // --- Term 2: max_{q∈Ω} dist(q, B) ------------------------------------
-    // Ω is arc-length parameterized ⇒ Lipschitz = 1 ⇒ N = ceil(L_Ω/(2ε))
-    // where L_Ω = total trimmed length. Use a per-piece grid.
     const double Lin = trimmedIn.length();
     const double Lout = trimmedOut.length();
     const double Lomega = Lin + Lout;
-    std::size_t Nomega = 16;
-    if (Lomega > 0.0) {
-        Nomega = std::max<std::size_t>(Nomega,
-                      static_cast<std::size_t>(std::ceil(Lomega / (2.0 * epsilon_))));
-    }
-    Nomega = std::min<std::size_t>(Nomega, 100000);
 
     const std::size_t Nin = (Lin > 0.0)
         ? std::max<std::size_t>(4, static_cast<std::size_t>(
@@ -163,18 +152,15 @@ DeviationCertificate DeviationCertifier::certify(
         ? std::max<std::size_t>(4, static_cast<std::size_t>(
               std::ceil(Nomega * Lout / Lomega))) : 1;
 
-    const auto inSamples = sampleOmega(blend, trimmedIn, Nin,
+    const auto inSamples = sampleOmega(blendOracle, trimmedIn, Nin,
                                        cutDirection, vertex);
-    const auto outSamples = sampleOmega(blend, trimmedOut, Nout,
+    const auto outSamples = sampleOmega(blendOracle, trimmedOut, Nout,
                                         cutDirection, vertex);
     double maxOmegaDist = 0.0;
     for (const auto& s : inSamples) maxOmegaDist = std::max(maxOmegaDist, s.dist);
     for (const auto& s : outSamples) maxOmegaDist = std::max(maxOmegaDist, s.dist);
 
     // --- Assemble the certificate (M14) ----------------------------------
-    // δ = max(term1, term2). Each term has a Lipschitz slack:
-    //   term1 ∈ [maxBlendDist, maxBlendDist + L·h/2]
-    //   term2 ∈ [maxOmegaDist, maxOmegaDist + 1·h_Ω/2]
     const double hBlend = 1.0 / static_cast<double>(Nblend);
     const double slackBlend = L * hBlend * 0.5;
     const double hOmega = (Lomega > 0.0) ? Lomega / static_cast<double>(Nomega) : 0.0;
@@ -183,16 +169,9 @@ DeviationCertificate DeviationCertifier::certify(
     DeviationCertificate cert;
     cert.lower = std::max(maxBlendDist, maxOmegaDist);
     cert.upper = std::max(maxBlendDist + slackBlend, maxOmegaDist + slackOmega);
-    // Guarantee: upper - lower ≤ epsilon (by construction of N).
-    // (Both slacks are ≤ ε/2 by grid choice; the max slack is ≤ ε.)
 
-    // --- Signed split (M20) ----------------------------------------------
     if (cutDirection) {
-        // Inside = side > 0 (interior cut — forbidden for ears).
-        // Outside = side < 0 (the ear height).
-        // Samples within ε_cert of side 0 are attributed to both sides
-        // conservatively.
-        const double sideBand = epsilon_;
+        const double sideBand = epsilon;
         double maxIn = 0.0, maxOut = 0.0;
         auto account = [&](double side, double dist) {
             if (side > sideBand) maxIn = std::max(maxIn, dist);
@@ -203,7 +182,6 @@ DeviationCertificate DeviationCertifier::certify(
         for (const auto& s : inSamples) account(s.side, s.dist);
         for (const auto& s : outSamples) account(s.side, s.dist);
 
-        // Apply the same Lipschitz slack to the signed components.
         const double slack = std::max(slackBlend, slackOmega);
         cert.insideLo = maxIn;
         cert.insideHi = maxIn + slack;
@@ -212,6 +190,109 @@ DeviationCertificate DeviationCertifier::certify(
     }
 
     return cert;
+}
+
+} // namespace
+
+DeviationCertificate DeviationCertifier::certify(
+    const NurbsCurve& blend, const NurbsCurve& trimmedIn,
+    const NurbsCurve& trimmedOut, const RVec* cutDirection) const {
+
+    if (blend.dim() != trimmedIn.dim() || blend.dim() != trimmedOut.dim()) {
+        throw std::invalid_argument(
+            "DeviationCertifier: dimension mismatch");
+    }
+
+    // --- (M10) grid spacing for the blend term ---------------------------
+    const double L = blendLipschitz(blend);
+    std::size_t Nblend = 16; // minimum grid
+    if (L > 0.0) {
+        Nblend = std::max<std::size_t>(Nblend,
+                      static_cast<std::size_t>(std::ceil(L / (2.0 * epsilon_))));
+    }
+    Nblend = std::min<std::size_t>(Nblend, 100000); // safety cap
+
+    const double Lin = trimmedIn.length();
+    const double Lout = trimmedOut.length();
+    const double Lomega = Lin + Lout;
+    std::size_t Nomega = 16;
+    if (Lomega > 0.0) {
+        Nomega = std::max<std::size_t>(Nomega,
+                      static_cast<std::size_t>(std::ceil(Lomega / (2.0 * epsilon_))));
+    }
+    Nomega = std::min<std::size_t>(Nomega, 100000);
+
+    const PointCurveDistanceOracle inOracle(trimmedIn);
+    const PointCurveDistanceOracle outOracle(trimmedOut);
+    const PointCurveDistanceOracle blendOracle(blend);
+
+    return certifyCore(blend, trimmedIn, trimmedOut, inOracle, outOracle,
+                       blendOracle, Nblend, Nomega, cutDirection, epsilon_);
+}
+
+DeviationCertificate DeviationCertifier::certifyForThreshold(
+    const NurbsCurve& blend, const NurbsCurve& trimmedIn,
+    const NurbsCurve& trimmedOut, double threshold,
+    const RVec* cutDirection) const {
+
+    if (blend.dim() != trimmedIn.dim() || blend.dim() != trimmedOut.dim()) {
+        throw std::invalid_argument(
+            "DeviationCertifier: dimension mismatch");
+    }
+
+    // Full-resolution grids — the terminal refinement level, identical to
+    // what certify() would use.
+    const double L = blendLipschitz(blend);
+    std::size_t NblendMax = 16;
+    if (L > 0.0) {
+        NblendMax = std::max<std::size_t>(NblendMax,
+                      static_cast<std::size_t>(std::ceil(L / (2.0 * epsilon_))));
+    }
+    NblendMax = std::min<std::size_t>(NblendMax, 100000);
+
+    const double Lin = trimmedIn.length();
+    const double Lout = trimmedOut.length();
+    const double Lomega = Lin + Lout;
+    std::size_t NomegaMax = 16;
+    if (Lomega > 0.0) {
+        NomegaMax = std::max<std::size_t>(NomegaMax,
+                      static_cast<std::size_t>(std::ceil(Lomega / (2.0 * epsilon_))));
+    }
+    NomegaMax = std::min<std::size_t>(NomegaMax, 100000);
+
+    // Oracles are built once and shared across all refinement levels —
+    // the decomposition and curve-only Bernstein algebra never depend on
+    // the grid resolution.
+    const PointCurveDistanceOracle inOracle(trimmedIn);
+    const PointCurveDistanceOracle outOracle(trimmedOut);
+    const PointCurveDistanceOracle blendOracle(blend);
+
+    // Geometric refinement: start at 1/32 of the terminal resolution
+    // (min grid applies) and quadruple while the certified interval
+    // straddles the threshold. Cost is dominated by the final level, so
+    // early termination at coarse resolution saves nearly everything.
+    for (std::size_t divisor = 32;; divisor /= 4) {
+        const std::size_t Nblend = (divisor > 1)
+            ? std::max<std::size_t>(16, NblendMax / divisor) : NblendMax;
+        const std::size_t Nomega = (divisor > 1)
+            ? std::max<std::size_t>(16, NomegaMax / divisor) : NomegaMax;
+
+        DeviationCertificate cert = certifyCore(
+            blend, trimmedIn, trimmedOut, inOracle, outOracle, blendOracle,
+            Nblend, Nomega, cutDirection, epsilon_);
+
+        // Decision certain: certified upper bound already within threshold
+        // (sound accept — the bound is conservative at any resolution) or
+        // certified lower bound already exceeds it (certain reject).
+        if (cert.upper <= threshold || cert.lower > threshold) {
+            return cert;
+        }
+        if (divisor <= 1) {
+            // Terminal ε-tight level reached — the interval is as tight as
+            // certify() would produce; return it regardless of straddling.
+            return cert;
+        }
+    }
 }
 
 } // namespace tether::motion
