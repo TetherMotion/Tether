@@ -175,23 +175,33 @@ temperature ramp.
 
 ## Motion planner notes (ParetoTimeEnergyOptimalVelocityPlanner)
 
-**Measured planning-cost decomposition** (gprof, planar-print workload —
-dense XY+E segments, Z stationary — ceiling-12 executor at machineDim=4): the cost is NOT axis arithmetic. ~60% is `std::vector<double>`
-copy/destroy churn — 356k of 364k vector copies trace to the NurbsCurve
-copy constructor (~125 curve copies per 64-move window: per-piece
-`splitAtTangentDiscontinuities` copies, the deliberate full-curves copy
-for blend-failure recovery in PathAdapter, embed construction). Most of
-the rest is scalar dimension-independent pulse-solve machinery
-(`makePulse`/`minimumDistanceForPeak` — hundreds of thousands of calls
-per window). Constraint algebra and geometry arithmetic are below noise.
-Consequences: (1) exact-zero axis-sparsity skipping in constraint
-evaluation is correct and merged but yields no measurable planar-print
-speedup — the arithmetic it eliminates was already negligible;
-(2) the real planar-printing prize is the curve-copy/allocation churn —
-needs ownership restructuring (shared/copy-on-write control points or
-piece-as-view), architectural surgery deliberately not yet undertaken;
-(3) scalar pulse-solve call counts are the second target.
-
+**Measured planning-cost decomposition** (planar-print workload —
+dense XY+E segments, Z stationary — ceiling-12 executor at machineDim=4;
+attribution by counter instrumentation + in-process ITIMER_PROF stack
+sampling, NOT gprof — gprof at -O3 misattributes samples to inlined
+vector copy/destroy frames and must not be trusted for this codebase):
+the dominant cost was **certified geometric deviation analysis inside
+the blend solver** — `bernstein::isolateRoots` recursion driving
+`bernstein::subdivide` (~50% inclusive), reached through
+`pointCurveDistance` queries in `DeviationCertifier::certify`, which the
+blend-speed bisection re-ran at full epsilon-tight resolution on every
+iteration. FIXED (measured 2.4x planar speedup, 7.35s -> 3.08s CPU):
+`PointCurveDistanceOracle` caches the decomposition + query-independent
+Bernstein algebra per curve with exact box-bound span pruning, and
+`certifyForThreshold` adaptively refines grid resolution only while the
+certified interval straddles the decision threshold (soundness identical
+— Lipschitz bounds are conservative at any resolution).
+Post-fix cost structure: arc-length quadrature (`arcLengthTo` →
+`quadratureRecursive`/`gaussLegendre8` → `homogeneousDerivatives`)
+~34%, reached from ExactEnvelope/intervalBound evaluation in the
+velocity planner — the next measured target. Exonerated by direct
+counting, do NOT re-investigate: pulse-solving machinery
+(makePulse/minimumDistanceForPeak ~730k/360k calls per 800 moves but
+closed-form cheap, <1%), axis constraint algebra (<1%), the numerical
+forward integration pass (literally zero steps in planar workloads —
+the analytical piece solver handles everything), NurbsCurve copies
+(real but small — copies are now cheap shared-backing refcount bumps
+anyway).
 
 Production pipeline: `GCode::PlanningSegmentBuilder::fromText` →
 `piecewiseNurbsFromSegments` → `PathAdapter` (segment feed limits +
