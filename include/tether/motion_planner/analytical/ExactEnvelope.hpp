@@ -247,15 +247,9 @@ findRoots(const std::vector<double>& p, double tol) {
     const auto iv = bn::isolateRoots(p, tol);
     const auto dp = bn::derivative(p);
     for (const auto& i : iv) {
-        double t = 0.5 * (i.lo + i.hi);
-        for (int k = 0; k < 25; ++k) {
-            const double fv = bn::evaluate(p, t);
-            const double dfv = bn::evaluate(dp, t);
-            if (dfv == 0.0) break;
-            const double tn = std::clamp(t - fv / dfv, i.lo, i.hi);
-            if (std::abs(tn - t) <= 1e-15) { t = tn; break; }
-            t = tn;
-        }
+        // Safeguarded polish: reliable on wide variation-1-certified
+        // brackets where pure Newton can oscillate or bail out early.
+        const double t = bn::polishRoot(p, dp, i.lo, i.hi);
         out.push_back(std::clamp(t, 0.0, 1.0));
     }
     return out;
@@ -553,6 +547,15 @@ private:
             const auto rP = bn::derivative(sp.R);
             for (std::size_t i = 0; i < Dim; ++i) {
                 if (!(static_cast<double>(limits.axis.maxVelocity[i]) > 0.0))
+                    continue;
+                // Exact-zero sparsity: a constant channel has bitwise-zero
+                // tangent coefficients (differences of embedding constants),
+                // so its stationarity polynomial is identically zero —
+                // every point is trivially stationary and root isolation
+                // finds nothing while burning the full recursion. Skipping
+                // is mathematically exact, matching the hasAxis gate used
+                // by the crossing analysis below.
+                if (ed::isZero(sp.G[i]))
                     continue;
                 auto g = bn::multiply(bn::derivative(sp.G[i]), sp.R);
                 const auto gr = bn::multiply(sp.G[i], rP);

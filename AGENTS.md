@@ -191,10 +191,32 @@ Bernstein algebra per curve with exact box-bound span pruning, and
 `certifyForThreshold` adaptively refines grid resolution only while the
 certified interval straddles the decision threshold (soundness identical
 — Lipschitz bounds are conservative at any resolution).
-Post-fix cost structure: arc-length quadrature (`arcLengthTo` →
-`quadratureRecursive`/`gaussLegendre8` → `homogeneousDerivatives`)
-~34%, reached from ExactEnvelope/intervalBound evaluation in the
-velocity planner — the next measured target. Exonerated by direct
+Post-fix cost structure (measured again after a SECOND round of fixes —
+cumulative planar speedup now 4.1x, 7.35s -> 1.78s CPU): the dominant
+block was ExactEnvelope's certified root isolation —
+`bernstein::isolateRoots` recursed every bracket to the full tolerance
+depth (~30 levels for rootTol 1e-9) because it never used the Descartes
+sign-variation termination: Bernstein coefficient sign variation exactly
+1 certifies exactly one root in the interval (variation-diminishing
+property), so subdivision can stop immediately. FIXED in Bernstein.cpp
+(plus flat-buffer De Casteljau subdivide — one allocation instead of
+n+1). TWO correctness traps this exposed, both fixed and pinned:
+(1) wide certified brackets must never MERGE with neighbours in
+isolateRoots' cluster-merging pass — merging collapses distinct roots
+into one bracket and Newton polish then misses roots (bracket merge
+now restricted to uncertified narrow intervals); (2) pure Newton polish
+is unreliable on wide brackets (zero-derivative bail-out, clamped
+oscillation) — `bernstein::polishRoot` is now a safeguarded
+Newton–bisection hybrid exploiting the sign-straddling invariant of
+variation-1 brackets; used by both pointCurveDistance and the envelope's
+findRoots. The isolateRoots contract is certified isolation, NOT bracket
+width — width tests were updated accordingly. Remaining cost: arc-length
+quadrature (`arcLengthTo` → quadrature panels → `homogeneousDerivatives`,
+~37k inversions + 427k speed evals per 800 bench moves, driven by
+candidate evaluation in ExactEnvelope/intervalBound) — the next measured
+target; reductions need inversion-count or precision-semantics work,
+not micro-optimization (speed() already has degree-2 hot paths, LUT
+seeding converges Newton in ~1 iteration, circular arcs are closed-form). Exonerated by direct
 counting, do NOT re-investigate: pulse-solving machinery
 (makePulse/minimumDistanceForPeak ~730k/360k calls per 800 moves but
 closed-form cheap, <1%), axis constraint algebra (<1%), the numerical

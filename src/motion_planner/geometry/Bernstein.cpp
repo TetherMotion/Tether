@@ -29,7 +29,8 @@ double binom(int n, int k) {
 constexpr int kMaxSubdivisionDepth = 60;
 
 void isolateRecursive(const std::vector<double>& coeffs, double lo, double hi,
-                      double tol, int depth, std::vector<Interval>& out) {
+                      double tol, int depth,
+                      std::vector<std::pair<Interval, bool>>& out) {
     // Convex-hull pruning: strict single sign ⇒ no root inside (eq. (G.6)).
     double mn = coeffs[0], mx = coeffs[0];
     for (double c : coeffs) {
@@ -38,8 +39,31 @@ void isolateRecursive(const std::vector<double>& coeffs, double lo, double hi,
     }
     if (mn > 0.0 || mx < 0.0) return;
 
+    // Descartes termination: sign variation of the Bernstein coefficients
+    // bounds the number of roots inside the interval counting multiplicity
+    // (variation minus root count is a nonnegative even number — the
+    // variation-diminishing property of the Bernstein basis). Variation
+    // exactly 1 therefore certifies exactly one root: the interval is
+    // already a valid bracket and subdivision can stop immediately,
+    // regardless of width. Exact zeros are skipped by convention (they
+    // contribute no sign change). Without this rule every bracket was
+    // refined to the full tolerance depth (~30 levels for 1e-9) even
+    // though the root was already isolated many levels earlier.
+    int variation = 0;
+    int lastSign = 0;
+    for (double c : coeffs) {
+        const int s = (c > 0.0) ? 1 : (c < 0.0) ? -1 : 0;
+        if (s == 0) continue;
+        if (lastSign != 0 && s != lastSign) ++variation;
+        lastSign = s;
+    }
+    if (variation == 1) {
+        out.push_back({{lo, hi}, true});
+        return;
+    }
+
     if (hi - lo <= tol || depth >= kMaxSubdivisionDepth) {
-        out.push_back({lo, hi});
+        out.push_back({{lo, hi}, false});
         return;
     }
 
@@ -77,20 +101,25 @@ std::vector<double> derivative(const std::vector<double>& coeffs) {
 std::pair<std::vector<double>, std::vector<double>>
 subdivide(const std::vector<double>& coeffs, double t) {
     if (coeffs.empty()) return {{}, {}};
-    // Full De Casteljau triangle: left edge = first column, right edge = last.
+    // Full De Casteljau triangle in one flat row-major scratch buffer —
+    // a single allocation instead of n+1 nested vectors. Row r occupies
+    // offsets r*(n+1) .. r*(n+1)+(n−r). left edge = first column,
+    // right edge = last column (eq. De Casteljau).
     const std::size_t n = coeffs.size() - 1;
-    std::vector<std::vector<double>> d(n + 1);
-    d[0] = coeffs;
+    const std::size_t w = n + 1;
+    std::vector<double> d(w * w);
+    for (std::size_t i = 0; i <= n; ++i) d[i] = coeffs[i];
+    const double u = 1.0 - t;
     for (std::size_t r = 1; r <= n; ++r) {
-        d[r].resize(n + 1 - r);
+        const std::size_t row = r * w, prev = (r - 1) * w;
         for (std::size_t i = 0; i + r <= n; ++i) {
-            d[r][i] = (1.0 - t) * d[r - 1][i] + t * d[r - 1][i + 1];
+            d[row + i] = u * d[prev + i] + t * d[prev + i + 1];
         }
     }
-    std::vector<double> left(n + 1), right(n + 1);
+    std::vector<double> left(w), right(w);
     for (std::size_t i = 0; i <= n; ++i) {
-        left[i] = d[i][0];
-        right[i] = d[n - i][i];
+        left[i] = d[i * w];
+        right[i] = d[(n - i) * w + i];
     }
     return {std::move(left), std::move(right)};
 }
@@ -144,6 +173,48 @@ std::vector<double> bernsteinToPower(const std::vector<double>& coeffs) {
     return out;
 }
 
+double polishRoot(const std::vector<double>& coeffs,
+                const std::vector<double>& derivativeCoeffs,
+                double lo, double hi) {
+    double fLo = evaluate(coeffs, lo);
+    double fHi = evaluate(coeffs, hi);
+    if (fLo == 0.0) return lo;
+    if (fHi == 0.0) return hi;
+
+    double t = 0.5 * (lo + hi);
+    double brLo = lo, brHi = hi;
+    double fBrLo = fLo;
+    const bool haveSignChange = (fLo < 0.0) != (fHi < 0.0);
+
+    for (int i = 0; i < 60; ++i) {
+        const double fv = evaluate(coeffs, t);
+        if (fv == 0.0) return t;
+        if (haveSignChange) {
+            if ((fv < 0.0) == (fBrLo < 0.0)) {
+                brLo = t;
+                fBrLo = fv;
+            } else {
+                brHi = t;
+            }
+        }
+        const double dfv = evaluate(derivativeCoeffs, t);
+        double tn = t;
+        if (dfv != 0.0) tn = t - fv / dfv;
+        const double guardLo = haveSignChange ? brLo : lo;
+        const double guardHi = haveSignChange ? brHi : hi;
+        if (!(tn > guardLo && tn < guardHi)) {
+            tn = 0.5 * (guardLo + guardHi);
+        }
+        if (std::abs(tn - t) <= 1e-15 ||
+            (haveSignChange && brHi - brLo <= 1e-15)) {
+            t = tn;
+            break;
+        }
+        t = tn;
+    }
+    return t;
+}
+
 std::vector<Interval> isolateRoots(const std::vector<double>& coeffs,
                                    double tol) {
     if (!(tol > 0.0)) {
@@ -162,17 +233,39 @@ std::vector<Interval> isolateRoots(const std::vector<double>& coeffs,
     }
     if (allZero) return {{0.0, 1.0}};
 
-    std::vector<Interval> raw;
+    std::vector<std::pair<Interval, bool>> raw;
     isolateRecursive(coeffs, 0.0, 1.0, tol, 0, raw);
 
     // Merge adjacent/overlapping dyadic intervals: they cover one root or an
     // unresolvable cluster (documented near-multiple-root behavior).
+    // A variation-1-certified interval provably contains exactly one root
+    // and must never merge with a neighbour — the neighbour either covers a
+    // DISTINCT root (merging would drop one of them from the candidate set
+    // downstream, where each bracket is polished to a single root) or the
+    // same boundary root (polishing both is redundant but harmless).
+    // Tolerance-terminated narrow intervals keep the original merge
+    // semantics for unresolvable clusters.
+    // Track which output intervals are certified single-root: they must
+    // never absorb a neighbour — the neighbour may cover a DISTINCT root,
+    // and each bracket is polished to only one root downstream, so merging
+    // would silently drop roots from the candidate set. Uncertified narrow
+    // intervals merge among themselves exactly as before (boundary-root
+    // duplicates and the documented cluster behavior). When a certified
+    // and an uncertified interval are adjacent they may cover the same
+    // boundary root — leaving both in place costs one duplicate polish,
+    // which is harmless to the exactness of any min/max selection.
     std::vector<Interval> merged;
-    for (const Interval& iv : raw) {
-        if (!merged.empty() && iv.lo <= merged.back().hi + tol) {
+    std::vector<bool> mergCert;
+    auto absorbable = [&](std::size_t idx) {
+        return idx < mergCert.size() && !mergCert[idx];
+    };
+    for (const auto& [iv, certified] : raw) {
+        if (!merged.empty() && iv.lo <= merged.back().hi + tol &&
+            absorbable(merged.size() - 1) && !certified) {
             merged.back().hi = std::max(merged.back().hi, iv.hi);
         } else {
             merged.push_back(iv);
+            mergCert.push_back(certified);
         }
     }
     return merged;

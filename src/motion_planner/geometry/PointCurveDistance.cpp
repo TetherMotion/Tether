@@ -37,24 +37,7 @@ double squaredDistance(const std::vector<std::vector<double>>& aCoeffs,
     return d2;
 }
 
-// One Newton-polish of a root of the Bernstein polynomial N inside [lo, hi].
-double polishRoot(const std::vector<double>& n,
-                  const std::vector<double>& nPrime, double lo, double hi) {
-    double t = 0.5 * (lo + hi);
-    for (int i = 0; i < 25; ++i) {
-        const double fv = bernstein::evaluate(n, t);
-        const double dfv = bernstein::evaluate(nPrime, t);
-        if (dfv == 0.0) break; // multiple root; midpoint is good enough
-        double tn = t - fv / dfv;
-        tn = std::max(lo, std::min(tn, hi));
-        if (std::abs(tn - t) <= 1e-15) {
-            t = tn;
-            break;
-        }
-        t = tn;
-    }
-    return t;
-}
+
 
 } // namespace
 
@@ -165,7 +148,7 @@ void processSpanExact(const SpanPrecomp& sp, const RVec& p, std::size_t dim,
         bernstein::isolateRoots(nPoly, 1e-9);
     const std::vector<double> nPrime = bernstein::derivative(nPoly);
     for (const bernstein::Interval& iv : roots) {
-        candidates.push_back(polishRoot(nPoly, nPrime, iv.lo, iv.hi));
+        candidates.push_back(bernstein::polishRoot(nPoly, nPrime, iv.lo, iv.hi));
     }
 
     for (double t : candidates) {

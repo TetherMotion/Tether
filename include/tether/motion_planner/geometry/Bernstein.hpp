@@ -119,6 +119,21 @@ std::vector<double> bernsteinToPower(const std::vector<double>& coeffs);
 std::vector<Interval> isolateRoots(const std::vector<double>& coeffs,
                                    double tol);
 
+/**
+ * @brief Polish the unique root of a Bernstein polynomial inside [lo, hi].
+ *
+ * Safeguarded Newton–bisection hybrid. Intended for variation-1-certified
+ * brackets from isolateRoots() (exactly one root inside, endpoint values —
+ * which are the endpoint Bernstein coefficients — opposite in sign): pure
+ * Newton is unreliable on wide certified brackets (zero derivatives,
+ * clamped oscillation), while the sign-straddling invariant guarantees
+ * convergence to THE root. Falls back to plain clamped Newton behavior on
+ * brackets whose endpoints do not straddle a sign change (clusters).
+ */
+double polishRoot(const std::vector<double>& coeffs,
+                  const std::vector<double>& derivativeCoeffs,
+                  double lo, double hi);
+
 } // namespace bernstein
 
 } // namespace tether::motion
