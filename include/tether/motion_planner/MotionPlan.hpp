@@ -826,6 +826,19 @@ public:
         , profilerType_(profilerType) {}
 
     /**
+     * @brief Set the runtime axis-space dimension curves are embedded to.
+     *
+     * Defaults to the compile-time Dim (status quo). The executor passes
+     * the machine's actual axis count so unused ceiling capacity never
+     * enters geometry evaluation dimension — the runtime-dimensioned
+     * constraint evaluation already iterates the curve dimension, making
+     * planning cost proportional to the machine rather than the template.
+     * Axes at or above this dimension carry no meaning for the machine;
+     * their target slots are ignored.
+     */
+    void setAxisSpaceDim(std::size_t dim) { axisSpaceDim_ = dim; }
+
+    /**
      * @brief Constructor with custom profiler instance.
      *
      * Allows providing a fully-configured VelocityProfiler. The builder
@@ -863,7 +876,7 @@ public:
         blendSpec.maxBlendFraction = 0.25;
         if (config_.blendTolerance == T(0))
             blendSpec.mode = tether::motion::PathMode::ExactPath;
-        auto pathResult = pathBuilder.build(segments, blendSpec);
+        auto pathResult = pathBuilder.build(segments, blendSpec, axisSpaceDim_);
 
         if (!pathResult.success || pathResult.path.numSegments() == 0) {
             return Plan{};
@@ -974,6 +987,7 @@ public:
     void setProfilerType(ProfilerType type) { profilerType_ = type; }
 
 private:
+    std::size_t axisSpaceDim_ = Dim;
     Limits limits_;
     Config config_;
     ProfilerType profilerType_ = ProfilerType::ParetoTimeEnergy;

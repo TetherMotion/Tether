@@ -993,3 +993,95 @@ TEST(MotionExecutorMultiDim, StationaryIntermediateAxesStayConstant)
         EXPECT_NEAR(end[axis], start[axis], 1e-6)
             << "stationary axis " << axis << " moved";
 }
+
+TEST(MotionExecutorMultiDim, MachineDimCompressesAxisSpace)
+{
+    // Ceiling-12 executor configured as a 4-axis machine: geometry must
+    // embed at runtime dimension 4, not the compile-time ceiling. Positions
+    // and dynamics stay correct; axes beyond machineDim are out of contract.
+    RecordingSinkN<12> sink;
+    auto cfg = makeConfigN<12>();
+    cfg.machineDim = 4;
+    MotionExecutor<12> ex(sink, cfg);
+
+    Vec<12, double> start{};
+    for (size_t i = 0; i < 4; ++i) start[i] = 10.0 * i;
+    ex.setPosition(start);
+
+    Vec<12, double> target = start;
+    target[0] += 12.0;
+    target[1] += 6.0;
+    target[3] += 0.5;
+    ex.move(target, 1800.0);
+    ex.flush();
+
+    ASSERT_EQ(sink.plans.size(), 1u);
+    const auto end = sink.plans[0].endPos;
+    EXPECT_NEAR(end[0], start[0] + 12.0, 1e-3);
+    EXPECT_NEAR(end[1], start[1] + 6.0, 1e-3);
+    EXPECT_NEAR(end[3], start[3] + 0.5, 1e-3);
+    EXPECT_NEAR(end[2], start[2], 1e-6) << "stationary Z moved";
+
+    // Axes beyond machineDim never carry meaning and stay zero.
+    for (size_t axis = 4; axis < 12; ++axis)
+        EXPECT_NEAR(end[axis], 0.0, 1e-9)
+            << "axis " << axis << " beyond machineDim carries state";
+}
+
+TEST(MotionExecutorMultiDim, MachineDimMatchesNativeDimResults)
+{
+    // A ceiling-12 executor at machineDim=4 must reproduce the native
+    // dim4 executor's trajectory timing within tight tolerance — the
+    // runtime compression must not alter planned dynamics.
+    auto runCase = [&](auto dimTag, size_t machineDim, double& durOut,
+                         double& endXOut) {
+        constexpr size_t Dim = decltype(dimTag)::value;
+        RecordingSinkN<Dim> sink;
+        auto cfg = makeConfigN<Dim>();
+        cfg.machineDim = machineDim;
+        MotionExecutor<Dim> ex(sink, cfg);
+        Vec<Dim, double> target{};
+        target[0] = 30.0;
+        target[1] = 12.0;
+        target[3] = 1.2;
+        ex.move(target, 9000.0);
+        ex.flush();
+        EXPECT_EQ(sink.plans.size(), 1u);
+        durOut = sink.plans[0].durationSec;
+        endXOut = sink.plans[0].endPos[0];
+    };
+    double durNative = 0, durCompressed = 0, xNative = 0, xCompressed = 0;
+    runCase(std::integral_constant<size_t, 4>{}, 4, durNative, xNative);
+    runCase(std::integral_constant<size_t, 12>{}, 4, durCompressed, xCompressed);
+    EXPECT_NEAR(durCompressed, durNative, 1e-6 * std::max(1.0, durNative));
+    EXPECT_NEAR(xCompressed, xNative, 1e-6);
+}
+
+TEST(MotionExecutorMultiDim, NativeNurbsMoveAtReducedMachineDim)
+{
+    // Ceiling-12 executor configured as a 4-axis machine, native NURBS
+    // move (the bed-mesh transform path in TetherKlipper): axis pinning
+    // must follow machineDim so conversion neither inflates the curve to
+    // the ceiling nor mismatches the compressed component count.
+    RecordingSinkN<12> sink;
+    auto cfg = makeConfigN<12>();
+    cfg.machineDim = 4;
+    MotionExecutor<12> ex(sink, cfg);
+
+    // Quadratic Bézier arc-ish curve in XY plane, control points at
+    // compile-time width 12 (only machine axes 0-3 carry meaning).
+    std::vector<Vec<12, double>> cps(3);
+    cps[0][0] = 0.0;  cps[0][1] = 0.0;
+    cps[1][0] = 5.0;  cps[1][1] = 5.0;
+    cps[2][0] = 10.0; cps[2][1] = 0.0;
+    std::vector<double> weights{1.0, 0.9, 1.0};
+    std::vector<double> knots{0.0, 0.0, 0.0, 1.0, 1.0, 1.0};
+    ex.moveNurbs(cps, weights, knots, 2, 1800.0);
+    ex.flush();
+
+    ASSERT_EQ(sink.plans.size(), 1u);
+    const auto end = sink.plans[0].endPos;
+    EXPECT_NEAR(end[0], 10.0, 1e-3);
+    EXPECT_NEAR(end[1], 0.0, 1e-6);
+    EXPECT_GT(sink.plans[0].durationSec, 0.0);
+}

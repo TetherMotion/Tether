@@ -113,6 +113,12 @@ struct MotionExecutorConfig {
     double speedOverride = 1.0;
     /// Per-axis metadata (names / steps-per-mm) for sinks.
     std::array<ExecutorAxisInfo<T>, Dim> axes{};
+    /// Runtime machine axis count. The template dimension is the capacity
+    /// ceiling; machines with fewer axes set this to their axis count so
+    /// geometry embedding and runtime-dimensioned constraint evaluation
+    /// scale with the machine rather than the ceiling. Defaults to Dim
+    /// (status quo: machine dimension equals template dimension).
+    size_t machineDim = Dim;
 };
 
 // ---------------------------------------------------------------------------
@@ -808,10 +814,17 @@ private:
                 // Transform-compiled curves are already full-dimensional.
                 // Interior-only motion (for example Z modulation with zero
                 // net Z travel) must not be compressed away by endpoint
-                // comparisons, so pin every executor axis as active.
-                for (size_t axis = 0; axis < Dim; ++axis)
+                // comparisons, so pin every machine axis as active. The pin
+                // count must follow the runtime machine dimension, not the
+                // compile-time ceiling: the converter builds curves with
+                // numActiveAxes components, and a ceiling-wide pin would
+                // inflate native curves beyond the machine space they were
+                // authored in.
+                const size_t pinAxes =
+                    std::min(cfg_.machineDim, static_cast<size_t>(Dim));
+                for (size_t axis = 0; axis < pinAxes; ++axis)
                     seg.activeAxes[axis] = true;
-                seg.numActiveAxes = Dim;
+                seg.numActiveAxes = pinAxes;
                 segments.append(seg);
             } else {
                 segments.append(MotionPlanner::MotionSegment::linear(
@@ -822,6 +835,7 @@ private:
 
         MotionPlanner::MotionPlanBuilder<Dim, T> builder(
             limits_, cfg_.plan, cfg_.profiler);
+        builder.setAxisSpaceDim(cfg_.machineDim);
         // build()'s feedRate argument is the path-level default in mm/s;
         // per-segment feedrates (mm/min, converted internally) dominate.
         const T defaultFeedMmS =

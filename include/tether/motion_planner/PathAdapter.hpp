@@ -961,7 +961,9 @@ public:
      * @return The build result with the path and source references.
      */
     BuildResult build(const MotionSegmentList& segments,
-                      const tether::motion::BlendSpec& blendSpec = {}) {
+                      const tether::motion::BlendSpec& blendSpec = {},
+                      std::size_t axisSpaceDim = Dim) {
+        axisSpaceDim = std::min(axisSpaceDim, Dim);
         if (segments.empty()) {
             return {false, {}, "no segments"};
         }
@@ -1028,9 +1030,9 @@ public:
                 const auto& seg = segments.at(i);
                 // Skip dwell segments (no curve produced).
                 if (seg.type == MotionPlanner::MotionSegmentType::Dwell) continue;
-                if (curves[curveIdx].dim() < Dim) {
+                if (curves[curveIdx].dim() < axisSpaceDim) {
                     curves[curveIdx] = embedCurveInFullSpace(
-                        curves[curveIdx], seg, Dim);
+                        curves[curveIdx], seg, axisSpaceDim);
                 }
                 ++curveIdx;
             }
