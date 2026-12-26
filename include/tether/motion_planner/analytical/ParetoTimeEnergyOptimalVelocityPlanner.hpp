@@ -3945,6 +3945,17 @@ private:
         double v3 = v2 * v;
         double v4 = v2 * v2;
         for (size_t i = 0; i < Dim && i < c.tangent.size(); ++i) {
+            // Exact-zero sparsity: an axis whose tangent/curvature/
+            // jounce coefficients are bitwise zero is constant over this
+            // piece — its physical acceleration demand is exactly zero
+            // for every control value (all demand terms, including the
+            // feedforward-coupled ones, are proportional to those
+            // coefficients). Skipping is exact algebra elimination, not
+            // an approximation — constant channels arise from embedding
+            // constants whose derivatives vanish bitwise.
+            if (c.tangent[i] == 0.0 && c.curvature[i] == 0.0 &&
+                c.jounce[i] == 0.0)
+                continue;
             double Ti = c.tangent[i];
             double ki = c.curvature[i];
             double kappai_v2 = ki * v2;
@@ -4081,6 +4092,11 @@ private:
         double v3 = v2 * v;
         double va = v * a;
         for (size_t i = 0; i < Dim && i < c.tangent.size(); ++i) {
+            // Exact-zero sparsity: constant axes impose no jerk
+            // constraint — see accelBoundsFromCoeffs.
+            if (c.tangent[i] == 0.0 && c.curvature[i] == 0.0 &&
+                c.jounce[i] == 0.0)
+                continue;
             double alpha = c.tangent[i];
             double beta = c.jounce[i] * v3 + 3.0 * c.curvature[i] * va;
             double jMaxI = static_cast<double>(limits_.axis.maxJerk[i]);
@@ -4195,6 +4211,13 @@ private:
         if (!limits_.axis.hasFeedforwardCoupling()) return true;
         const double v2 = v * v;
         for (size_t i = 0; i < Dim && i < c.tangent.size(); ++i) {
+            // Exact-zero sparsity: every demand term is proportional to
+            // the tangent/curvature coefficients — a constant axis has
+            // exactly zero physical velocity demand even when its
+            // feedforward law has nonzero gain at rest (regularized
+            // laws). Skip before evaluating the law.
+            if (c.tangent[i] == 0.0 && c.curvature[i] == 0.0)
+                continue;
             const CouplingCoeffs cc = couplingCoeffsAtPoint(c, i, v);
             const double g = cc.jet.f1;
             if (g == 0.0) continue;

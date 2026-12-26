@@ -175,6 +175,24 @@ temperature ramp.
 
 ## Motion planner notes (ParetoTimeEnergyOptimalVelocityPlanner)
 
+**Measured planning-cost decomposition** (gprof, planar-print workload —
+dense XY+E segments, Z stationary — ceiling-12 executor at machineDim=4): the cost is NOT axis arithmetic. ~60% is `std::vector<double>`
+copy/destroy churn — 356k of 364k vector copies trace to the NurbsCurve
+copy constructor (~125 curve copies per 64-move window: per-piece
+`splitAtTangentDiscontinuities` copies, the deliberate full-curves copy
+for blend-failure recovery in PathAdapter, embed construction). Most of
+the rest is scalar dimension-independent pulse-solve machinery
+(`makePulse`/`minimumDistanceForPeak` — hundreds of thousands of calls
+per window). Constraint algebra and geometry arithmetic are below noise.
+Consequences: (1) exact-zero axis-sparsity skipping in constraint
+evaluation is correct and merged but yields no measurable planar-print
+speedup — the arithmetic it eliminates was already negligible;
+(2) the real planar-printing prize is the curve-copy/allocation churn —
+needs ownership restructuring (shared/copy-on-write control points or
+piece-as-view), architectural surgery deliberately not yet undertaken;
+(3) scalar pulse-solve call counts are the second target.
+
+
 Production pipeline: `GCode::PlanningSegmentBuilder::fromText` →
 `piecewiseNurbsFromSegments` → `PathAdapter` (segment feed limits +
 corner velocities + dwell points) →
