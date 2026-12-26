@@ -35,7 +35,9 @@
 
 #include "tether/motion_planner/geometry/Vector.hpp"
 
+#include <array>
 #include <cstddef>
+#include <cstdint>
 #include <utility>
 #include <vector>
 
@@ -327,6 +329,22 @@ private:
     std::vector<double> knots_;
     int degree_;
     std::size_t dim_;
+
+    // Constant-channel analysis, computed once at construction. A channel
+    // is "constant" when every control point carries the same value in it
+    // — exactly the embedding pattern of axes that are stationary through
+    // the curve. Its spatial value is the constant everywhere and every
+    // derivative contribution is exactly zero, so evaluation hot loops
+    // iterate only the moving channels. This is exact, not approximate;
+    // it is what makes full-dimensional axis-space embedding affordable
+    // when the machine dimension exceeds the actively moving axes.
+    // Bitwise-equality detection is deliberately strict: near-constant
+    // channels simply do not participate in the optimization.
+    std::array<double, RVec::kMaxDim> constantValue_{};
+    std::array<std::uint8_t, RVec::kMaxDim> movingChannels_{};
+    std::uint8_t numMoving_ = 0;
+    // isConstant(c) <=> c not in movingChannels_[0, numMoving)
+    std::array<bool, RVec::kMaxDim> channelConstant_{};
 
     // Lazy arc-length cache (mutable; not thread-safe by design).
     mutable double cachedLength_ = -1.0; // < 0 means "not computed"

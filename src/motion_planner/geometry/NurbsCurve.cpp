@@ -88,6 +88,27 @@ NurbsCurve::NurbsCurve(std::vector<RVec> controlPoints,
     if (knotMax() <= knotMin()) {
         throw std::invalid_argument("NurbsCurve: empty parameter domain");
     }
+
+    // Constant-channel analysis: a channel is constant when all control
+    // points agree in it. See the member documentation in the header —
+    // stationary embedded axes hit this exactly.
+    channelConstant_.fill(true);
+    numMoving_ = 0;
+    for (std::size_t c = 0; c < dim_; ++c) {
+        const double v0 = controlPoints_[0].unchecked(c);
+        constantValue_[c] = v0;
+        bool constant = true;
+        for (std::size_t i = 1; i < controlPoints_.size(); ++i) {
+            if (controlPoints_[i].unchecked(c) != v0) {
+                constant = false;
+                break;
+            }
+        }
+        channelConstant_[c] = constant;
+        if (!constant) {
+            movingChannels_[numMoving_++] = static_cast<std::uint8_t>(c);
+        }
+    }
 }
 
 NurbsCurve NurbsCurve::fromLine(const RVec& a, const RVec& b) {
@@ -243,8 +264,10 @@ NurbsCurve::HomPoint NurbsCurve::evaluateHomogeneous(double u) const {
     for (int j = 0; j <= p; ++j) {
         const int idx = span - p + j;
         const double w = weights_[idx];
-        for (std::size_t c = 0; c < dim_; ++c) {
-            d[j].c[c] = controlPoints_[idx].unchecked(c) * w;
+        const RVec& cp = controlPoints_[idx];
+        for (std::size_t mi = 0; mi < numMoving_; ++mi) {
+            const std::size_t c = movingChannels_[mi];
+            d[j].c[c] = cp.unchecked(c) * w;
         }
         d[j].c[dim_] = w;
     }
@@ -254,10 +277,21 @@ NurbsCurve::HomPoint NurbsCurve::evaluateHomogeneous(double u) const {
             const int i = span - p + j;
             const double denom = knots_[i + p + 1 - r] - knots_[i];
             const double alpha = (denom > 0.0) ? (u - knots_[i]) / denom : 0.0;
-            for (std::size_t c = 0; c <= dim_; ++c) {
-                d[j].c[c] = (1.0 - alpha) * d[j - 1].c[c] + alpha * d[j].c[c];
+            const double beta = 1.0 - alpha;
+            for (std::size_t mi = 0; mi < numMoving_; ++mi) {
+                const std::size_t c = movingChannels_[mi];
+                d[j].c[c] = beta * d[j - 1].c[c] + alpha * d[j].c[c];
             }
+            d[j].c[dim_] = beta * d[j - 1].c[dim_] + alpha * d[j].c[dim_];
         }
+    }
+    // Constant channels need no recurrence: their homogeneous value is
+    // exactly constantValue * w at every parameter. Reconstructing after
+    // the fact is both cheaper and at least as accurate.
+    const double wOut = d[p].c[dim_];
+    for (std::size_t c = 0; c < dim_; ++c) {
+        if (channelConstant_[c])
+            d[p].c[c] = constantValue_[c] * wOut;
     }
     return d[p];
 }
@@ -270,8 +304,16 @@ RVec NurbsCurve::evaluate(double u) const {
         throw std::domain_error("NurbsCurve::evaluate: vanishing weight");
     }
     RVec result = RVec::zero(dim_);
-    for (std::size_t c = 0; c < dim_; ++c) {
+    for (std::size_t mi = 0; mi < numMoving_; ++mi) {
+        const std::size_t c = movingChannels_[mi];
         result[c] = h.c[c] / w;
+    }
+    // Constant channels are exact by construction — immune to the
+    // rounding of the (x·w)/w round trip, so endpoint positions of
+    // stationary axes reproduce input values bitwise.
+    for (std::size_t c = 0; c < dim_; ++c) {
+        if (channelConstant_[c])
+            result[c] = constantValue_[c];
     }
     return result;
 }
@@ -394,10 +436,22 @@ void NurbsCurve::homogeneousDerivatives(double u, int k,
             const int idx = span - p + j;
             const double w = weights_[idx];
             const double coeff = DERS(kk, j);
-            for (std::size_t c = 0; c < dim_; ++c) {
-                out[kk].c[c] += coeff * w * controlPoints_[idx].unchecked(c);
+            const RVec& cp = controlPoints_[idx];
+            for (std::size_t mi = 0; mi < numMoving_; ++mi) {
+                const std::size_t c = movingChannels_[mi];
+                out[kk].c[c] += coeff * w * cp.unchecked(c);
             }
             out[kk].c[dim_] += coeff * w;
+        }
+    }
+    // Constant channels: homogeneous value x·w(u), so the order-kk
+    // derivative is exactly x · w^(kk)(u) — reconstruct from the weight
+    // channel instead of burning arithmetic in the combination loop.
+    for (int kk = 0; kk <= nd; ++kk) {
+        const double wk = out[kk].c[dim_];
+        for (std::size_t c = 0; c < dim_; ++c) {
+            if (channelConstant_[c])
+                out[kk].c[c] = constantValue_[c] * wk;
         }
     }
     // Orders above the degree stay zero (out initialized to zero).
@@ -421,11 +475,6 @@ RVec NurbsCurve::derivative(double u, int order) const {
     homogeneousDerivatives(u, order, hd);
 
     // Quotient rule on C = A/w with A = w·C, eq. (G.14)–(G.16).
-    auto A = [&](int i) {
-        RVec v = RVec::zero(dim_);
-        for (std::size_t c = 0; c < dim_; ++c) v[c] = hd[i].c[c];
-        return v;
-    };
     auto w = [&](int i) { return hd[i].c[dim_]; };
 
     const double w0 = w(0);
@@ -433,15 +482,41 @@ RVec NurbsCurve::derivative(double u, int order) const {
         throw std::domain_error("NurbsCurve::derivative: vanishing weight");
     }
 
-    RVec C[4];
-    C[0] = A(0) / w0;
-    if (order >= 1) C[1] = (A(1) - C[0] * w(1)) / w0;
-    if (order >= 2) C[2] = (A(2) - C[1] * (2.0 * w(1)) - C[0] * w(2)) / w0;
-    if (order >= 3)
-        C[3] = (A(3) - C[2] * (3.0 * w(1)) - C[1] * (3.0 * w(2)) -
-                C[0] * w(3)) /
-               w0;
-    return C[order];
+    // Channel-wise quotient rule over the moving channels only. For a
+    // constant channel x: A(k) = x·w(k) at every order, so the quotient
+    // collapses to C(0) = x and C(k) = 0 exactly — no arithmetic needed,
+    // and the result is free of the rounding noise the general recurrence
+    // would re-introduce. Coefficient arrays are indexed [order][channel]
+    // in fixed stack storage to avoid four full-dimension RVec
+    // constructions per call.
+    double cq[4][RVec::kMaxDim] = {};
+    for (std::size_t mi = 0; mi < numMoving_; ++mi) {
+        const std::size_t c = movingChannels_[mi];
+        const double A0 = hd[0].c[c];
+        cq[0][c] = A0 / w0;
+        if (order >= 1)
+            cq[1][c] = (hd[1].c[c] - cq[0][c] * w(1)) / w0;
+        if (order >= 2)
+            cq[2][c] = (hd[2].c[c] - cq[1][c] * (2.0 * w(1)) -
+                        cq[0][c] * w(2)) /
+                       w0;
+        if (order >= 3)
+            cq[3][c] = (hd[3].c[c] - cq[2][c] * (3.0 * w(1)) -
+                        cq[1][c] * (3.0 * w(2)) - cq[0][c] * w(3)) /
+                       w0;
+    }
+    RVec result = RVec::zero(dim_);
+    if (order == 0) {
+        for (std::size_t mi = 0; mi < numMoving_; ++mi)
+            result[movingChannels_[mi]] = cq[0][movingChannels_[mi]];
+        for (std::size_t c = 0; c < dim_; ++c)
+            if (channelConstant_[c]) result[c] = constantValue_[c];
+    } else {
+        for (std::size_t mi = 0; mi < numMoving_; ++mi)
+            result[movingChannels_[mi]] = cq[order][movingChannels_[mi]];
+        // constant channels: derivative is exactly zero — already zero.
+    }
+    return result;
 }
 
 double NurbsCurve::speed(double u) const {
@@ -485,7 +560,8 @@ double NurbsCurve::speed(double u) const {
             if (std::abs(w) >= std::numeric_limits<double>::min()) {
                 const double wp = 2.0 * (mt * (w1 - w0) + t * (w2 - w1));
                 double sumSq = 0.0;
-                for (std::size_t c = 0; c < dim_; ++c) {
+                for (std::size_t mi = 0; mi < numMoving_; ++mi) {
+                    const std::size_t c = movingChannels_[mi];
                     const double a0 = w0 * P0.unchecked(c);
                     const double a1 = w1 * P1.unchecked(c);
                     const double a2 = w2 * P2.unchecked(c);
