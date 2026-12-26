@@ -211,12 +211,34 @@ Newton–bisection hybrid exploiting the sign-straddling invariant of
 variation-1 brackets; used by both pointCurveDistance and the envelope's
 findRoots. The isolateRoots contract is certified isolation, NOT bracket
 width — width tests were updated accordingly. Remaining cost: arc-length
-quadrature (`arcLengthTo` → quadrature panels → `homogeneousDerivatives`,
-~37k inversions + 427k speed evals per 800 bench moves, driven by
-candidate evaluation in ExactEnvelope/intervalBound) — the next measured
-target; reductions need inversion-count or precision-semantics work,
-not micro-optimization (speed() already has degree-2 hot paths, LUT
-seeding converges Newton in ~1 iteration, circular arcs are closed-form). Exonerated by direct
+quadrature (`arcLengthTo` → quadrature panels → `homogeneousDerivatives`)
+— ATTACKED via evaluation cost: speed() now has a general-degree Bézier
+fast path (degrees 3-10 direct rational-quotient evaluation sharing one
+Bernstein basis row computation across channels, mathematically
+identical to the generic A2.3 path), since blend pieces are degree 5-7
+single-span Béziers and the generic machinery carries knot-structure
+generality they never use. Measured 1.78s → 1.17s CPU (~1.5x;
+cumulative 7.35s → 1.17s = 6.3x). Remaining cost is diffuse (no single
+dominant frame); further quadrature reduction needs inversion-count or
+precision-semantics work — the user requires exact certified errors
+architecturally, so adaptive-quadrature bypasses and uncontrolled
+LUT-cell interpolation were explicitly REJECTED as directions.
+
+Cross-window memoization investigated and REJECTED with measurements:
+the two production regimes segregate analysis cost and overlap.
+(1) Blended printing (blendTolerance ≠ 0, the expensive regime):
+rolling cuts are architecturally disabled (rollingPrefixCount returns
+0), every flush is rest-to-rest over disjoint geometry — zero overlap
+exists, memoization would be pure complexity. (2) ExactPath
+(blendTolerance == 0): flushRolling does reanalyze retained-tail
+geometry across flushes plus builds full+candidate plans per flush
+(measured tails of 40-60 moves per ~100-move flush), but the
+overlapping analysis is linear-piece work (constant-speed quadrature,
+trivial envelopes, no blend certification) — rolling totals measured
+only ~10% above disjoint single-flush CPU (0.52s vs 0.47s per 800
+moves), so memoization would save little for real complexity. Untested
+niche where the calculus may differ: ExactPath with native arcs/NURBS
+input (curvature-bearing pieces have expensive envelopes). Exonerated by direct
 counting, do NOT re-investigate: pulse-solving machinery
 (makePulse/minimumDistanceForPeak ~730k/360k calls per 800 moves but
 closed-form cheap, <1%), axis constraint algebra (<1%), the numerical
