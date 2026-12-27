@@ -662,6 +662,174 @@ public:
         return cornerVelocityMode_;
     }
 
+    /**
+     * Per-piece input-segment provenance span [lo, hi] (inclusive), or
+     * an empty vector when provenance was not recorded. Trimmed pieces
+     * span one segment; blend pieces span the two joined segments.
+     */
+    const std::vector<std::pair<int, int>>& pieceSegmentSpans() const noexcept {
+        return pieceSegmentSpans_;
+    }
+
+    /** Record per-piece provenance spans (called by PathBuilderAdapter). */
+    void setPieceSegmentSpans(std::vector<std::pair<int, int>> spans) {
+        pieceSegmentSpans_ = std::move(spans);
+    }
+
+    /**
+     * Extract the geometric prefix covering pieces [0, k] as a new
+     * adapter with consistently sliced sidecar state: per-piece source
+     * refs, PH sidecar data, per-piece velocity caps, provenance spans,
+     * and the junction-velocity stamps through the end of piece k.
+     *
+     * The pieces themselves are shared-immutable copies (refcounted
+     * backing), so the extraction is cheap and bit-identical to the
+     * parent path — rolling-cut candidate replans rely on that identity
+     * for boundary-state consistency with the full lookahead plan.
+     *
+     * Dwell points beyond the prefix end are dropped; dwells inside
+     * are kept at their arc length.
+     */
+    PathAdapter prefixThroughPiece(std::size_t k) const {
+        if (!path_ || k + 1 > path_->numPieces())
+            throw std::out_of_range(
+                "PathAdapter::prefixThroughPiece: piece index out of range");
+        std::vector<tether::motion::NurbsCurve> pieces(
+            path_->pieces().begin(), path_->pieces().begin() + k + 1);
+        std::vector<SourceReference> refs;
+        if (sourceRefs_.size() >= k + 1) {
+            refs.assign(sourceRefs_.begin(), sourceRefs_.begin() + k + 1);
+        }
+        std::vector<std::optional<tether::motion::PHData>> ph;
+        if (phData_.size() >= k + 1) {
+            ph.assign(phData_.begin(), phData_.begin() + k + 1);
+        }
+        PathAdapter out(tether::motion::PiecewiseNurbsPath(std::move(pieces)),
+                        std::move(refs), std::move(ph));
+        if (hasPerSegmentLimits_ && segmentMaxVelocities_.size() >= k + 1) {
+            out.setSegmentVelocityLimits(std::vector<double>(
+                segmentMaxVelocities_.begin(),
+                segmentMaxVelocities_.begin() + k + 1));
+        }
+        if (!cornerVelocities_.empty()) {
+            const std::size_t nj = std::min(cornerVelocities_.size(), k + 2);
+            out.cornerVelocities_.assign(cornerVelocities_.begin(),
+                                         cornerVelocities_.begin() + nj);
+            out.cornerVelocityMode_ = cornerVelocityMode_;
+            out.junctionDeviation_ = junctionDeviation_;
+            out.hasPerSegmentLimits_ = true;
+            out.updateSegmentVelocityFields();
+        }
+        if (pieceSegmentSpans_.size() >= k + 1) {
+            out.pieceSegmentSpans_.assign(pieceSegmentSpans_.begin(),
+                                          pieceSegmentSpans_.begin() + k + 1);
+        }
+        if (!dwellPoints_.empty()) {
+            double end = 0.0;
+            for (std::size_t i = 0; i <= k; ++i)
+                end += path_->piece(i).length();
+            std::vector<std::pair<double, double>> pts;
+            for (const auto& dp : dwellPoints_) {
+                if (dp.first <= end) pts.push_back(dp);
+            }
+            out.setDwellPoints(std::move(pts));
+        }
+        return out;
+    }
+
+    /**
+     * Extract the geometric prefix covering arc lengths [0, s] as a new
+     * adapter — the mid-piece generalization of prefixThroughPiece for
+     * rolling cuts at dynamically quiet positions inside a piece. The
+     * boundary piece is trimmed exactly (PiecewiseNurbsPath::trim), all
+     * sidecar state slices consistently, and the terminal junction stamp
+     * is reset to unconstrained so the endVelocity boundary condition
+     * alone governs the cut.
+     *
+     * @param s        Cut arc length (clamped to the path length).
+     * @param pieceEnd If non-null, receives whether s lands exactly at
+     *                 a piece end (within 1e-12 mm) — exact-end cuts
+     *                 keep the whole piece unmodified.
+     */
+    PathAdapter prefixThroughArcLength(double s, bool* pieceEnd = nullptr) const {
+        if (!path_)
+            throw std::runtime_error(
+                "PathAdapter::prefixThroughArcLength: empty adapter");
+        const double total = path_->totalLength();
+        s = std::clamp(s, 0.0, total);
+        // Locate the containing piece and decide whole-piece slicing vs
+        // exact trim.
+        double cum = 0.0;
+        std::size_t k = path_->numPieces() - 1;
+        bool exactEnd = true;
+        for (std::size_t i = 0; i < path_->numPieces(); ++i) {
+            const double len = path_->piece(i).length();
+            if (s <= cum + len + 1e-12) {
+                k = i;
+                exactEnd = (s >= cum + len - 1e-12) || i + 1 == path_->numPieces();
+                break;
+            }
+            cum += len;
+        }
+        if (pieceEnd) *pieceEnd = exactEnd;
+        if (exactEnd) {
+            return prefixThroughPiece(k);
+        }
+
+        // Partial-piece cut: trim the path exactly and slice sidecars
+        // through piece k inclusive (the trimmed piece keeps its own
+        // provenance/feed/ref — it is the same geometry, shortened).
+        auto trimmedPath = path_->trim(0.0, s);
+        const std::size_t nOut = trimmedPath.numPieces();
+        std::vector<SourceReference> refs;
+        if (sourceRefs_.size() >= nOut) {
+            refs.assign(sourceRefs_.begin(), sourceRefs_.begin() + nOut);
+        }
+        std::vector<std::optional<tether::motion::PHData>> ph;
+        if (phData_.size() >= nOut) {
+            ph.assign(phData_.begin(), phData_.begin() + nOut);
+        }
+        PathAdapter out(std::move(trimmedPath), std::move(refs), std::move(ph));
+        if (hasPerSegmentLimits_ && segmentMaxVelocities_.size() >= nOut) {
+            out.setSegmentVelocityLimits(std::vector<double>(
+                segmentMaxVelocities_.begin(),
+                segmentMaxVelocities_.begin() + nOut));
+        }
+        if (!cornerVelocities_.empty()) {
+            // Interior junctions keep the parent's stamps; the terminal
+            // junction (path end = the cut) is reset to unconstrained so
+            // only the endVelocity boundary condition applies there.
+            const std::size_t nj = nOut + 1;
+            out.cornerVelocities_.assign(
+                cornerVelocities_.begin(),
+                cornerVelocities_.begin() +
+                    std::min(cornerVelocities_.size(), nj));
+            while (out.cornerVelocities_.size() < nj) {
+                out.cornerVelocities_.push_back(
+                    std::numeric_limits<double>::infinity());
+            }
+            out.cornerVelocities_.back() =
+                std::numeric_limits<double>::infinity();
+            out.cornerVelocityMode_ = cornerVelocityMode_;
+            out.junctionDeviation_ = junctionDeviation_;
+            out.hasPerSegmentLimits_ = true;
+            out.updateSegmentVelocityFields();
+        }
+        if (pieceSegmentSpans_.size() >= nOut) {
+            out.pieceSegmentSpans_.assign(pieceSegmentSpans_.begin(),
+                                          pieceSegmentSpans_.begin() + nOut);
+        }
+        if (!dwellPoints_.empty()) {
+            std::vector<std::pair<double, double>> pts;
+            for (const auto& dp : dwellPoints_) {
+                if (dp.first <= s) pts.push_back(dp);
+            }
+            out.setDwellPoints(pts);
+        }
+        return out;
+    }
+
+
     // ========================================================================
     // Dwell Points (G4 dwell commands)
     // ========================================================================
@@ -819,6 +987,15 @@ private:
 
     /**Dwell points: (arcLength, duration) pairs from G4 commands. */
     std::vector<std::pair<double, double>> dwellPoints_;
+
+    /**
+     * Per-piece provenance: the inclusive [lo, hi] range of input
+     * segment indices whose geometry the piece covers. Trimmed original
+     * pieces span exactly one segment; blend pieces span the two
+     * segments they join. Empty when provenance was not recorded
+     * (legacy constructions) — callers must treat that as unknown.
+     */
+    std::vector<std::pair<int, int>> pieceSegmentSpans_;
 
     /**True if per-segment velocity limits have been set. */
     bool hasPerSegmentLimits_ = false;
@@ -978,6 +1155,10 @@ public:
         std::vector<tether::motion::NurbsCurve> curves;
         std::vector<SourceReference> sourceRefs;
         std::vector<double> curveFeeds;
+        // Input-segment index (position in `segments`) that produced each
+        // curve — rolling-cut provenance needs move-granular indices, and
+        // dropped/unconvertible segments must not shift the mapping.
+        std::vector<int> curveSegIdx;
         std::vector<std::pair<int, double>> dwells;
         try {
             for (size_t i = 0; i < segments.size(); ++i) {
@@ -987,6 +1168,7 @@ public:
                     curves.push_back(std::move(*curve));
                     sourceRefs.push_back(seg.sourceRef);
                     curveFeeds.push_back(seg.feedrate);
+                    curveSegIdx.push_back(static_cast<int>(i));
                 } else if (seg.type ==
                            MotionPlanner::MotionSegmentType::Dwell) {
                     // No geometry, but keep the dwell: the planner must
@@ -1059,6 +1241,7 @@ public:
             std::vector<tether::motion::NurbsCurve> splitCurves;
             std::vector<SourceReference> splitRefs;
             std::vector<double> splitFeeds;
+            std::vector<int> splitSegIdx;
             // For each pre-split curve: the post-split index of the junction
             // AFTER it (= first sub-piece index of the next curve).
             std::vector<int> endJunction(curves.size() + 1, 0);
@@ -1068,6 +1251,7 @@ public:
                     splitCurves.push_back(std::move(piece));
                     splitRefs.push_back(sourceRefs[i]);
                     splitFeeds.push_back(curveFeeds[i]);
+                    splitSegIdx.push_back(curveSegIdx[i]);
                 }
                 endJunction[i + 1] =
                     static_cast<int>(splitCurves.size());
@@ -1083,6 +1267,7 @@ public:
                 curves = std::move(splitCurves);
                 sourceRefs = std::move(splitRefs);
                 curveFeeds = std::move(splitFeeds);
+                curveSegIdx = std::move(splitSegIdx);
             }
         }
 
@@ -1094,6 +1279,8 @@ public:
             PathAdapter<Dim, T> adapter(std::move(path),
                                         std::move(sourceRefs));
             adapter.setSegmentVelocityLimits(curveFeeds);
+            adapter.setPieceSegmentSpans(
+                {{curveSegIdx.front(), curveSegIdx.front()}});
             if (!dwells.empty()) {
                 std::vector<std::pair<double, double>> pts;
                 const double L = static_cast<double>(adapter.totalLength());
@@ -1133,6 +1320,12 @@ public:
         // dwell points at their junction arc length.
         std::vector<SourceReference> blendedRefs;
         std::vector<double> blendedFeeds;
+        std::vector<std::pair<int, int>> blendedSpans;
+        const auto segIdxOf = [&](size_t curveIdx) -> int {
+            return curveIdx < curveSegIdx.size()
+                       ? curveSegIdx[curveIdx]
+                       : -1;
+        };
         std::vector<size_t> junctionPieceIdx(
             curves.size(), std::numeric_limits<size_t>::max());
         const auto feedOf = [&](size_t i) {
@@ -1148,6 +1341,8 @@ public:
                 blendedRefs.push_back(SourceReference::synthetic("trimmed"));
             }
             blendedFeeds.push_back(feedOf(entry.cornerIndex));
+            blendedSpans.emplace_back(segIdxOf(entry.cornerIndex),
+                                      segIdxOf(entry.cornerIndex));
             // The piece that follows is where the junction sits.
             junctionPieceIdx[entry.cornerIndex] = blendedRefs.size();
             // If the corner was blended, the blend curve gets a
@@ -1163,6 +1358,8 @@ public:
                 }
                 blendedRefs.push_back(
                     SourceReference::multiple(refs));
+                blendedSpans.emplace_back(segIdxOf(entry.cornerIndex),
+                                          segIdxOf(entry.cornerIndex + 1));
                 // Blend limit: the tighter of the two neighbors (a
                 // non-positive feed means "uncapped" here).
                 const double fL = feedOf(entry.cornerIndex);
@@ -1182,6 +1379,8 @@ public:
             }
             if (lastIdx < curves.size()) {
                 blendedFeeds.push_back(feedOf(lastIdx));
+                blendedSpans.emplace_back(segIdxOf(lastIdx),
+                                          segIdxOf(lastIdx));
             }
         }
 
@@ -1190,6 +1389,9 @@ public:
         while (blendedRefs.size() < blended.pieces.size()) {
             blendedRefs.push_back(
                 SourceReference::synthetic("blend"));
+        }
+        while (blendedSpans.size() < blended.pieces.size()) {
+            blendedSpans.emplace_back(-1, -1);
         }
         while (blendedFeeds.size() < blended.pieces.size()) {
             blendedFeeds.push_back(0.0);  // uncapped
@@ -1207,6 +1409,7 @@ public:
                                     std::move(blendedRefs),
                                     std::move(blended.phData));
         adapter.setSegmentVelocityLimits(blendedFeeds);
+        adapter.setPieceSegmentSpans(std::move(blendedSpans));
 
         // Resolve each recorded dwell to the arc length of its
         // junction: corner -1 sits at s=0, a corner past the last

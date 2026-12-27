@@ -48,6 +48,8 @@
 
 #include <array>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <cstddef>
 #include <stdexcept>
@@ -472,64 +474,210 @@ public:
     {
         if (pending_.empty())
             return 0;
-        const size_t prefix = rollingPrefixCount();
-        if (prefix == 0 || prefix >= pending_.size())
+        if (pending_.size() < 2)
             return flush();
 
+        // Tail-retention heuristic in arc length: the cut must leave
+        // enough geometry behind it that the retained tail alone can
+        // brake the boundary velocity to rest — this is what makes the
+        // cut safe even if no further input ever arrives. The exact
+        // safety proof does not rely on the estimate's accuracy: the
+        // boundary velocity is sampled from a plan that reaches rest
+        // inside the retained tail.
+        const double feedMmS =
+            std::max(1e-9, feedMmPerMin_ * cfg_.speedOverride / 60.0);
+        double vMax = feedMmS;
+        if (limits_.path.maxPathVelocity > T(0) &&
+            std::isfinite(static_cast<double>(limits_.path.maxPathVelocity)))
+            vMax = std::min(
+                vMax, static_cast<double>(limits_.path.maxPathVelocity));
+        double aMax = std::numeric_limits<double>::infinity();
+        const auto tightenPositive = [&aMax](double value) {
+            if (value > 0.0 && std::isfinite(value))
+                aMax = std::min(aMax, value);
+        };
+        tightenPositive(
+            static_cast<double>(limits_.path.maxPathAcceleration));
+        tightenPositive(
+            static_cast<double>(limits_.maxSubspaceAcceleration));
+        for (size_t axis = 0; axis < Dim; ++axis) {
+            tightenPositive(
+                static_cast<double>(limits_.axis.maxAcceleration[axis]));
+        }
+        if (!(vMax > 0.0) || !(aMax > 0.0) || !std::isfinite(aMax))
+            return flush();
+
+        // Degenerate-input guards: zero-length moves produce no curve
+        // and silently shift the provenance index alignment, and
+        // partially consumed arc/NURBS moves cannot be re-chained from
+        // the cut position (the tail would re-chain them as straight
+        // lines). Both are rare degenerate configurations for rolling
+        // streaming — fall back to rest-to-rest rather than risk
+        // geometric corruption.
+        for (const auto& pm : pending_) {
+            if (pm.isArc || pm.isNurbs)
+                return flush();
+            if (pm.lengthMm <= 1e-12)
+                return flush();
+        }
+
         // Profile all currently known motion to rest. The retained tail
-        // makes this boundary velocity safe by construction: if no further
-        // input ever arrives, the tail itself is sufficient braking room.
+        // makes this boundary velocity safe by construction.
         auto fullPlan = buildPlan(pending_.size(),
                                   static_cast<T>(rollingStartVelocity_),
                                   T(0));
-        if (!fullPlan.profile() ||
-            fullPlan.numSegments() != pending_.size()) {
+        if (!fullPlan.profile())
             return flush();
+
+        const auto& adapter = fullPlan.path();
+        if (!adapter.hasInner())
+            return flush();
+        const auto& pieces = adapter.inner().pieces();
+        const auto& spans = adapter.pieceSegmentSpans();
+        if (pieces.empty() || spans.size() != pieces.size())
+            return flush();
+        // Provenance sanity: spans must be nonnegative, nondecreasing,
+        // and cover the input-move range — otherwise input-move
+        // bookkeeping cannot be trusted (e.g. silently dropped
+        // zero-length segments) and rolling must degenerate.
+        for (size_t i = 0; i < spans.size(); ++i) {
+            if (spans[i].first < 0 || spans[i].second < spans[i].first)
+                return flush();
+            if (i > 0 && spans[i].first < spans[i - 1].first)
+                return flush();
         }
-        double cutArcLength = 0.0;
-        const auto& pieces = fullPlan.path().inner().pieces();
-        if (pieces.size() != pending_.size())
+
+        // Collect candidate cut positions. Bookkeeping primitive:
+        // lastCoveringPiece[j] = index of the last piece whose span
+        // covers input move j — move j is fully consumed exactly when
+        // that piece is fully emitted. A cut position is admissible
+        // only if the first not-fully-emitted piece is single-span:
+        // those pieces reconstruct exactly from chained input segments,
+        // while blend pieces are synthesized geometry that a partially
+        // consumed input stream cannot reproduce.
+        const size_t numMoves = pending_.size();
+        std::vector<int> lastCoveringPiece(numMoves, -1);
+        for (size_t i = 0; i < spans.size(); ++i) {
+            for (int j = spans[i].first;
+                 j <= spans[i].second && j < static_cast<int>(numMoves);
+                 ++j) {
+                lastCoveringPiece[j] = static_cast<int>(i);
+            }
+        }
+        struct CutCandidate {
+            double s;          // arc length of the cut
+            int consumedMoves; // leading input moves fully consumed
+        };
+        std::vector<CutCandidate> candidates;
+        const auto consumedCount = [&](int fullyEmittedThrough) -> int {
+            // Moves 0..n-1 fully consumed: largest n with
+            // lastCoveringPiece[n-1] <= fullyEmittedThrough.
+            int n = 0;
+            while (n < static_cast<int>(numMoves) &&
+                   lastCoveringPiece[n] >= 0 &&
+                   lastCoveringPiece[n] <= fullyEmittedThrough) {
+                ++n;
+            }
+            return n;
+        };
+        {
+            double cum = 0.0;
+            const size_t np = pieces.size();
+            for (size_t i = 0; i + 1 < np; ++i) {
+                const double len = pieces[i].length();
+                const double sEnd = cum + len;
+                const bool singleSpan =
+                    spans[i].second == spans[i].first;
+                // Interior (midpoint) candidate of single-span pieces:
+                // steady-state velocity extrema live mid-piece in dense
+                // cornering — piece ends are accelerating regions there.
+                // The first not-fully-emitted piece is piece i itself
+                // (single-span), so reconstruction is always safe.
+                if (singleSpan && len > 1e-9) {
+                    candidates.push_back(
+                        {cum + 0.5 * len,
+                         consumedCount(static_cast<int>(i) - 1)});
+                }
+                // Exact-end candidate: admissible when the successor
+                // piece is single-span (end of a blend in blended mode,
+                // any piece end in ExactPath) — then the first
+                // not-fully-emitted piece reconstructs exactly.
+                const bool successorSingleSpan =
+                    spans[i + 1].second == spans[i + 1].first;
+                if (successorSingleSpan) {
+                    candidates.push_back(
+                        {sEnd, consumedCount(static_cast<int>(i))});
+                }
+                cum = sEnd;
+            }
+        }
+        if (candidates.empty())
             return flush();
-        for (size_t i = 0; i < prefix; ++i)
-            cutArcLength += pieces[i].length();
-        // Scalar velocity alone is not a complete dynamical boundary
-        // state. Independently replanning the tail from velocity but with
-        // zero boundary acceleration/jerk would turn an accelerating or
-        // braking cut into a jerk impulse. Choose the closest retained
-        // boundary whose full lookahead trajectory is dynamically quiet
-        // (cruise-like: nonzero velocity, zero acceleration/jerk), then
-        // verify the actually emitted prefix plan satisfies the same
-        // contract. If no such boundary exists, fall back to a final
-        // rest-to-rest flush rather than manufacturing a discontinuity.
+
+        const double totalLen = adapter.inner().totalLength();
         const auto& profile = *fullPlan.profile();
-        double cumulative = 0.0;
-        std::vector<double> pieceEnd(prefix + 1, 0.0);
-        for (size_t i = 0; i < prefix; ++i) {
-            cumulative += pieces[i].length();
-            pieceEnd[i + 1] = cumulative;
-        }
 
         constexpr double kVelocityEpsilon = 1e-7;
         constexpr double kAccelEpsilon = 1e-6;
         constexpr double kJerkEpsilon = 1e-5;
         const double previousStartVelocity = rollingStartVelocity_;
-        size_t chosenPrefix = 0;
+        const CutCandidate* chosen = nullptr;
         double chosenBoundaryVelocity = 0.0;
         std::optional<Plan> chosenPlan;
 
-        for (size_t candidate = prefix; candidate >= 1; --candidate) {
-            const double s = pieceEnd[candidate];
+        // Scan longest-prefix-first: the first cut that verifies is the
+        // most lookahead committed per flush.
+        int dbgReplans = 0, dbgQuietFail = 0, dbgVerifyFail = 0;
+        int dbgConsFail = 0, dbgTailFail = 0;
+        for (auto it = candidates.rbegin(); it != candidates.rend(); ++it) {
+            const double s = it->s;
+            if (it->consumedMoves < 1 ||
+                it->consumedMoves > static_cast<int>(pending_.size())) {
+                ++dbgConsFail;
+                continue;
+            }
+            // Braking-room requirement scaled by the ACTUAL boundary
+            // velocity at this candidate, not worst-case feed: the full
+            // plan's suffix is itself a demonstrated feasible braking
+            // trajectory from this state to rest over exactly the
+            // retained geometry, so the margin only needs to cover the
+            // jerk ramp-up from the quiet (a=0, j=0) boundary state into
+            // braking — not a worst-case stop from feed speed. Cutting
+            // at cruise still demands real room (v²/a grows fast); cuts
+            // at cornering speeds need little.
+            const double vB = profile.velocityAt(s);
+            const double tailNeed =
+                vB * vB / aMax + 0.25 * vB;
+            if (totalLen - s < tailNeed) {
+                ++dbgTailFail;
+                continue;
+            }
             const double boundaryVelocity = profile.velocityAt(s);
             if (!std::isfinite(boundaryVelocity) ||
                 boundaryVelocity < 1e-9)
                 continue;
             if (std::abs(profile.accelerationAt(s)) > kAccelEpsilon ||
                 (profile.hasJerk() &&
-                 std::abs(profile.jerkAt(s)) > kJerkEpsilon))
+                 std::abs(profile.jerkAt(s)) > kJerkEpsilon)) {
+                ++dbgQuietFail;
                 continue;
+            }
+            ++dbgReplans;
 
-            auto candidatePlan = buildPlan(
-                candidate, static_cast<T>(previousStartVelocity),
+            // Velocity-only replan of the geometric prefix: the pieces
+            // are bit-identical to the full plan's (shared immutable
+            // backing), so the quietness sampled at the cut actually
+            // describes the candidate's boundary region — the end-state
+            // verification below is meaningful rather than hopeful.
+            auto prefixAdapter = adapter.prefixThroughArcLength(s);
+            MotionPlanner::MotionPlanBuilder<Dim, T> builder(
+                limits_, cfg_.plan, cfg_.profiler);
+            builder.setAxisSpaceDim(cfg_.machineDim);
+            const T defaultFeedMmS = static_cast<T>(
+                feedMmPerMin_ * cfg_.speedOverride / 60.0);
+            auto candidatePlan = builder.buildFromAdapter(
+                std::move(prefixAdapter), defaultFeedMmS,
+                static_cast<T>(previousStartVelocity),
                 static_cast<T>(boundaryVelocity));
             const double duration =
                 static_cast<double>(candidatePlan.totalDuration());
@@ -542,26 +690,72 @@ public:
                         std::max(kVelocityEpsilon,
                                  1e-7 * std::abs(boundaryVelocity)) ||
                 std::abs(endState.pathAcceleration) > kAccelEpsilon ||
-                (fullPlan.profile()->hasJerk() &&
-                 std::abs(endState.pathJerk) > kJerkEpsilon))
+                (profile.hasJerk() &&
+                 std::abs(endState.pathJerk) > kJerkEpsilon)) {
+                ++dbgVerifyFail;
                 continue;
+            }
 
-            chosenPrefix = candidate;
+            chosen = &*it;
             chosenBoundaryVelocity = boundaryVelocity;
             chosenPlan = std::move(candidatePlan);
             break;
         }
 
-        if (!chosenPlan)
+        if (std::getenv("TETHER_ROLLING_DEBUG")) {
+            fprintf(stderr,
+                    "flushRolling: candidates=%zu replans=%d quietfail=%d "
+                    "verifyfail=%d chosen=%s\n",
+                    candidates.size(), dbgReplans, dbgQuietFail,
+                    dbgVerifyFail, chosen ? "yes" : "NO");
+            fprintf(stderr,
+                    "  consfail=%d tailfail=%d totalLen=%.1f "
+                    "maxcons=%d\n",
+                    dbgConsFail, dbgTailFail, totalLen,
+                    candidates.empty() ? -1 : [&]{
+                        int m = 0;
+                        for (const auto& c : candidates)
+                            m = std::max(m, c.consumedMoves);
+                        return m;
+                    }());
+        }
+
+        if (!chosenPlan || !chosen)
             return flush();
 
-        const size_t emitted = emitWindow(chosenPrefix,
-                                          std::move(*chosenPlan));
-        if (emitted == chosenPrefix)
-            rollingStartVelocity_ = chosenBoundaryVelocity;
-        else
-            rollingStartVelocity_ = 0.0;
-        return emitted;
+        // Emit: sink + timeline, then the move bookkeeping. The cut
+        // position — not a move endpoint — becomes the new chain start,
+        // so the retained tail re-chains the partially consumed move
+        // from exactly the cut point onward.
+        const size_t consumed = static_cast<size_t>(chosen->consumedMoves);
+        const double cutS = chosen->s;
+        const T duration = chosenPlan->totalDuration();
+        Vec cutPos{};
+        {
+            const auto posVec =
+                adapter.inner().evaluatePosition(cutS);
+            // Pieces live in the machine-dimensional embedded space;
+            // axes beyond it are stationary machine absences and keep
+            // their zero-initialized executor value.
+            const size_t curveDim = adapter.inner().dim();
+            for (size_t axis = 0; axis < Dim && axis < curveDim; ++axis)
+                cutPos[axis] = static_cast<T>(posVec[axis]);
+        }
+        if (duration > T(0)) {
+            sink_.onPlan(std::move(*chosenPlan), timeSec_);
+            timeSec_ += static_cast<double>(duration);
+        }
+        pending_.erase(pending_.begin(),
+                       pending_.begin() +
+                           std::min(consumed, pending_.size()));
+        planPos_ = cutPos;
+        if (pending_.empty())
+            chainPos_ = planPos_;
+        pendingPathLengthMm_ = 0.0;
+        for (const auto& pm : pending_)
+            pendingPathLengthMm_ += pm.lengthMm;
+        rollingStartVelocity_ = chosenBoundaryVelocity;
+        return consumed;
     }
 
     /**

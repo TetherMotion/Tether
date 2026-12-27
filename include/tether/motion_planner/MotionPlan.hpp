@@ -907,20 +907,54 @@ public:
             break;
         }
 
+        std::vector<SourceReference> refs;
+        for (size_t i = 0; i < segments.size(); ++i) {
+            refs.push_back(segments.at(i).sourceRef);
+        }
+        return buildFromAdapter(std::move(pathResult.path), feedRate,
+                                startVelocity, endVelocity,
+                                std::move(refs));
+    }
+
+    /**
+     * @brief Build a motion plan from an already-adapted path.
+     *
+     * Velocity-planning half of build(): profiles the given path with
+     * the configured profiler and assembles the plan (including the
+     * analytical-sampler path-pointer fix and the optional ReNURBS
+     * profile), but performs NO geometry construction — no segment
+     * conversion, no blending, no corner stamping. The caller owns all
+     * geometric decisions.
+     *
+     * Rolling-cut candidate replans use this to re-profile a sliced
+     * prefix of the full lookahead path: the pieces are bit-identical
+     * to the full plan's, which is what makes the boundary-state
+     * verification at the cut meaningful.
+     *
+     * @param path          Adapted path (stamps already applied)
+     * @param feedRate      Path-level default feed rate (mm/s)
+     * @param startVelocity Boundary velocity at path start (mm/s)
+     * @param endVelocity   Boundary velocity at path end (mm/s)
+     * @param segmentRefs   Optional source refs for the plan metadata
+     * @return Complete motion plan
+     */
+    Plan buildFromAdapter(PathAdapter<Dim, T> path, T feedRate,
+                          T startVelocity = T(0), T endVelocity = T(0),
+                          std::vector<SourceReference> segmentRefs = {}) {
         // Compute velocity profile using the selected profiler.
         std::unique_ptr<VelocityProfile> profile;
         if (customProfiler_) {
             profile = customProfiler_->computeProfile(
-                pathResult.path, feedRate, startVelocity, endVelocity);
+                path, feedRate, startVelocity, endVelocity);
         } else {
             auto profiler = createProfiler(profilerType_);
             profile = profiler->computeProfile(
-                pathResult.path, feedRate, startVelocity, endVelocity);
+                path, feedRate, startVelocity, endVelocity);
         }
 
         // Create motion plan with the adapted path and kinematic limits.
         auto profilePtr = std::shared_ptr<VelocityProfile>(std::move(profile));
-        Plan plan = Plan(std::move(pathResult.path), std::move(profilePtr),
+        Plan plan = Plan(std::move(path), std::move(profilePtr),
                          limits_, config_);
 
         // Fix: The AnalyticalJerkLimitedTOPPRA profiler's SSR stores a raw pointer to
@@ -952,14 +986,10 @@ public:
         }
 
         // Set source reference to cover all input segments
-        if (!segments.empty()) {
-            std::vector<SourceReference> refs;
-            for (size_t i = 0; i < segments.size(); ++i) {
-                refs.push_back(segments.at(i).sourceRef);
-            }
-            plan.setSourceRef(SourceReference::multiple(refs));
+        if (!segmentRefs.empty()) {
+            plan.setSourceRef(SourceReference::multiple(segmentRefs));
         }
-        
+
         return plan;
     }
 
