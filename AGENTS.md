@@ -224,7 +224,11 @@ precision-semantics work — the user requires exact certified errors
 architecturally, so adaptive-quadrature bypasses and uncontrolled
 LUT-cell interpolation were explicitly REJECTED as directions.
 
-Cross-window memoization investigated and REJECTED with measurements:
+Cross-window memoization investigated and REJECTED with measurements
+(NOTE: written before rolling-blended cuts existed — the blended regime
+now DOES have rolling overlap, so the premise of (1) below no longer
+holds; whether memoization pays in the blended-rolling regime is an
+open measurement question):
 the two production regimes segregate analysis cost and overlap.
 (1) Blended printing (blendTolerance ≠ 0, the expensive regime):
 rolling cuts are architecturally disabled (rollingPrefixCount returns
@@ -246,6 +250,51 @@ forward integration pass (literally zero steps in planar workloads —
 the analytical piece solver handles everything), NurbsCurve copies
 (real but small — copies are now cheap shared-backing refcount bumps
 anyway).
+
+**Emission spin pathology (streaming-critical, FIXED)**: streaming-flush
+workloads were 15.6x more expensive per piece than identical batch
+geometry — NOT window-size or geometry related (both exonerated by
+sweep/counting). Per-solve attribution (TETHER_DEBUG_TOPRA_TIMING +
+counts) isolated it: single pathological windows where the greedy
+hot-state snap-space emitter enters a cap-rejection Zeno — truncated
+pulses emit positive but denormal durations, so the used<=0 stall
+counter never fires and the cold-state noProg cruise fallback is
+structurally inapplicable (hot a,j). The piece spins to the
+4096-iteration guard at ~10ms/iteration (urgent-scan brake-arc solves)
+then fails anyway — one 35-micron dust piece cost 43s of a 46s bench.
+Dust pieces arise when several envelope candidates for one physical
+corner land microns apart (merge tolerance 1e-9). FIX: cumulative-
+progress bail — 40 consecutive iterations advancing <1nm total abandons
+the piece to the fallback cascade, which is exactness-neutral because
+all emitted arcs are pointwise envelope-certified regardless of which
+solve produced them (the bail only accelerates the failure the guard
+would have produced). Result: streaming/batch eval ratio 15.6x -> 1.74x
+(≈ the 1.46x window-count floor), streaming wall 48.5s -> 3.6s, and
+production streaming printing is now cost-viable. OPEN: most windows
+still fail the time-optimal exact emission even in batch mode
+(solved=1 in only ~20% of windows) and pay the fallback cascade —
+improving exact-emission success rate is the next big lever for BOTH
+modes. Also open: dust-piece prevention at the splitting level
+(absorbing near-coincident candidates into interior caps rather than
+splitting at both — caps are certified exactly mid-piece, so this is
+exactness-preserving in principle).
+
+**Rolling cuts for blended mode (implemented)**: flushRolling now
+operates in piece space. PathBuilderAdapter records piece-to-input-
+segment provenance through blending; PathAdapter::prefixThroughPiece/
+prefixThroughArcLength produce bit-identical sub-adapters via
+PiecewiseNurbsPath::trim; MotionPlanBuilder::buildFromAdapter re-
+profiles an existing adapter without geometry reconstruction (candidate
+prefix pieces bit-identical to the full plan's — required for boundary-
+state verification at the cut). Scan candidates: piece-boundary and
+mid-piece quiet points in NON-BLEND pieces only (blend pieces are
+atomic — wholly prefix or wholly tail); mid-piece cuts refused for
+arcs/NURBS (position alone cannot reconstruct geometry) and zero-length
+degenerates; tail-retention heuristic scales with actual candidate
+boundary velocity. Verified: zero continuity failures, exact final
+extrusion, rolling boundaries in dense blended streaming. Cost depends
+on the emission spin fix above — without it streaming is not viable in
+any mode.
 
 Production pipeline: `GCode::PlanningSegmentBuilder::fromText` →
 `piecewiseNurbsFromSegments` → `PathAdapter` (segment feed limits +
