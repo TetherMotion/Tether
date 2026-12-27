@@ -8,6 +8,7 @@
 #include "tether/motion_planner/geometry/Bernstein.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <stdexcept>
 
@@ -78,6 +79,22 @@ void isolateRecursive(const std::vector<double>& coeffs, double lo, double hi,
 double evaluate(const std::vector<double>& coeffs, double t) {
     // De Casteljau: repeated linear interpolation of the coefficients.
     if (coeffs.empty()) return 0.0;
+    // Root polish evaluates high-degree envelope polynomials at extreme
+    // frequency. Keep the scratch triangle row on the stack for production
+    // degrees; the update order (and therefore every rounded result) is
+    // identical to the vector implementation below.
+    constexpr std::size_t kStackCoeffs = 257;
+    if (coeffs.size() <= kStackCoeffs) {
+        std::array<double, kStackCoeffs> d{};
+        std::copy(coeffs.begin(), coeffs.end(), d.begin());
+        const std::size_t n = coeffs.size() - 1;
+        for (std::size_t r = 1; r <= n; ++r) {
+            for (std::size_t i = 0; i + r <= n; ++i) {
+                d[i] = (1.0 - t) * d[i] + t * d[i + 1];
+            }
+        }
+        return d[0];
+    }
     std::vector<double> d(coeffs);
     const std::size_t n = d.size() - 1;
     for (std::size_t r = 1; r <= n; ++r) {
@@ -129,6 +146,24 @@ std::vector<double> multiply(const std::vector<double>& a,
     if (a.empty() || b.empty()) return {};
     const int m = static_cast<int>(a.size()) - 1;
     const int n = static_cast<int>(b.size()) - 1;
+    // Exactly-zero operands occur systematically for embedded stationary
+    // axes. Their convolution is exactly zero; constructing the shaped zero
+    // directly avoids a quadratic pass (and all binomial setup) without
+    // changing any nonzero arithmetic.
+    const bool zeroA = std::all_of(a.begin(), a.end(),
+                                   [](double c) { return c == 0.0; });
+    const bool zeroB = zeroA ? false : std::all_of(b.begin(), b.end(),
+                                   [](double c) { return c == 0.0; });
+    if (zeroA || zeroB) return std::vector<double>(m + n + 1, 0.0);
+    // The coefficient rows are reused by every output coefficient. Evaluating
+    // binom() independently inside the convolution makes each product
+    // quartic in the polynomial degree; tabulating the exact same recurrence
+    // once keeps the arithmetic (and therefore the rounding) unchanged while
+    // reducing the setup cost to quadratic.
+    std::vector<double> binomA(m + 1), binomB(n + 1), binomAB(m + n + 1);
+    for (int i = 0; i <= m; ++i) binomA[i] = binom(m, i);
+    for (int j = 0; j <= n; ++j) binomB[j] = binom(n, j);
+    for (int k = 0; k <= m + n; ++k) binomAB[k] = binom(m + n, k);
     std::vector<double> out(m + n + 1, 0.0);
     for (int k = 0; k <= m + n; ++k) {
         double sum = 0.0;
@@ -137,7 +172,7 @@ std::vector<double> multiply(const std::vector<double>& a,
         for (int i = iLo; i <= iHi; ++i) {
             const int j = k - i;
             // eq. (G.7): C(m,i)·C(n,j)/C(m+n,k)
-            sum += binom(m, i) * binom(n, j) / binom(m + n, k) * a[i] * b[j];
+            sum += binomA[i] * binomB[j] / binomAB[k] * a[i] * b[j];
         }
         out[k] = sum;
     }
@@ -173,6 +208,42 @@ std::vector<double> bernsteinToPower(const std::vector<double>& coeffs) {
     return out;
 }
 
+namespace {
+
+// Value and derivative of one Bernstein polynomial from a single De
+// Casteljau triangle. The value recurrence is identical to evaluate();
+// the derivative uses the standard penultimate-row relation
+// B'(t) = n·(b_1^{n-1} − b_0^{n-1}). Root polishing is safeguarded by
+// bisection, so the derivative only chooses the Newton step — the sign and
+// bracket decisions still come from the unchanged value recurrence.
+std::pair<double, double> evaluateWithDerivative(
+    const std::vector<double>& coeffs, const std::vector<double>& derivCoeffs,
+    double t) {
+    if (coeffs.empty()) return {0.0, 0.0};
+    const std::size_t n = coeffs.size() - 1;
+    if (n == 0) return {coeffs[0], 0.0};
+    if (n == 1) return {evaluate(coeffs, t), coeffs[1] - coeffs[0]};
+    constexpr std::size_t kStackCoeffs = 257;
+    if (coeffs.size() > kStackCoeffs) {
+        return {evaluate(coeffs, t), evaluate(derivCoeffs, t)};
+    }
+    std::array<double, kStackCoeffs> d{};
+    std::copy(coeffs.begin(), coeffs.end(), d.begin());
+    double pen0 = 0.0, pen1 = 0.0;
+    for (std::size_t r = 1; r <= n; ++r) {
+        for (std::size_t i = 0; i + r <= n; ++i) {
+            d[i] = (1.0 - t) * d[i] + t * d[i + 1];
+        }
+        if (r + 1 == n) {
+            pen0 = d[0];
+            pen1 = d[1];
+        }
+    }
+    return {d[0], static_cast<double>(n) * (pen1 - pen0)};
+}
+
+} // namespace
+
 double polishRoot(const std::vector<double>& coeffs,
                 const std::vector<double>& derivativeCoeffs,
                 double lo, double hi) {
@@ -187,7 +258,8 @@ double polishRoot(const std::vector<double>& coeffs,
     const bool haveSignChange = (fLo < 0.0) != (fHi < 0.0);
 
     for (int i = 0; i < 60; ++i) {
-        const double fv = evaluate(coeffs, t);
+        const auto [fv, dfv] = evaluateWithDerivative(
+            coeffs, derivativeCoeffs, t);
         if (fv == 0.0) return t;
         if (haveSignChange) {
             if ((fv < 0.0) == (fBrLo < 0.0)) {
@@ -197,7 +269,6 @@ double polishRoot(const std::vector<double>& coeffs,
                 brHi = t;
             }
         }
-        const double dfv = evaluate(derivativeCoeffs, t);
         double tn = t;
         if (dfv != 0.0) tn = t - fv / dfv;
         const double guardLo = haveSignChange ? brLo : lo;
