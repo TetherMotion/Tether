@@ -593,7 +593,15 @@ public:
                 // cornering — piece ends are accelerating regions there.
                 // The first not-fully-emitted piece is piece i itself
                 // (single-span), so reconstruction is always safe.
-                if (singleSpan && len > 1e-9) {
+                // Curvature-safety: the cut piece must be linear
+                // (degree 1). Trimmed or whole high-degree pieces at
+                // the prefix end empirically break emission — the
+                // marginal end state in a high-curvature region sends
+                // the solver into fallback cascades whose globally
+                // conservative profiles creep at corner speed. Linear
+                // pieces trim exactly and their zero-curvature end
+                // state is trivially feasible.
+                if (singleSpan && len > 1e-9 && pieces[i].degree() == 1) {
                     candidates.push_back(
                         {cum + 0.5 * len,
                          consumedCount(static_cast<int>(i) - 1)});
@@ -604,7 +612,11 @@ public:
                 // not-fully-emitted piece reconstructs exactly.
                 const bool successorSingleSpan =
                     spans[i + 1].second == spans[i + 1].first;
-                if (successorSingleSpan) {
+                // The exact-end cut makes piece i the LAST piece of the
+                // prefix — same linearity requirement as the mid-piece
+                // case (a blend piece at the prefix end is the canonical
+                // degenerate configuration).
+                if (successorSingleSpan && pieces[i].degree() == 1) {
                     candidates.push_back(
                         {sEnd, consumedCount(static_cast<int>(i))});
                 }
@@ -628,7 +640,7 @@ public:
         // Scan longest-prefix-first: the first cut that verifies is the
         // most lookahead committed per flush.
         int dbgReplans = 0, dbgQuietFail = 0, dbgVerifyFail = 0;
-        int dbgConsFail = 0, dbgTailFail = 0;
+        int dbgConsFail = 0, dbgTailFail = 0, dbgQualityFail = 0;
         for (auto it = candidates.rbegin(); it != candidates.rend(); ++it) {
             const double s = it->s;
             if (it->consumedMoves < 1 ||
@@ -646,8 +658,22 @@ public:
             // at cruise still demands real room (v²/a grows fast); cuts
             // at cornering speeds need little.
             const double vB = profile.velocityAt(s);
+            // Braking-rate estimate for the tail requirement: the
+            // scalar braking rate along the path is the PATH
+            // acceleration limit, not the minimum over all axes —
+            // stationary axes (Z on planar moves, inactive extruders)
+            // contribute nothing to horizontal braking and their tiny
+            // limits would inflate the requirement by an order of
+            // magnitude, rejecting every cruise-speed cut. Per-axis
+            // feasibility of the actual braking trajectory is enforced
+            // by the solver itself; this is only the operational
+            // tail-size heuristic.
+            double brakeA = aMax;
+            if (static_cast<double>(limits_.path.maxPathAcceleration) > 0.0 &&
+                std::isfinite(static_cast<double>(limits_.path.maxPathAcceleration)))
+                brakeA = static_cast<double>(limits_.path.maxPathAcceleration);
             const double tailNeed =
-                vB * vB / aMax + 0.25 * vB;
+                vB * vB / brakeA + 0.25 * vB;
             if (totalLen - s < tailNeed) {
                 ++dbgTailFail;
                 continue;
@@ -656,9 +682,21 @@ public:
             if (!std::isfinite(boundaryVelocity) ||
                 boundaryVelocity < 1e-9)
                 continue;
-            if (std::abs(profile.accelerationAt(s)) > kAccelEpsilon ||
-                (profile.hasJerk() &&
-                 std::abs(profile.jerkAt(s)) > kJerkEpsilon)) {
+            // Tail-continuation feasibility: the retained tail re-plans
+            // from the carried boundary state (vB, a=0, j=0). If the
+            // full plan is accelerating or cruising here, that start
+            // state is strictly easier than what the full plan faced
+            // at the same position — continuation feasibility is
+            // preserved by construction. If the full plan is
+            // DECELERATING, the tail inherits the speed but none of the
+            // invested braking, and the jerk ramp-up into braking can
+            // make the constraint ahead unreachable — the cut is
+            // unsafe. (Strict quietness — a=j=0 — is NOT required:
+            // both sides of the seam are quiet by construction, since
+            // the prefix end state is verified below and the tail
+            // replan starts from rest-state acceleration; the full
+            // plan's own dynamic state at s never executes.)
+            if (profile.accelerationAt(s) < -kAccelEpsilon) {
                 ++dbgQuietFail;
                 continue;
             }
@@ -670,6 +708,10 @@ public:
             // describes the candidate's boundary region — the end-state
             // verification below is meaningful rather than hopeful.
             auto prefixAdapter = adapter.prefixThroughArcLength(s);
+            const double prefixAdapterLen =
+                prefixAdapter.inner().totalLength();
+            const size_t piecesBeforeMove =
+                prefixAdapter.inner().pieces().size();
             MotionPlanner::MotionPlanBuilder<Dim, T> builder(
                 limits_, cfg_.plan, cfg_.profiler);
             builder.setAxisSpaceDim(cfg_.machineDim);
@@ -683,12 +725,70 @@ public:
                 static_cast<double>(candidatePlan.totalDuration());
             if (!(duration > 0.0))
                 continue;
+            // Degenerate-candidate guard: the full plan reaches this
+            // cut position in timeAt(s) while merely passing through —
+            // a hot-ending rolling prefix over identical geometry and
+            // identical start state should take essentially the same
+            // time (slightly longer at most: its end state is more
+            // constrained). A candidate dramatically slower than the
+            // full plan's own traversal is empirically defective —
+            // emission fallback cascades on marginal end states produce
+            // globally conservative profiles that creep at corner speed
+            // — reject it and let the scan try the next quiet position.
+            // Without this guard rolling can produce print times
+            // several times WORSE than the rest-to-rest fallback.
+            const double fullTraversal = profile.timeAt(s);
+            if (std::getenv("TETHER_ROLLING_DEBUG")) {
+                fprintf(stderr,
+                        "  qualityprobe s=%.2f dur=%.3f fullT=%.3f vB=%.2f %s\n",
+                        s, duration, fullTraversal, boundaryVelocity,
+                        (std::isfinite(fullTraversal) &&
+                         duration > 1.5 * fullTraversal + 0.01) ? "REJECT" : "pass");
+            }
+            if (std::isfinite(fullTraversal) &&
+                duration > 1.5 * fullTraversal + 0.01) {
+                ++dbgQualityFail;
+                continue;
+            }
             const auto endState = candidatePlan.evaluateAt(
                 static_cast<T>(duration));
+            if (std::getenv("TETHER_ROLLING_DEBUG") && dbgReplans < 40) {
+                fprintf(stderr,
+                        "  verifyprobe s=%.2f vEnd=%.6f vB=%.6f dv=%.2e aEnd=%.2e jEnd=%.2e\n",
+                        s, endState.pathVelocity, boundaryVelocity,
+                        std::abs(endState.pathVelocity - boundaryVelocity),
+                        std::abs(endState.pathAcceleration),
+                        profile.hasJerk() ? std::abs(endState.pathJerk) : 0.0);
+            }
+            // Seam verification. The boundary velocity sampled from
+            // the full plan is generally NOT exactly reproducible as a
+            // quiet end state when the full plan is accelerating at
+            // the cut — ending quiet means finishing the acceleration
+            // ramp early, which the geometry may not admit. Rather
+            // than rejecting these candidates, the carried boundary
+            // velocity becomes the prefix's ACTUAL end velocity: the
+            // seam is then exact by construction (the tail re-plans
+            // from precisely the physical state the prefix ends in),
+            // and feasibility of the tail is preserved because the
+            // actual end velocity never exceeds the full plan's
+            // velocity at the cut (verified below) while the tail
+            // faces the same constraints. What must be verified:
+            //  - finite positive end velocity (a hot seam exists);
+            //  - no meaningful overshoot above the full plan's
+            //    velocity — the tail would inherit MORE speed than the
+            //    demonstrated-feasible continuation had, which the
+            //    braking room ahead may not admit;
+            //  - a quiet end state — the tail replan assumes rest-state
+            //    acceleration, so a nonzero end acceleration would be
+            //    a jerk impulse across the seam;
+            //  - a sane fraction of the target velocity — a seam that
+            //    loses most of the speed is worthless as rolling (the
+            //    duration guard cannot see it: a slow end does not
+            //    inflate the prefix's own duration).
             if (!std::isfinite(endState.pathVelocity) ||
-                std::abs(endState.pathVelocity - boundaryVelocity) >
-                        std::max(kVelocityEpsilon,
-                                 1e-7 * std::abs(boundaryVelocity)) ||
+                endState.pathVelocity < 0.5 * boundaryVelocity ||
+                endState.pathVelocity >
+                        boundaryVelocity * 1.01 + 1e-9 ||
                 std::abs(endState.pathAcceleration) > kAccelEpsilon ||
                 (profile.hasJerk() &&
                  std::abs(endState.pathJerk) > kJerkEpsilon)) {
@@ -696,8 +796,18 @@ public:
                 continue;
             }
 
+            if (std::getenv("TETHER_ROLLING_DEBUG")) {
+                fprintf(stderr,
+                        "  canddetail s=%.3f slicedLen=%.3f v0=%.3f vB=%.4f "
+                        "dur=%.4f pieces=%zu\n",
+                        s, prefixAdapterLen, previousStartVelocity,
+                        boundaryVelocity, duration,
+                        piecesBeforeMove);
+            }
             chosen = &*it;
-            chosenBoundaryVelocity = boundaryVelocity;
+            // Carry the ACTUAL end velocity, not the sampled target —
+            // see the seam-verification comment above.
+            chosenBoundaryVelocity = endState.pathVelocity;
             chosenPlan = std::move(candidatePlan);
             break;
         }
@@ -705,9 +815,11 @@ public:
         if (std::getenv("TETHER_ROLLING_DEBUG")) {
             fprintf(stderr,
                     "flushRolling: candidates=%zu replans=%d quietfail=%d "
-                    "verifyfail=%d chosen=%s\n",
+                    "verifyfail=%d chosen=%s vB=%.3f consumed=%d\n",
                     candidates.size(), dbgReplans, dbgQuietFail,
-                    dbgVerifyFail, chosen ? "yes" : "NO");
+                    dbgVerifyFail, chosen ? "yes" : "NO",
+                    chosenBoundaryVelocity,
+                    chosen ? chosen->consumedMoves : -1);
             fprintf(stderr,
                     "  consfail=%d tailfail=%d totalLen=%.1f "
                     "maxcons=%d\n",
