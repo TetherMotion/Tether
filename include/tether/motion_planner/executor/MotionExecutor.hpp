@@ -721,8 +721,37 @@ public:
                 std::move(prefixAdapter), defaultFeedMmS,
                 static_cast<T>(previousStartVelocity),
                 static_cast<T>(boundaryVelocity));
-            const double duration =
+            double duration =
                 static_cast<double>(candidatePlan.totalDuration());
+            if (!(duration > 0.0)) {
+                // Retry ladder for hot-end infeasibility: the solver's
+                // triangular-pulse pre-test rejects the requested end
+                // velocity outright when it exceeds the quiet-end-
+                // achievable maximum for this geometry, even though a
+                // lower hot end is perfectly feasible — and successful
+                // solves treat the target as a cap anyway (measured:
+                // identical durations across target variations). Since
+                // the seam carries the ACTUAL end velocity, reducing
+                // the target costs nothing in exactness and little in
+                // quality — the natural quiet-end velocity is whatever
+                // the physics admits. Retry with reduced targets; the
+                // first success wins.
+                for (const double scale : {0.7, 0.5, 0.3}) {
+                    auto retryAdapter =
+                        adapter.prefixThroughArcLength(s);
+                    MotionPlanner::MotionPlanBuilder<Dim, T> rb2(
+                        limits_, cfg_.plan, cfg_.profiler);
+                    rb2.setAxisSpaceDim(cfg_.machineDim);
+                    candidatePlan = rb2.buildFromAdapter(
+                        std::move(retryAdapter), defaultFeedMmS,
+                        static_cast<T>(previousStartVelocity),
+                        static_cast<T>(boundaryVelocity * scale));
+                    duration = static_cast<double>(
+                        candidatePlan.totalDuration());
+                    if (duration > 0.0)
+                        break;
+                }
+            }
             if (!(duration > 0.0))
                 continue;
             // Degenerate-candidate guard: the full plan reaches this
