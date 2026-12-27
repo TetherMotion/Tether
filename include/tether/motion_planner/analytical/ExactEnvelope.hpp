@@ -101,6 +101,14 @@ inline bool isZero(const std::vector<double>& p) {
     return m <= 1e-14;
 }
 
+/** True when every coefficient is bitwise zero (embedded inactive axes). */
+inline bool isExactlyZero(const std::vector<double>& p) {
+    for (double c : p) {
+        if (c != 0.0) return false;
+    }
+    return true;
+}
+
 /**
  * Per-span Bernstein data. Unified forms used by every equation:
  *   κ²(t) = F(t)/R(t)³,   T_i²(t) = G_i(t)/R(t)
@@ -177,15 +185,30 @@ inline SpanPolys buildSpan(const NurbsCurve& span, std::size_t dim) {
             E[d] = bn::derivative(D[d]);           // deg n−2
         }
         sp.R.assign(n >= 1 ? 2 * n - 1 : 1, 0.0);   // Σ D_d², deg 2n−2
+        // Embedded inactive axes have bitwise-zero derivative channels.
+        // Their squares and cross-products are exactly zero too, so use the
+        // correctly-shaped zero polynomial directly instead of paying the
+        // full Bernstein convolution for every phantom channel. Moving but
+        // linear channels are NOT skipped: although E_d = 0 they still
+        // contribute to cross terms through D_d·E_j.
+        std::vector<bool> stationary(dim, false);
+        for (std::size_t d = 0; d < dim; ++d)
+            stationary[d] = isExactlyZero(D[d]) && isExactlyZero(E[d]);
         sp.G.resize(dim);
         for (std::size_t d = 0; d < dim; ++d) {
-            sp.G[d] = square(D[d]);
-            addScaled(sp.R, sp.G[d], 1.0);
+            if (stationary[d]) {
+                sp.G[d].assign(n >= 1 ? 2 * n - 1 : 1, 0.0);
+            } else {
+                sp.G[d] = square(D[d]);
+                addScaled(sp.R, sp.G[d], 1.0);
+            }
         }
         const std::size_t fDeg = (n >= 2) ? 4 * n - 6 : 0;
         sp.F.assign(fDeg + 1, 0.0);                  // |C'×C''|², deg 4n−6
         for (std::size_t i = 0; i < dim; ++i) {
+            if (stationary[i]) continue;
             for (std::size_t j = i + 1; j < dim; ++j) {
+                if (stationary[j]) continue;
                 auto tij = diff(bn::multiply(D[i], E[j]),
                                 bn::multiply(D[j], E[i]));
                 addScaled(sp.F, square(tij), 1.0);
@@ -196,12 +219,17 @@ inline SpanPolys buildSpan(const NurbsCurve& span, std::size_t dim) {
         if (n >= 2) {
             std::vector<double> Q(2 * n - 2, 0.0);
             for (std::size_t d = 0; d < dim; ++d) {
-                addScaled(Q, bn::multiply(D[d], E[d]), 1.0);
+                if (!stationary[d])
+                    addScaled(Q, bn::multiply(D[d], E[d]), 1.0);
             }
             sp.M.resize(dim);
             for (std::size_t i = 0; i < dim; ++i) {
-                sp.M[i] = diff(bn::multiply(E[i], sp.R),
-                               bn::multiply(D[i], Q));
+                if (stationary[i]) {
+                    sp.M[i].assign(3 * n - 3, 0.0);
+                } else {
+                    sp.M[i] = diff(bn::multiply(E[i], sp.R),
+                                   bn::multiply(D[i], Q));
+                }
             }
         }
         return sp;
