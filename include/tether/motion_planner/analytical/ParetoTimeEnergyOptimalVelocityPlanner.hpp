@@ -8040,9 +8040,43 @@ public:
                 // loop inside the artifact budget.
                 double progS = sAcc;
                 int noProg = 0;
+                // Cumulative-progress spin detection. The `used <= 0`
+                // stall counter and the cold-state noProg cruise fallback
+                // both miss the hot-state cap-rejection Zeno: truncated
+                // pulses emit positive but denormal durations, so `used`
+                // never hits zero and positional progress — while nonzero
+                // in isolation — is physically meaningless. Iterations in
+                // this regime are expensive (urgent-scan brake-arc solves)
+                // and the guard ceiling means the piece fails anyway after
+                // 4096 of them; the spin NEVER produces a successful
+                // emission. Detect de-facto-stationary windows instead:
+                // if 40 consecutive iterations fail to advance the piece
+                // by even a nanometer in total, abandon the piece so the
+                // fallback cascade (coarser split structures without the
+                // dust pieces that trigger the rejection cycle) handles
+                // the window. Every emitted arc is pointwise envelope-
+                // certified regardless of which solve produced it, so the
+                // early bail is exactness-neutral: worst case it converts
+                // a would-be-timeout failure into the same failure 100×
+                // faster; legitimately progressing emission advances
+                // microns per iteration and never comes near the trigger.
+                double spinWindowStartS = sAcc;
+                int spinWindowIters = 0;
                 while (len - sAcc > kSolverEpsS) {
                     if (topraTiming.enabled)
                         ++topraTiming.emissionIterations;
+                    if (++spinWindowIters >= 40) {
+                        if (sAcc - spinWindowStartS < 1e-6) {
+                            if (dbgTopra)
+                                std::fprintf(stderr,
+                                    "[TOPRA spinbail] i=%d s=%.9f len=%.9f "
+                                    "st=(%.4f,%.4f,%.4f) after 40 iters\n",
+                                    i, sAcc, len, st.v, st.a, st.j);
+                            return false;
+                        }
+                        spinWindowStartS = sAcc;
+                        spinWindowIters = 0;
+                    }
                     if (guard++ > 4096 || stall > 4) {
                         if (dbgTopra)
                             std::fprintf(stderr,
