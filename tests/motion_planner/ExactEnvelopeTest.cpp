@@ -315,3 +315,61 @@ TEST(ExactEnvelopePlanner, CacheSizeParameterIsInert) {
     }
     EXPECT_NEAR(t10, t4000, 1e-9);
 }
+
+TEST(ExactEnvelopePlanner, PieceIntervalAnalysisCacheHitIsBitExact) {
+    auto lim = lim2d();
+    const auto makePath = [] {
+        auto path = adapt({
+            NurbsCurve::fromLine(RVec{0, 0}, RVec{30, 0}),
+            NurbsCurve::fromArc(RVec{30, 15}, 15.0,
+                                RVec{1, 0}, RVec{0, 1},
+                                -M_PI / 2, M_PI),
+        });
+        path.computeCornerVelocities(0.05, 500.0);
+        return path;
+    };
+
+    using Cache = detail::PieceIntervalAnalysisCache<2, double>;
+    const auto before = Cache::instance().stats();
+
+    std::shared_ptr<WeightedSwitchingStructure<2, double>> first;
+    {
+        ParetoTimeEnergyOptimalVelocityPlanner<2, double> p(lim, {});
+        const auto path = makePath();
+        auto prof = p.computeProfile(path, 100.0, 0.0, 0.0, 100);
+        ASSERT_NE(p.weightedSource(), nullptr)
+            << "first solve failed: " << p.failureReason();
+        first = p.weightedSource();
+    }
+    std::shared_ptr<WeightedSwitchingStructure<2, double>> second;
+    {
+        ParetoTimeEnergyOptimalVelocityPlanner<2, double> p(lim, {});
+        const auto path = makePath();  // independent backing: content-key hit
+        auto prof = p.computeProfile(path, 100.0, 0.0, 0.0, 100);
+        ASSERT_NE(p.weightedSource(), nullptr)
+            << "second solve failed: " << p.failureReason();
+        second = p.weightedSource();
+    }
+
+    const auto after = Cache::instance().stats();
+    EXPECT_GT(after.hits, before.hits)
+        << "independent identical geometry must reuse interval analysis";
+    ASSERT_EQ(first->arcs().size(), second->arcs().size());
+    for (size_t i = 0; i < first->arcs().size(); ++i) {
+        const auto& a = first->arcs()[i];
+        const auto& b = second->arcs()[i];
+        EXPECT_EQ(a.type, b.type) << "arc " << i;
+        EXPECT_EQ(a.s0, b.s0) << "arc " << i;
+        EXPECT_EQ(a.s1, b.s1) << "arc " << i;
+        EXPECT_EQ(a.t0, b.t0) << "arc " << i;
+        EXPECT_EQ(a.v0, b.v0) << "arc " << i;
+        EXPECT_EQ(a.a0, b.a0) << "arc " << i;
+        EXPECT_EQ(a.j0, b.j0) << "arc " << i;
+        EXPECT_EQ(a.sigma, b.sigma) << "arc " << i;
+        EXPECT_EQ(a.j_star, b.j_star) << "arc " << i;
+        EXPECT_EQ(a.duration, b.duration) << "arc " << i;
+        EXPECT_EQ(a.v1, b.v1) << "arc " << i;
+        EXPECT_EQ(a.a1, b.a1) << "arc " << i;
+        EXPECT_EQ(a.j1, b.j1) << "arc " << i;
+    }
+}

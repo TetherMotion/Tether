@@ -87,14 +87,18 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <functional>
 #include <limits>
+#include <list>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -1893,6 +1897,79 @@ public:
      */
     const Evaluator& evaluator() const { return evaluator_; }
 
+    struct PlanningBounds {
+        double velocity = 0.0;
+        double acceleration = 0.0;
+        double jerk = 0.0;
+        double snap = 0.0;
+        std::string failureReason;
+
+        bool feasible() const {
+            return velocity >= 0.0 && acceleration > 0.0 && jerk > 0.0 &&
+                   snap > 0.0 && failureReason.empty();
+        }
+    };
+
+    /**
+     * @brief Boundary-independent interval analysis state.
+     *
+     * `intervalBound()` is a pure function of the trimmed sub-path,
+     * kinematic limits, feed rate, cache size, and boundary caps. The
+     * snapshot below captures everything solve()/buildTransitionPlan()
+     * later reads from that analysis so an identical sub-path can adopt
+     * it bit-for-bit instead of rerunning certified envelope isolation.
+     */
+    struct IntervalAnalysis {
+        typename ExactEnvelope<Dim, T>::Result envelope;
+        std::vector<std::pair<double, double>> corners;
+        double aMaxForLookahead = 0.0;
+        PlanningBounds bounds;
+        double ds = 0.0;
+        double v0AtBuild = 0.0;
+        double vfAtBuild = 0.0;
+        size_t constraintCacheSize = 0;
+        size_t cacheGridSize = 0;
+    };
+
+    /**Capture the analysis produced by the latest intervalBound(). */
+    IntervalAnalysis captureIntervalAnalysis() const {
+        if (!envelope_ || !intervalBoundsValid_) {
+            throw std::logic_error(
+                "captureIntervalAnalysis without a fresh intervalBound");
+        }
+        IntervalAnalysis out;
+        out.envelope = *envelope_;
+        out.corners = corners_;
+        out.aMaxForLookahead = aMaxForLookahead_;
+        out.bounds = lastIntervalBounds_;
+        out.ds = ds_;
+        out.v0AtBuild = v0_;
+        out.vfAtBuild = vf_;
+        out.constraintCacheSize = constraintCacheSize_;
+        out.cacheGridSize = cacheGridSize_;
+        return out;
+    }
+
+    /**
+     * Adopt a previously captured interval analysis. The caller must
+     * have established exact input identity (the piece-analysis cache
+     * does so by bitwise geometry/sidecar/limits keys); given that
+     * identity this is the same deterministic state intervalBound()
+     * would have reconstructed.
+     */
+    void adoptIntervalAnalysis(const IntervalAnalysis& analysis) {
+        envelope_ = analysis.envelope;
+        corners_ = analysis.corners;
+        aMaxForLookahead_ = analysis.aMaxForLookahead;
+        lastIntervalBounds_ = analysis.bounds;
+        ds_ = analysis.ds;
+        v0_ = analysis.v0AtBuild;
+        vf_ = analysis.vfAtBuild;
+        constraintCacheSize_ = analysis.constraintCacheSize;
+        cacheGridSize_ = analysis.cacheGridSize;
+        intervalBoundsValid_ = true;
+    }
+
     /**
      * @brief Velocity envelope over the whole path.
      *
@@ -2566,19 +2643,6 @@ public:
     }
 
 private:
-    struct PlanningBounds {
-        double velocity = 0.0;
-        double acceleration = 0.0;
-        double jerk = 0.0;
-        double snap = 0.0;
-        std::string failureReason;
-
-        bool feasible() const {
-            return velocity >= 0.0 && acceleration > 0.0 && jerk > 0.0 &&
-                   snap > 0.0 && failureReason.empty();
-        }
-    };
-
     struct AccelerationPulse {
         double snapTime = 0.0;
         double jerkTime = 0.0;
@@ -4715,6 +4779,303 @@ private:
 
 
 // ============================================================================
+// Piece-interval analysis cache
+// ============================================================================
+
+namespace detail {
+
+/**
+ * Process-local exact memoization of WeightedTimeEnergySolver interval
+ * analysis.
+ *
+ * Rolling streaming repeatedly prepares the same trimmed geometry: first
+ * in the full lookahead solve and again in candidate prefix solves, and
+ * sometimes in overlapping retained-tail windows. The analysis itself is
+ * deterministic and boundary-speed-independent apart from the explicit
+ * entry/exit caps, so exact input identity makes reuse a bit-for-bit
+ * state reconstruction rather than an approximation.
+ *
+ * The key is deliberately conservative: complete bitwise NURBS control
+ * data, PH sidecars, feed/corner/dwell sidecars, every numeric kinematic
+ * limit, feed rate, cache size, and boundary caps. Nonlinear feedforward
+ * laws are user-extensible and not serializable, so their pointer identity
+ * is part of the key and the cache entry keeps the immutable law objects
+ * alive (pointer reuse therefore cannot alias an entry). Collisions in
+ * the unordered-map hash are harmless because equality compares the full
+ * serialized key.
+ */
+template<size_t Dim, typename T = double>
+class PieceIntervalAnalysisCache {
+public:
+    using Path = PathAdapter<Dim, T>;
+    using Limits = KinematicLimits<Dim, T>;
+    using Solver = WeightedTimeEnergySolver<Dim, T>;
+    using Analysis = typename Solver::IntervalAnalysis;
+
+    struct Key {
+        std::vector<std::uint64_t> words;
+        bool operator==(const Key&) const = default;
+    };
+    struct KeyHash {
+        std::size_t operator()(const Key& key) const {
+            std::uint64_t h = 1469598103934665603ULL;
+            for (const std::uint64_t w : key.words) {
+                h ^= w;
+                h *= 1099511628211ULL;
+                h ^= h >> 32;
+            }
+            return static_cast<std::size_t>(h);
+        }
+    };
+    struct KeyEq {
+        bool operator()(const Key& a, const Key& b) const {
+            return a.words == b.words;
+        }
+    };
+    struct Entry {
+        Analysis analysis;
+        double inclusiveBound =
+            std::numeric_limits<double>::infinity();
+        std::array<FeedforwardLawPtr, Dim> lawKeepAlive{};
+        typename std::list<const Key*>::iterator lruIt;
+    };
+
+    static PieceIntervalAnalysisCache& instance() {
+        static PieceIntervalAnalysisCache cache;
+        return cache;
+    }
+
+    /**
+     * Prepare solver interval analysis, reusing an exact capture when
+     * available. Returns the same inclusive bound intervalBound()
+     * returns. On a miss this simply calls intervalBound() and captures
+     * the resulting state, so behavior is unchanged apart from memory.
+     */
+    double prepare(Solver& solver, const Path& adapter,
+                   const Limits& limits, T feedRate,
+                   size_t cacheSize, double entryCap, double exitCap) {
+        if (disabled_) {
+            return solver.intervalBound(cacheSize, entryCap, exitCap);
+        }
+
+        Key key = makeKey(adapter, limits, feedRate, cacheSize,
+                          entryCap, exitCap);
+        if (auto cached = find(key)) {
+            solver.adoptIntervalAnalysis(cached->analysis);
+            return cached->inclusiveBound;
+        }
+
+        const double bound =
+            solver.intervalBound(cacheSize, entryCap, exitCap);
+        Entry entry;
+        entry.analysis = solver.captureIntervalAnalysis();
+        entry.inclusiveBound = bound;
+        entry.lawKeepAlive = limits.axis.feedforwardLaws;
+        insert(std::move(key), std::move(entry));
+        return bound;
+    }
+
+    struct Stats {
+        std::uint64_t hits = 0;
+        std::uint64_t misses = 0;
+        std::uint64_t inserts = 0;
+        std::uint64_t evictions = 0;
+        size_t entries = 0;
+    };
+
+    /**Diagnostic snapshot (tests and benches; not part of planning). */
+    Stats stats() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return {hits_, misses_, inserts_, evictions_, entries_.size()};
+    }
+
+    ~PieceIntervalAnalysisCache() {
+        if (!std::getenv("TETHER_DEBUG_PIECECACHE")) return;
+        std::fprintf(stderr,
+            "[PIECECACHE] hits=%llu misses=%llu inserts=%llu evictions=%llu entries=%zu\n",
+            (unsigned long long)hits_, (unsigned long long)misses_,
+            (unsigned long long)inserts_, (unsigned long long)evictions_,
+            entries_.size());
+    }
+
+private:
+    using Map = std::unordered_map<Key, std::shared_ptr<Entry>, KeyHash, KeyEq>;
+
+    PieceIntervalAnalysisCache() {
+        if (std::getenv("TETHER_DISABLE_PIECE_ANALYSIS_CACHE"))
+            disabled_ = true;
+        if (const char* env = std::getenv("TETHER_PIECE_ANALYSIS_CACHE_ENTRIES")) {
+            const unsigned long n = std::strtoul(env, nullptr, 10);
+            maxEntries_ = static_cast<size_t>(std::max<unsigned long>(n, 1));
+        }
+    }
+
+    std::shared_ptr<const Entry> find(const Key& key) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = entries_.find(key);
+        if (it == entries_.end()) {
+            ++misses_;
+            return nullptr;
+        }
+        ++hits_;
+        lru_.splice(lru_.end(), lru_, it->second->lruIt);
+        return it->second;
+    }
+
+    void insert(Key key, Entry entry) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        while (entries_.size() >= maxEntries_) {
+            const Key* oldest = lru_.front();
+            auto oldIt = entries_.find(*oldest);
+            lru_.pop_front();
+            if (oldIt != entries_.end()) {
+                entries_.erase(oldIt);
+                ++evictions_;
+            }
+        }
+        auto [it, inserted] = entries_.emplace(
+            std::move(key), std::make_shared<Entry>(std::move(entry)));
+        if (!inserted) {
+            // A concurrent solver won the race after both paid the miss.
+            // Keep the canonical earlier entry; both copies are identical
+            // by key construction.
+            lru_.splice(lru_.end(), lru_, it->second->lruIt);
+            return;
+        }
+        lru_.push_back(&it->first);
+        it->second->lruIt = std::prev(lru_.end());
+        ++inserts_;
+    }
+
+    static void appendWord(Key& key, std::uint64_t w) {
+        key.words.push_back(w);
+    }
+
+    static void appendBytes(Key& key, const void* data, size_t n) {
+        appendWord(key, static_cast<std::uint64_t>(n));
+        const auto* bytes = static_cast<const unsigned char*>(data);
+        for (size_t off = 0; off < n; off += sizeof(std::uint64_t)) {
+            std::uint64_t w = 0;
+            const size_t m = std::min(sizeof(std::uint64_t), n - off);
+            std::memcpy(&w, bytes + off, m);
+            appendWord(key, w);
+        }
+    }
+
+    template<typename U>
+    static void appendScalar(Key& key, const U& value) {
+        appendBytes(key, &value, sizeof(U));
+    }
+
+    static void appendBool(Key& key, bool value) {
+        appendWord(key, value ? 1ULL : 0ULL);
+    }
+
+    static void appendRVec(Key& key, const tether::motion::RVec& v) {
+        appendWord(key, static_cast<std::uint64_t>(v.dim()));
+        for (size_t i = 0; i < v.dim(); ++i)
+            appendScalar(key, v.unchecked(i));
+    }
+
+    static void appendDoubleVector(Key& key, const std::vector<double>& xs) {
+        appendWord(key, static_cast<std::uint64_t>(xs.size()));
+        for (const double x : xs) appendScalar(key, x);
+    }
+
+    template<size_t N>
+    static void appendScalarArray(Key& key, const std::array<T, N>& xs) {
+        for (const T& x : xs) appendScalar(key, x);
+    }
+
+    static Key makeKey(const Path& path, const Limits& limits,
+                       T feedRate, size_t cacheSize,
+                       double entryCap, double exitCap) {
+        Key key;
+        appendWord(key, 1ULL);  // key-format version
+        appendWord(key, static_cast<std::uint64_t>(cacheSize));
+        appendScalar(key, feedRate);
+        appendScalar(key, entryCap);
+        appendScalar(key, exitCap);
+
+        const auto& pieces = path.inner().pieces();
+        appendWord(key, static_cast<std::uint64_t>(pieces.size()));
+        for (size_t pi = 0; pi < pieces.size(); ++pi) {
+            const auto& piece = pieces[pi];
+            appendScalar(key, piece.degree());
+            appendWord(key, static_cast<std::uint64_t>(piece.dim()));
+            appendWord(key, static_cast<std::uint64_t>(
+                piece.controlPoints().size()));
+            for (const auto& cp : piece.controlPoints())
+                appendRVec(key, cp);
+            appendDoubleVector(key, piece.weights());
+            appendDoubleVector(key, piece.knots());
+
+            const auto& ph = path.phData(pi);
+            appendBool(key, ph.has_value());
+            if (ph) {
+                appendScalar(key, ph->w0.real());
+                appendScalar(key, ph->w0.imag());
+                appendScalar(key, ph->w1.real());
+                appendScalar(key, ph->w1.imag());
+                appendScalar(key, ph->w2.real());
+                appendScalar(key, ph->w2.imag());
+                appendRVec(key, ph->planeE1);
+                appendRVec(key, ph->planeE2);
+                appendRVec(key, ph->origin);
+            }
+        }
+
+        appendBool(key, path.hasPerSegmentVelocityLimits());
+        appendDoubleVector(key, path.segmentMaxVelocities());
+        appendDoubleVector(key, path.cornerVelocities());
+        appendScalar(key, path.junctionDeviation());
+        appendScalar(key, static_cast<int>(path.cornerVelocityMode()));
+        appendWord(key, static_cast<std::uint64_t>(path.dwellPoints().size()));
+        for (const auto& [s, duration] : path.dwellPoints()) {
+            appendScalar(key, s);
+            appendScalar(key, duration);
+        }
+
+        appendScalarArray(key, limits.axis.maxVelocity);
+        appendScalarArray(key, limits.axis.maxAcceleration);
+        appendScalarArray(key, limits.axis.maxJerk);
+        appendScalarArray(key, limits.axis.maxSnap);
+        appendScalarArray(key, limits.axis.velocityFeedforward);
+        for (const bool gate : limits.axis.feedforwardRequiresOtherAxes)
+            appendBool(key, gate);
+        for (const auto& law : limits.axis.feedforwardLaws)
+            appendScalar(key, reinterpret_cast<std::uintptr_t>(law.get()));
+        appendBool(key, limits.axis.jerkLimitEnabled);
+        appendBool(key, limits.axis.snapLimitEnabled);
+
+        appendScalar(key, limits.path.maxPathVelocity);
+        appendScalar(key, limits.path.maxPathAcceleration);
+        appendScalar(key, limits.path.maxPathJerk);
+        appendScalar(key, limits.path.maxPathSnap);
+        appendScalar(key, limits.path.maxCentripetalAcceleration);
+        appendBool(key, limits.path.jerkLimitEnabled);
+        appendBool(key, limits.path.snapLimitEnabled);
+        appendScalar(key, limits.subspaceAxisMask);
+        appendScalar(key, limits.maxSubspaceVelocity);
+        appendScalar(key, limits.maxSubspaceAcceleration);
+        return key;
+    }
+
+    bool disabled_ = false;
+    size_t maxEntries_ = 2048;
+    std::mutex mutex_;
+    Map entries_;
+    std::list<const Key*> lru_;  // front = least recently used
+    std::uint64_t hits_ = 0;
+    std::uint64_t misses_ = 0;
+    std::uint64_t inserts_ = 0;
+    std::uint64_t evictions_ = 0;
+};
+
+} // namespace detail
+
+
+// ============================================================================
 // Section 6+7: The VelocityProfiler Adapter
 // ============================================================================
 
@@ -5353,7 +5714,8 @@ public:
                     ? static_cast<double>(v0) : sp[i - 1].boundaryV;
                 const double exitReq = (i == sp.size())
                     ? static_cast<double>(endVelocity) : sp[i].boundaryV;
-                pc.bound = pc.solver->intervalBound(
+                pc.bound = detail::PieceIntervalAnalysisCache<Dim, T>::instance().prepare(
+                    *pc.solver, *pc.adapter, limits_, feedRate,
                     pc.cacheSize, entryReq, exitReq);
                 pc.haveBound = true;
             }
@@ -6055,8 +6417,13 @@ public:
                     32, std::min(constraintCacheSize,
                         static_cast<size_t>(
                             std::ceil(pieceLen / 0.1)) + 1));
-                pc.solver->intervalBound(pc.cacheSize);
+                (void)detail::PieceIntervalAnalysisCache<Dim, T>::instance().prepare(
+                    *pc.solver, *pc.adapter, limits_, feedRate,
+                    pc.cacheSize,
+                    std::numeric_limits<double>::infinity(),
+                    std::numeric_limits<double>::infinity());
             }
+
 
             topraTiming.mark(topraTiming.pieceSetupMs);
 
