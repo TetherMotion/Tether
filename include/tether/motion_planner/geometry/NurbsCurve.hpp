@@ -53,6 +53,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -381,6 +382,17 @@ private:
         /// polish remains the exact inversion step.
         mutable std::vector<double> lutDuDs;
         mutable double lutTol = 0.0;
+        // Exact point-query memoization. Keys/values are bitwise results of
+        // the deterministic quadrature/inversion routines below — never
+        // interpolation or tolerance relaxation. Lazily allocated: lines
+        // and circular arcs never reach quadrature, so their closed-form
+        // fast paths must not pay any cache footprint (huge-path memory is
+        // regression-tested per piece).
+        struct PointCaches {
+            std::unordered_map<double, double> arcLengthTo;
+            std::unordered_map<double, double> invertLength;
+        };
+        mutable std::unique_ptr<PointCaches> pointCaches;
         mutable int circArcState = 0;
         mutable CircArcParams circArc{};
     };

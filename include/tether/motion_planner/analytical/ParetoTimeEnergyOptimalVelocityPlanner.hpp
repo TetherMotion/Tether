@@ -5943,12 +5943,25 @@ public:
         // emission. Every emitted arc is verified pointwise against the
         // envelope — no interval-min collapse and no dense grid solve.
         Evaluator envEvaluator(limits_, feedRate);
+        // The certified envelope scan is adaptive bisection, so interval
+        // endpoints are re-evaluated many times (shared recursion nodes,
+        // arc boundaries, and candidate positions). The point query is a
+        // deterministic pure function of s; memoizing exact bitwise keys
+        // removes only redundant NURBS inversions and cannot alter the
+        // certification result. The cache is solver-local, so parallel
+        // piece solves need no synchronization.
+        std::unordered_map<double, double> envPointCache;
         const auto envAt = [&](double sGlobal) -> double {
             const double s = std::clamp(
                 sGlobal, 0.0, static_cast<double>(pathLength));
-            return static_cast<double>(envEvaluator.velocityLimit(
+            if (const auto it = envPointCache.find(s);
+                it != envPointCache.end())
+                return it->second;
+            const double v = static_cast<double>(envEvaluator.velocityLimit(
                 static_cast<T>(s), *pathCopy)) *
                 (1.0 - 1e-9);
+            envPointCache.emplace(s, v);
+            return v;
         };
         constexpr double kEnvTol = 1e-6;
         // "At the ceiling" ease band: envAt carries a 1e-9 certification

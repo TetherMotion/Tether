@@ -14,6 +14,17 @@
 #include <cstdio>
 #include <limits>
 #include <stdexcept>
+#include <cstdlib>
+
+namespace {
+
+bool nurbsPointCacheDisabled() {
+    static const bool disabled = std::getenv("TETHER_DISABLE_NURBS_POINT_CACHE") != nullptr;
+    return disabled;
+}
+
+} // namespace
+
 #include <string>
 
 namespace tether::motion {
@@ -1093,13 +1104,26 @@ double NurbsCurve::arcLengthTo(double u) const {
         return c.radius * thetaTotal;
     }
 
+    const bool useCache = !nurbsPointCacheDisabled();
+    if (useCache && g_->pointCaches) {
+        if (const auto it = g_->pointCaches->arcLengthTo.find(u);
+            it != g_->pointCaches->arcLengthTo.end())
+            return it->second;
+    }
+
     // LUT acceleration: integrate only the residual sub-interval
     // instead of the full [knotMin, u] range.
     ensureArcLengthLut();
     const auto it = std::lower_bound(g_->lutU.begin() + 1, g_->lutU.end(), u);
     const std::size_t i = static_cast<std::size_t>(
         std::distance(g_->lutU.begin(), it) - 1);
-    return g_->lutS[i] + quadrature(g_->lutU[i], u, g_->lutTol);
+    const double result = g_->lutS[i] + quadrature(g_->lutU[i], u, g_->lutTol);
+    if (useCache) {
+        if (!g_->pointCaches)
+            g_->pointCaches = std::make_unique<GeometryData::PointCaches>();
+        g_->pointCaches->arcLengthTo.emplace(u, result);
+    }
+    return result;
 }
 
 double NurbsCurve::invertLength(double s) const {
@@ -1164,6 +1188,19 @@ double NurbsCurve::invertLength(double s) const {
         return snapToCoincidentKnot(c.uMin + t * (c.uMax - c.uMin));
     }
 
+    const bool useInvCache = !nurbsPointCacheDisabled();
+    if (useInvCache && g_->pointCaches) {
+        if (const auto it = g_->pointCaches->invertLength.find(s);
+            it != g_->pointCaches->invertLength.end())
+            return it->second;
+    }
+    const auto storeInv = [&](double key, double value) {
+        if (!useInvCache) return;
+        if (!g_->pointCaches)
+            g_->pointCaches = std::make_unique<GeometryData::PointCaches>();
+        g_->pointCaches->invertLength.emplace(key, value);
+    };
+
     // Newton–Raphson on f(u) = arcLengthTo(u) − s, f'(u) = |C'(u)| > 0,
     // bracketed by bisection (monotone, eq. (G.26)).
     const double tolU = 1e-14 * (knotMax() - knotMin()) +
@@ -1216,13 +1253,21 @@ double NurbsCurve::invertLength(double s) const {
 
     for (int iter = 0; iter < 60; ++iter) {
         const double f = arcLengthTo(u) - s;
-        if (std::abs(f) <= tolS) return snapToCoincidentKnot(u);
+        if (std::abs(f) <= tolS) {
+            const double result = snapToCoincidentKnot(u);
+            storeInv(s, result);
+            return result;
+        }
         if (f > 0.0) {
             b = u;
         } else {
             a = u;
         }
-        if (b - a <= tolU) return snapToCoincidentKnot(0.5 * (a + b));
+        if (b - a <= tolU) {
+            const double result = snapToCoincidentKnot(0.5 * (a + b));
+            storeInv(s, result);
+            return result;
+        }
 
         const double sp = speed(u);
         double un = u;
@@ -1230,7 +1275,9 @@ double NurbsCurve::invertLength(double s) const {
         if (!(un > a && un < b)) un = 0.5 * (a + b); // stay in bracket
         u = un;
     }
-    return snapToCoincidentKnot(0.5 * (a + b)); // converged bracket (best effort)
+    const double result = snapToCoincidentKnot(0.5 * (a + b));
+    storeInv(s, result);
+    return result; // converged bracket (best effort)
 }
 
 double NurbsCurve::polylineArcLengthTo(double u) const {
