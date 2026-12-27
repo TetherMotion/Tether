@@ -296,6 +296,43 @@ extrusion, rolling boundaries in dense blended streaming. Cost depends
 on the emission spin fix above — without it streaming is not viable in
 any mode.
 
+**Rolling seam economics (measured, decisive)**: whether a rolling
+cut pays is determined by WHY the velocity at the cut is what it is.
+At feed-capped positions the acceleration phase is complete, the quiet
+end state (a=j=0) is reproducible nearly exactly, and seams are
+net-positive. At corner-imposed velocities the seamless plan is still
+mid-ramp; ending quiet forces the ramp to finish early, the achievable
+quiet-end velocity collapses to ~exactly half of vB (the retry ladder
+lands on its 0.5 rung uniformly in corner-dominated windows), and the
+seam is strictly worthless — worse, rolling multiplies boundaries
+~3x versus rest-to-rest window ends because consumed prefixes are
+short, so even cheap seams lose. This was measured exhaustively:
+cost-benefit post-solve gates (scan-cost explosion, 25-44s CPU),
+ratio floors 0.8 (kills cruise too — even feed-capped positions vary
+0.7-0.9), jerk/acceleration discriminators (NO separation — both
+regimes are jerk-limited wind-downs, j in the thousands everywhere),
+quality-first ordering (picks shallow high-v cuts, window
+multiplication makes dense print 24s vs 20s). The only cheap clean
+discriminator is FEED PROXIMITY: vB >= 0.9*feed separates feed-capped
+from corner-imposed positions with zero solves. Implementation:
+candidates failing feed proximity, acceleration magnitude, or
+velocity-quality pre-filters are skipped BEFORE their solve (scan
+stays cheap); candidates passing are solved once quality-first.
+Equally important structurally: when the scan declines to cut, the
+already-built full plan IS the plan flush() would rebuild — it is now
+emitted directly (emitWindow reuse), so non-engaging rolling flushes
+cost rest-to-rest CPU + scan overhead only. Result (release bench,
+medians): dense-infill ExactPath-style rolling print is exact
+rest-to-rest parity (20.177s both) at rest-level CPU (135ms vs 155ms);
+blended-cruise rolling keeps its print-time win (15.1s vs 15.5s rest)
+at 1.7x CPU. OPEN lever, large but hard: the snap-space solver treats
+hot end velocities as infeasible when they exceed the quiet-end-
+achievable maximum instead of degrading to the achievable cap — the
+executor retries at 0.7/0.5/0.3 as a workaround. Making the solver
+treat end velocity as a cap internally would eliminate the wasted
+ladder solves; value dropped when scan economics bounded solves per
+flush. Also see commit 88be5284 for the retry ladder itself.
+
 Production pipeline: `GCode::PlanningSegmentBuilder::fromText` →
 `piecewiseNurbsFromSegments` → `PathAdapter` (segment feed limits +
 corner velocities + dwell points) →

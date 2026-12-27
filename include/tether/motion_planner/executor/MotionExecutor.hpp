@@ -528,23 +528,33 @@ public:
                                   T(0));
         if (!fullPlan.profile())
             return flush();
+        // Rest-to-rest fallback reusing the already-built full plan: it is
+        // exactly the plan flush() would build (all pending moves, same
+        // start state, rest end state), so emitting it directly saves a
+        // complete re-solve whenever the scan declines to cut. This is
+        // what bounds rolling-mode CPU near rest-to-rest cost in geometry
+        // where rolling never engages.
+        const auto emitFullPlanToRest = [&]() -> size_t {
+            rollingStartVelocity_ = 0.0;
+            return emitWindow(pending_.size(), std::move(fullPlan));
+        };
 
         const auto& adapter = fullPlan.path();
         if (!adapter.hasInner())
-            return flush();
+            return flush(); // no usable geometry at all — degenerate
         const auto& pieces = adapter.inner().pieces();
         const auto& spans = adapter.pieceSegmentSpans();
         if (pieces.empty() || spans.size() != pieces.size())
-            return flush();
+            return emitFullPlanToRest();
         // Provenance sanity: spans must be nonnegative, nondecreasing,
         // and cover the input-move range — otherwise input-move
         // bookkeeping cannot be trusted (e.g. silently dropped
         // zero-length segments) and rolling must degenerate.
         for (size_t i = 0; i < spans.size(); ++i) {
             if (spans[i].first < 0 || spans[i].second < spans[i].first)
-                return flush();
+                return emitFullPlanToRest();
             if (i > 0 && spans[i].first < spans[i - 1].first)
-                return flush();
+                return emitFullPlanToRest();
         }
 
         // Collect candidate cut positions. Bookkeeping primitive:
@@ -624,10 +634,42 @@ public:
             }
         }
         if (candidates.empty())
-            return flush();
+            return emitFullPlanToRest();
 
         const double totalLen = adapter.inner().totalLength();
         const auto& profile = *fullPlan.profile();
+
+        // Cheap quality pass over all candidates: the seam's entire value
+        // is the carried speed, so positions the full plan traverses
+        // slowly — above all the window's own braking tail, which a
+        // depth-first scan would probe first — are worthless regardless
+        // of how quiet they are. Velocity is cheap to sample (no solve),
+        // so the scan is ordered best-carry-first instead of
+        // longest-first: the positions worth probing at all are the
+        // high-carry ones, and probing them first terminates the scan
+        // after the fewest solves.
+        std::vector<double> candV(candidates.size(), 0.0);
+        double maxCandV = 0.0;
+        for (size_t ci = 0; ci < candidates.size(); ++ci) {
+            candV[ci] = profile.velocityAt(candidates[ci].s);
+            maxCandV = std::max(maxCandV, candV[ci]);
+        }
+        std::vector<size_t> scanOrder(candidates.size());
+        for (size_t ci = 0; ci < candidates.size(); ++ci)
+            scanOrder[ci] = ci;
+        const double bucketW = 0.02 * maxCandV + 1e-12;
+        std::sort(scanOrder.begin(), scanOrder.end(),
+                  [&](size_t x, size_t y) {
+                      // Best carry first; near-equal velocity (same 2%
+                      // bucket) prefers the deeper cut — fewer seams per
+                      // unit print time. Bucketized comparison keeps the
+                      // ordering strict-weak.
+                      const double bx = std::floor(candV[x] / bucketW);
+                      const double by = std::floor(candV[y] / bucketW);
+                      if (bx != by)
+                          return bx > by;
+                      return candidates[x].s > candidates[y].s;
+                  });
 
         constexpr double kVelocityEpsilon = 1e-7;
         constexpr double kAccelEpsilon = 1e-6;
@@ -637,11 +679,14 @@ public:
         double chosenBoundaryVelocity = 0.0;
         std::optional<Plan> chosenPlan;
 
-        // Scan longest-prefix-first: the first cut that verifies is the
-        // most lookahead committed per flush.
+        // Scan best-carry-first (see the ordering pass above); near-equal
+        // carries prefer the deeper cut, committing the most lookahead
+        // per flush.
         int dbgReplans = 0, dbgQuietFail = 0, dbgVerifyFail = 0;
         int dbgConsFail = 0, dbgTailFail = 0, dbgQualityFail = 0;
-        for (auto it = candidates.rbegin(); it != candidates.rend(); ++it) {
+        for (const size_t scanIdx : scanOrder) {
+            const auto it = candidates.begin() +
+                            static_cast<std::ptrdiff_t>(scanIdx);
             const double s = it->s;
             if (it->consumedMoves < 1 ||
                 it->consumedMoves > static_cast<int>(pending_.size())) {
@@ -658,6 +703,27 @@ public:
             // at cruise still demands real room (v²/a grows fast); cuts
             // at cornering speeds need little.
             const double vB = profile.velocityAt(s);
+            // Feed-proximity economic filter: a seam only preserves its
+            // speed when the velocity here is imposed by the FEED CAP,
+            // not by cornering. At the feed cap the acceleration phase
+            // is complete by definition, so the quiet end state is
+            // reproducible nearly exactly (measured vEnd/vB ~ 0.9 at
+            // feed-capped positions). Corner-imposed velocities are
+            // different physics: the seamless plan is still mid-ramp,
+            // and ending quiet forces the ramp to finish early — the
+            // achievable quiet-end velocity collapses to half of vB
+            // (measured uniformly in corner-dominated windows), making
+            // the seam worthless. Both quantities are already in hand —
+            // no solve is spent on positions that cannot pay.
+            static const double feedFrac = [] {
+                if (const char* e = std::getenv("TETHER_ROLLING_FEEDFRAC"))
+                    return std::max(0.0, std::atof(e));
+                return 0.9;
+            }();
+            if (vB < feedFrac * feedMmS) {
+                ++dbgTailFail;
+                continue;
+            }
             // Braking-rate estimate for the tail requirement: the
             // scalar braking rate along the path is the PATH
             // acceleration limit, not the minimum over all axes —
@@ -696,7 +762,25 @@ public:
             // the prefix end state is verified below and the tail
             // replan starts from rest-state acceleration; the full
             // plan's own dynamic state at s never executes.)
-            if (profile.accelerationAt(s) < -kAccelEpsilon) {
+            const double accelAtCut = profile.accelerationAt(s);
+            if (accelAtCut < -kAccelEpsilon) {
+                ++dbgQuietFail;
+                continue;
+            }
+            // Economic pre-filter BEFORE paying the candidate solve: the
+            // seam cost is physically the acceleration wind-down — ending
+            // quiet-hot while the full plan is accelerating hard here
+            // means finishing the ramp early, which measurably costs more
+            // time than the carry is worth in corner-dominated geometry
+            // (dense-infill seams measured 30-70ms cost against 2-20ms
+            // benefit). At cruise plateaus the full plan is already at
+            // a≈0, the quiet end is nearly free, and those are exactly
+            // the cuts worth taking. The threshold scales with the path
+            // acceleration limit so it is machine-independent; candidates
+            // failing it are skipped WITHOUT a solve, keeping the scan
+            // cheap even when it walks deep into the window.
+            if (std::isfinite(brakeA) && brakeA > 0.0 &&
+                accelAtCut > 0.1 * brakeA) {
                 ++dbgQuietFail;
                 continue;
             }
@@ -862,7 +946,7 @@ public:
         }
 
         if (!chosenPlan || !chosen)
-            return flush();
+            return emitFullPlanToRest();
 
         // Emit: sink + timeline, then the move bookkeeping. The cut
         // position — not a move endpoint — becomes the new chain start,
