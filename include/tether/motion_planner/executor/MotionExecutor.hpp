@@ -801,10 +801,25 @@ public:
             builder.setAxisSpaceDim(cfg_.machineDim);
             const T defaultFeedMmS = static_cast<T>(
                 feedMmPerMin_ * cfg_.speedOverride / 60.0);
+            // Primary target derating: ending quiet at EXACTLY the
+            // sampled pass-through velocity is feasible only when the
+            // full plan is bitwise-flat here (a truly settled cruise
+            // plateau — constant velocity continues for free). Any
+            // residual acceleration, however small, means the ramp
+            // must finish early and the exact target is rejected by
+            // the emission's terminal settling — measured universally
+            // in practice — while a target a few percent lower admits
+            // an exact solve (measured: hits the derated target to
+            // machine precision). The seam carries the ACTUAL end
+            // velocity either way, so the derate costs nothing in
+            // exactness and almost nothing in quality, while skipping
+            // a near-certainly-wasted full-emission solve.
+            const double primaryScale =
+                std::abs(accelAtCut) < 1e-6 ? 1.0 : 0.98;
             auto candidatePlan = builder.buildFromAdapter(
                 std::move(prefixAdapter), defaultFeedMmS,
                 static_cast<T>(previousStartVelocity),
-                static_cast<T>(boundaryVelocity));
+                static_cast<T>(boundaryVelocity * primaryScale));
             double duration =
                 static_cast<double>(candidatePlan.totalDuration());
             if (!(duration > 0.0)) {
@@ -820,7 +835,13 @@ public:
                 // quality — the natural quiet-end velocity is whatever
                 // the physics admits. Retry with reduced targets; the
                 // first success wins.
-                for (const double scale : {0.7, 0.5, 0.3}) {
+                for (const double scale : {0.98, 0.95, 0.9, 0.8, 0.7, 0.55, 0.4, 0.25}) {
+                    if (scale >= primaryScale)
+                        continue;
+                    if (std::getenv("TETHER_ROLLING_DEBUG"))
+                        fprintf(stderr,
+                                "  ladderfire s=%.2f scale=%.2f\n",
+                                s, scale);
                     auto retryAdapter =
                         adapter.prefixThroughArcLength(s);
                     MotionPlanner::MotionPlanBuilder<Dim, T> rb2(

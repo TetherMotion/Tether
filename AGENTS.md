@@ -325,13 +325,32 @@ cost rest-to-rest CPU + scan overhead only. Result (release bench,
 medians): dense-infill ExactPath-style rolling print is exact
 rest-to-rest parity (20.177s both) at rest-level CPU (135ms vs 155ms);
 blended-cruise rolling keeps its print-time win (15.1s vs 15.5s rest)
-at 1.7x CPU. OPEN lever, large but hard: the snap-space solver treats
-hot end velocities as infeasible when they exceed the quiet-end-
-achievable maximum instead of degrading to the achievable cap — the
-executor retries at 0.7/0.5/0.3 as a workaround. Making the solver
-treat end velocity as a cap internally would eliminate the wasted
-ladder solves; value dropped when scan economics bounded solves per
-flush. Also see commit 88be5284 for the retry ladder itself.
+at 1.7x CPU. Also see commit 88be5284 for the retry ladder itself.
+
+**Hot-end target selection (measured, decisive)**: the achievable
+quiet-end velocity at feed-capped cruise positions is ~98% of the
+pass-through velocity, NOT the 70% the original coarse ladder
+captured — solves hit their derated target EXACTLY (0.98x vB to
+machine precision at every measured seam), so physics was never the
+binding constraint; emission brittleness at the razor-edge exact
+target was. Ending quiet at exactly vB is strictly feasible only when
+the full plan is bitwise-flat at the cut (truly settled plateaus);
+any residual acceleration makes the exact target infeasible and the
+primary solve a guaranteed waste (~7ms emission per engagement).
+Implementation: the primary target is derated to 0.98x whenever the
+cut has nonzero acceleration (measured cheaply from the full plan),
+the retry ladder refined to 0.98/0.95/0.9/.../0.25 skipping rungs
+above the primary. Measured effect (production bench, cruise spiral):
+print benefit vs rest-to-rest nearly doubled (14.75s vs 15.49s, was
+15.08s with the coarse ladder) at flushWall ~170ms vs 102ms rest —
+rolling CPU ratio down to ~1.7x from 4.3x. Solver-internal cap
+semantics (degrading inside the emission instead of executor retry)
+was evaluated and rejected on measurements: the piece-analysis cache
+already deduplicates setup cost across retries (pieceSetup ~0.1ms on
+re-solves), so internalizing would save only the residual failed
+emission — which the derated primary now skips entirely — and the
+residual quality gap is <=2% of carry velocity. Not worth surgery in
+the exactness-critical emission path.
 
 Production pipeline: `GCode::PlanningSegmentBuilder::fromText` →
 `piecewiseNurbsFromSegments` → `PathAdapter` (segment feed limits +
