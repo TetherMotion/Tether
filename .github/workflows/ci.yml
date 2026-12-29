@@ -16,7 +16,19 @@ jobs:
     runs-on: ubuntu-26.04
     permissions:
       contents: read
-      actions: write  # prune old ccache entries
+
+    env:
+      # sccache backend: RustFS S3 (Bucket sscache-tether, dedizierter
+      # Service-Account via Repo-Secrets). Deckt den C/C++-Compile
+      # über CMAKE_*_COMPILER_LAUNCHER ab.
+      SCCACHE_BUCKET: sscache-tether
+      SCCACHE_ENDPOINT: https://rustfs.techoverflow.net
+      SCCACHE_REGION: us-east-1
+      SCCACHE_S3_USE_SSL: "true"
+      SCCACHE_S3_ENABLE_VIRTUAL_HOST_STYLE: "false"
+      SCCACHE_S3_KEY_PREFIX: tether
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
 
     steps:
     - name: Checkout code
@@ -34,7 +46,7 @@ jobs:
         # Key on the pinned submodule commits (gitlinks), not the commit
         # SHA: one cache entry per submodule pin-set instead of one per
         # commit per job. Per-SHA entries wrote ~123 MB x N jobs every
-        # push, exceeding the 10 GB quota and evicting the ccache entries.
+        # push, exceeding the 10 GB quota and evicting older cache entries.
         key: submodules-${{ steps.submod-key.outputs.hash }}
         restore-keys: submodules-
 
@@ -61,10 +73,9 @@ jobs:
           libfmt-dev \
           rapidjson-dev \
           make \
-          ccache \
           lld \
           mold \
-          ninja-build \
+          ninja-build
     
     - name: Cache googletest source
       uses: actions/cache@v6
@@ -80,18 +91,18 @@ jobs:
         fi
         echo "FETCHCONTENT_SOURCE_DIR_GOOGLETEST=${{ github.workspace }}/.deps-src/googletest" >> "$GITHUB_ENV"
 
-    - name: Restore ccache
-      uses: actions/cache@v6
-      with:
-        path: ~/.cache/ccache
-        key: ccache-${{ github.job }}${{ matrix.os && format('-{0}', matrix.os) || '' }}--${{ github.sha }}
-        restore-keys: ccache-${{ github.job }}${{ matrix.os && format('-{0}', matrix.os) || '' }}--
-
-    - name: Configure ccache
+    - name: Install sccache
       run: |
-        echo "CCACHE_DIR=$HOME/.cache/ccache" >> $GITHUB_ENV
-        ccache -M 1G
-        ccache -s
+        SCCACHE_TARBALL="sccache-v0.23.0-x86_64-unknown-linux-musl.tar.gz"
+        curl -fsSL --retry 3 -o "/tmp/$SCCACHE_TARBALL" \
+          "https://github.com/mozilla/sccache/releases/download/v0.23.0/$SCCACHE_TARBALL"
+        echo "14a7dbbc66390341a5107c442d01e2c79b384d9730eaa5e480c7fbb75133fecb  /tmp/${SCCACHE_TARBALL}" | sha256sum -c
+        tar -xzf "/tmp/$SCCACHE_TARBALL" -C /tmp
+        mkdir -p "$HOME/.local/bin"
+        install -m 755 "/tmp/sccache-v0.23.0-x86_64-unknown-linux-musl/sccache" \
+          "$HOME/.local/bin/sccache"
+        echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+        sccache --version
 
     - name: Configure and build
       run: |
@@ -107,8 +118,8 @@ jobs:
         cmake -S . -B build \
           -G Ninja \
           -DCMAKE_BUILD_TYPE=Debug \
-          -DCMAKE_C_COMPILER_LAUNCHER=ccache \
-          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+          -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+          -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
           -DCMAKE_EXE_LINKER_FLAGS="$LINKER_FLAG" \
           -DCMAKE_SHARED_LINKER_FLAGS="$LINKER_FLAG" \
           -DCMAKE_MODULE_LINKER_FLAGS="$LINKER_FLAG" \
@@ -130,28 +141,24 @@ jobs:
         name: debug-build
         path: build/
 
-    # Runs before the post-job cache save, so the entry just restored and
-    # used is the newest on disk — keep it, delete everything older for
-    # this job. Steady state: ~2 entries per job (saved + previous).
-    - name: Prune old ccache entries
-      if: always()
-      env:
-        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        CCACHE_PREFIX: ccache-${{ github.job }}${{ matrix.os && format('-{0}', matrix.os) || '' }}--
-      run: |
-        gh api "repos/${{ github.repository }}/actions/caches?per_page=100" > caches.json
-        jq -r --arg p "$CCACHE_PREFIX" \
-          '[.actions_caches[] | select(.key | startswith($p))] | sort_by(.created_at) | reverse | .[1:] | .[].id' \
-          caches.json | while read -r id; do
-          gh api -X DELETE "repos/${{ github.repository }}/actions/caches/$id" || true
-        done
-
   compile-static:
     name: Compile Static Build
     runs-on: ubuntu-26.04
     permissions:
       contents: read
-      actions: write  # prune old ccache entries
+
+    env:
+      # sccache backend: RustFS S3 (Bucket sscache-tether, dedizierter
+      # Service-Account via Repo-Secrets). Deckt den C/C++-Compile
+      # über CMAKE_*_COMPILER_LAUNCHER ab.
+      SCCACHE_BUCKET: sscache-tether
+      SCCACHE_ENDPOINT: https://rustfs.techoverflow.net
+      SCCACHE_REGION: us-east-1
+      SCCACHE_S3_USE_SSL: "true"
+      SCCACHE_S3_ENABLE_VIRTUAL_HOST_STYLE: "false"
+      SCCACHE_S3_KEY_PREFIX: tether
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
 
     steps:
     - name: Checkout code
@@ -169,7 +176,7 @@ jobs:
         # Key on the pinned submodule commits (gitlinks), not the commit
         # SHA: one cache entry per submodule pin-set instead of one per
         # commit per job. Per-SHA entries wrote ~123 MB x N jobs every
-        # push, exceeding the 10 GB quota and evicting the ccache entries.
+        # push, exceeding the 10 GB quota and evicting older cache entries.
         key: submodules-${{ steps.submod-key.outputs.hash }}
         restore-keys: submodules-
 
@@ -196,7 +203,6 @@ jobs:
           libfmt-dev \
           rapidjson-dev \
           make \
-          ccache \
           lld \
           mold \
           ninja-build \
@@ -215,18 +221,18 @@ jobs:
         fi
         echo "FETCHCONTENT_SOURCE_DIR_GOOGLETEST=${{ github.workspace }}/.deps-src/googletest" >> "$GITHUB_ENV"
 
-    - name: Restore ccache
-      uses: actions/cache@v6
-      with:
-        path: ~/.cache/ccache
-        key: ccache-${{ github.job }}${{ matrix.os && format('-{0}', matrix.os) || '' }}--${{ github.sha }}
-        restore-keys: ccache-${{ github.job }}${{ matrix.os && format('-{0}', matrix.os) || '' }}--
-
-    - name: Configure ccache
+    - name: Install sccache
       run: |
-        echo "CCACHE_DIR=$HOME/.cache/ccache" >> $GITHUB_ENV
-        ccache -M 1G
-        ccache -s
+        SCCACHE_TARBALL="sccache-v0.23.0-x86_64-unknown-linux-musl.tar.gz"
+        curl -fsSL --retry 3 -o "/tmp/$SCCACHE_TARBALL" \
+          "https://github.com/mozilla/sccache/releases/download/v0.23.0/$SCCACHE_TARBALL"
+        echo "14a7dbbc66390341a5107c442d01e2c79b384d9730eaa5e480c7fbb75133fecb  /tmp/${SCCACHE_TARBALL}" | sha256sum -c
+        tar -xzf "/tmp/$SCCACHE_TARBALL" -C /tmp
+        mkdir -p "$HOME/.local/bin"
+        install -m 755 "/tmp/sccache-v0.23.0-x86_64-unknown-linux-musl/sccache" \
+          "$HOME/.local/bin/sccache"
+        echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+        sccache --version
 
     - name: Configure and build (static only)
       run: |
@@ -242,8 +248,8 @@ jobs:
         cmake -S . -B build-static \
           -G Ninja \
           -DCMAKE_BUILD_TYPE=Debug \
-          -DCMAKE_C_COMPILER_LAUNCHER=ccache \
-          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+          -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+          -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
           -DCMAKE_EXE_LINKER_FLAGS="$LINKER_FLAG" \
           -DCMAKE_SHARED_LINKER_FLAGS="$LINKER_FLAG" \
           -DCMAKE_MODULE_LINKER_FLAGS="$LINKER_FLAG" \
@@ -264,19 +270,6 @@ jobs:
         name: static-build
         path: build-static/
 
-    - name: Prune old ccache entries
-      if: always()
-      env:
-        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        CCACHE_PREFIX: ccache-${{ github.job }}${{ matrix.os && format('-{0}', matrix.os) || '' }}--
-      run: |
-        gh api "repos/${{ github.repository }}/actions/caches?per_page=100" > caches.json
-        jq -r --arg p "$CCACHE_PREFIX" \
-          '[.actions_caches[] | select(.key | startswith($p))] | sort_by(.created_at) | reverse | .[1:] | .[].id' \
-          caches.json | while read -r id; do
-          gh api -X DELETE "repos/${{ github.repository }}/actions/caches/$id" || true
-        done
-
   compile-matrix:
     name: Compile (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -286,7 +279,19 @@ jobs:
         os: [ubuntu-22.04, ubuntu-26.04]
     permissions:
       contents: read
-      actions: write  # prune old ccache entries
+
+    env:
+      # sccache backend: RustFS S3 (Bucket sscache-tether, dedizierter
+      # Service-Account via Repo-Secrets). Deckt den C/C++-Compile
+      # über CMAKE_*_COMPILER_LAUNCHER ab.
+      SCCACHE_BUCKET: sscache-tether
+      SCCACHE_ENDPOINT: https://rustfs.techoverflow.net
+      SCCACHE_REGION: us-east-1
+      SCCACHE_S3_USE_SSL: "true"
+      SCCACHE_S3_ENABLE_VIRTUAL_HOST_STYLE: "false"
+      SCCACHE_S3_KEY_PREFIX: tether
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
 
     steps:
     - name: Checkout code
@@ -304,7 +309,7 @@ jobs:
         # Key on the pinned submodule commits (gitlinks), not the commit
         # SHA: one cache entry per submodule pin-set instead of one per
         # commit per job. Per-SHA entries wrote ~123 MB x N jobs every
-        # push, exceeding the 10 GB quota and evicting the ccache entries.
+        # push, exceeding the 10 GB quota and evicting older cache entries.
         key: submodules-${{ steps.submod-key.outputs.hash }}
         restore-keys: submodules-
 
@@ -331,7 +336,6 @@ jobs:
           libfmt-dev \
           rapidjson-dev \
           make \
-          ccache \
           lld \
           mold \
           ninja-build \
@@ -357,18 +361,18 @@ jobs:
         fi
         echo "FETCHCONTENT_SOURCE_DIR_GOOGLETEST=${{ github.workspace }}/.deps-src/googletest" >> "$GITHUB_ENV"
 
-    - name: Restore ccache
-      uses: actions/cache@v6
-      with:
-        path: ~/.cache/ccache
-        key: ccache-${{ github.job }}${{ matrix.os && format('-{0}', matrix.os) || '' }}--${{ github.sha }}
-        restore-keys: ccache-${{ github.job }}${{ matrix.os && format('-{0}', matrix.os) || '' }}--
-
-    - name: Configure ccache
+    - name: Install sccache
       run: |
-        echo "CCACHE_DIR=$HOME/.cache/ccache" >> $GITHUB_ENV
-        ccache -M 1G
-        ccache -s
+        SCCACHE_TARBALL="sccache-v0.23.0-x86_64-unknown-linux-musl.tar.gz"
+        curl -fsSL --retry 3 -o "/tmp/$SCCACHE_TARBALL" \
+          "https://github.com/mozilla/sccache/releases/download/v0.23.0/$SCCACHE_TARBALL"
+        echo "14a7dbbc66390341a5107c442d01e2c79b384d9730eaa5e480c7fbb75133fecb  /tmp/${SCCACHE_TARBALL}" | sha256sum -c
+        tar -xzf "/tmp/$SCCACHE_TARBALL" -C /tmp
+        mkdir -p "$HOME/.local/bin"
+        install -m 755 "/tmp/sccache-v0.23.0-x86_64-unknown-linux-musl/sccache" \
+          "$HOME/.local/bin/sccache"
+        echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+        sccache --version
 
     - name: Configure and build
       run: |
@@ -384,8 +388,8 @@ jobs:
         cmake -S . -B build \
           -G Ninja \
           -DCMAKE_BUILD_TYPE=Debug \
-          -DCMAKE_C_COMPILER_LAUNCHER=ccache \
-          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+          -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+          -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
           -DCMAKE_EXE_LINKER_FLAGS="$LINKER_FLAG" \
           -DCMAKE_SHARED_LINKER_FLAGS="$LINKER_FLAG" \
           -DCMAKE_MODULE_LINKER_FLAGS="$LINKER_FLAG" \
@@ -397,19 +401,6 @@ jobs:
           -DTETHER_BUILD_EXTRACT_ESI=OFF
         cmake --build build --parallel $(nproc)
         cmake --build build --target tests --parallel $(nproc)
-
-    - name: Prune old ccache entries
-      if: always()
-      env:
-        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        CCACHE_PREFIX: ccache-${{ github.job }}${{ matrix.os && format('-{0}', matrix.os) || '' }}--
-      run: |
-        gh api "repos/${{ github.repository }}/actions/caches?per_page=100" > caches.json
-        jq -r --arg p "$CCACHE_PREFIX" \
-          '[.actions_caches[] | select(.key | startswith($p))] | sort_by(.created_at) | reverse | .[1:] | .[].id' \
-          caches.json | while read -r id; do
-          gh api -X DELETE "repos/${{ github.repository }}/actions/caches/$id" || true
-        done
 
   integration-tests:
     name: Run Integration Tests
@@ -432,7 +423,7 @@ jobs:
         # Key on the pinned submodule commits (gitlinks), not the commit
         # SHA: one cache entry per submodule pin-set instead of one per
         # commit per job. Per-SHA entries wrote ~123 MB x N jobs every
-        # push, exceeding the 10 GB quota and evicting the ccache entries.
+        # push, exceeding the 10 GB quota and evicting older cache entries.
         key: submodules-${{ steps.submod-key.outputs.hash }}
         restore-keys: submodules-
 
@@ -504,7 +495,7 @@ jobs:
         # Key on the pinned submodule commits (gitlinks), not the commit
         # SHA: one cache entry per submodule pin-set instead of one per
         # commit per job. Per-SHA entries wrote ~123 MB x N jobs every
-        # push, exceeding the 10 GB quota and evicting the ccache entries.
+        # push, exceeding the 10 GB quota and evicting older cache entries.
         key: submodules-${{ steps.submod-key.outputs.hash }}
         restore-keys: submodules-
 
@@ -589,7 +580,7 @@ jobs:
         # Key on the pinned submodule commits (gitlinks), not the commit
         # SHA: one cache entry per submodule pin-set instead of one per
         # commit per job. Per-SHA entries wrote ~123 MB x N jobs every
-        # push, exceeding the 10 GB quota and evicting the ccache entries.
+        # push, exceeding the 10 GB quota and evicting older cache entries.
         key: submodules-${{ steps.submod-key.outputs.hash }}
         restore-keys: submodules-
 
@@ -648,7 +639,19 @@ jobs:
     # Running in parallel with `compile` saves the full compile duration.
     permissions:
       contents: read
-      actions: write  # prune old ccache entries
+
+    env:
+      # sccache backend: RustFS S3 (Bucket sscache-tether, dedizierter
+      # Service-Account via Repo-Secrets). Deckt den C/C++-Compile
+      # über CMAKE_*_COMPILER_LAUNCHER ab.
+      SCCACHE_BUCKET: sscache-tether
+      SCCACHE_ENDPOINT: https://rustfs.techoverflow.net
+      SCCACHE_REGION: us-east-1
+      SCCACHE_S3_USE_SSL: "true"
+      SCCACHE_S3_ENABLE_VIRTUAL_HOST_STYLE: "false"
+      SCCACHE_S3_KEY_PREFIX: tether
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
 
     steps:
     - name: Checkout code
@@ -666,7 +669,7 @@ jobs:
         # Key on the pinned submodule commits (gitlinks), not the commit
         # SHA: one cache entry per submodule pin-set instead of one per
         # commit per job. Per-SHA entries wrote ~123 MB x N jobs every
-        # push, exceeding the 10 GB quota and evicting the ccache entries.
+        # push, exceeding the 10 GB quota and evicting older cache entries.
         key: submodules-${{ steps.submod-key.outputs.hash }}
         restore-keys: submodules-
 
@@ -691,7 +694,6 @@ jobs:
           make \
           lcov \
           gcovr \
-          ccache \
           lld \
           mold \
           ninja-build \
@@ -699,19 +701,6 @@ jobs:
           libboost-filesystem-dev \
           libfmt-dev \
           rapidjson-dev
-    
-    - name: Restore ccache
-      uses: actions/cache@v6
-      with:
-        path: ~/.cache/ccache
-        key: ccache-${{ github.job }}--${{ github.sha }}
-        restore-keys: ccache-${{ github.job }}--
-
-    - name: Configure ccache
-      run: |
-        echo "CCACHE_DIR=$HOME/.cache/ccache" >> $GITHUB_ENV
-        ccache -M 1G
-        ccache -s
     
     - name: Cache googletest source
       uses: actions/cache@v6
@@ -726,6 +715,19 @@ jobs:
             https://github.com/google/googletest.git .deps-src/googletest
         fi
         echo "FETCHCONTENT_SOURCE_DIR_GOOGLETEST=${{ github.workspace }}/.deps-src/googletest" >> "$GITHUB_ENV"
+
+    - name: Install sccache
+      run: |
+        SCCACHE_TARBALL="sccache-v0.23.0-x86_64-unknown-linux-musl.tar.gz"
+        curl -fsSL --retry 3 -o "/tmp/$SCCACHE_TARBALL" \
+          "https://github.com/mozilla/sccache/releases/download/v0.23.0/$SCCACHE_TARBALL"
+        echo "14a7dbbc66390341a5107c442d01e2c79b384d9730eaa5e480c7fbb75133fecb  /tmp/${SCCACHE_TARBALL}" | sha256sum -c
+        tar -xzf "/tmp/$SCCACHE_TARBALL" -C /tmp
+        mkdir -p "$HOME/.local/bin"
+        install -m 755 "/tmp/sccache-v0.23.0-x86_64-unknown-linux-musl/sccache" \
+          "$HOME/.local/bin/sccache"
+        echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+        sccache --version
 
     - name: Configure and build with ASAN
       run: |
@@ -743,8 +745,8 @@ jobs:
         cmake -S . -B build-asan \
           -G Ninja \
           -DCMAKE_BUILD_TYPE=Debug \
-          -DCMAKE_C_COMPILER_LAUNCHER=ccache \
-          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+          -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+          -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
           -DTETHER_BUILD_TESTS=ON \
           -DTETHER_BUILD_MODULE_TESTS=ON \
           -DTETHER_BUILD_DESTABILIZER=ON \
@@ -756,8 +758,8 @@ jobs:
           -DCMAKE_EXE_LINKER_FLAGS="${SANITIZER_FLAGS} ${LINKER_FLAG}" \
           -DCMAKE_SHARED_LINKER_FLAGS="$LINKER_FLAG" \
           -DCMAKE_MODULE_LINKER_FLAGS="$LINKER_FLAG" \
-          -DCMAKE_C_COMPILER_LAUNCHER=ccache \
-          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+          -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
           
         # Build the project. The per-module test targets are split
         # (e.g. tether_control_core_tests, tether_simulation_systems_tests)
@@ -853,9 +855,9 @@ jobs:
         flags: unittests
         report_type: test_results
 
-    - name: Show ccache stats
+    - name: Show sccache stats
       if: always()
-      run: ccache -s
+      run: sccache --show-stats
 
     - name: Upload test results
       if: always()
@@ -876,26 +878,25 @@ jobs:
           coverage.xml
           coverage.html
 
-    - name: Prune old ccache entries
-      if: always()
-      env:
-        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        CCACHE_PREFIX: ccache-${{ github.job }}--
-      run: |
-        gh api "repos/${{ github.repository }}/actions/caches?per_page=100" > caches.json
-        jq -r --arg p "$CCACHE_PREFIX" \
-          '[.actions_caches[] | select(.key | startswith($p))] | sort_by(.created_at) | reverse | .[1:] | .[].id' \
-          caches.json | while read -r id; do
-          gh api -X DELETE "repos/${{ github.repository }}/actions/caches/$id" || true
-        done
-
   tsan-tests:
     name: Run Module Tests with TSAN
     runs-on: ubuntu-26.04
     # Builds its own instrumented tree; no debug-build artifact needed.
     permissions:
       contents: read
-      actions: write  # prune old ccache entries
+
+    env:
+      # sccache backend: RustFS S3 (Bucket sscache-tether, dedizierter
+      # Service-Account via Repo-Secrets). Deckt den C/C++-Compile
+      # über CMAKE_*_COMPILER_LAUNCHER ab.
+      SCCACHE_BUCKET: sscache-tether
+      SCCACHE_ENDPOINT: https://rustfs.techoverflow.net
+      SCCACHE_REGION: us-east-1
+      SCCACHE_S3_USE_SSL: "true"
+      SCCACHE_S3_ENABLE_VIRTUAL_HOST_STYLE: "false"
+      SCCACHE_S3_KEY_PREFIX: tether
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
 
     steps:
     - name: Checkout code
@@ -913,7 +914,7 @@ jobs:
         # Key on the pinned submodule commits (gitlinks), not the commit
         # SHA: one cache entry per submodule pin-set instead of one per
         # commit per job. Per-SHA entries wrote ~123 MB x N jobs every
-        # push, exceeding the 10 GB quota and evicting the ccache entries.
+        # push, exceeding the 10 GB quota and evicting older cache entries.
         key: submodules-${{ steps.submod-key.outputs.hash }}
         restore-keys: submodules-
 
@@ -936,7 +937,6 @@ jobs:
           gcc \
           libc6-dev \
           make \
-          ccache \
           lld \
           mold \
           ninja-build \
@@ -944,19 +944,6 @@ jobs:
           libboost-filesystem-dev \
           libfmt-dev \
           rapidjson-dev
-    
-    - name: Restore ccache
-      uses: actions/cache@v6
-      with:
-        path: ~/.cache/ccache
-        key: ccache-${{ github.job }}--${{ github.sha }}
-        restore-keys: ccache-${{ github.job }}--
-
-    - name: Configure ccache
-      run: |
-        echo "CCACHE_DIR=$HOME/.cache/ccache" >> $GITHUB_ENV
-        ccache -M 1G
-        ccache -s
     
     - name: Cache googletest source
       uses: actions/cache@v6
@@ -971,6 +958,19 @@ jobs:
             https://github.com/google/googletest.git .deps-src/googletest
         fi
         echo "FETCHCONTENT_SOURCE_DIR_GOOGLETEST=${{ github.workspace }}/.deps-src/googletest" >> "$GITHUB_ENV"
+
+    - name: Install sccache
+      run: |
+        SCCACHE_TARBALL="sccache-v0.23.0-x86_64-unknown-linux-musl.tar.gz"
+        curl -fsSL --retry 3 -o "/tmp/$SCCACHE_TARBALL" \
+          "https://github.com/mozilla/sccache/releases/download/v0.23.0/$SCCACHE_TARBALL"
+        echo "14a7dbbc66390341a5107c442d01e2c79b384d9730eaa5e480c7fbb75133fecb  /tmp/${SCCACHE_TARBALL}" | sha256sum -c
+        tar -xzf "/tmp/$SCCACHE_TARBALL" -C /tmp
+        mkdir -p "$HOME/.local/bin"
+        install -m 755 "/tmp/sccache-v0.23.0-x86_64-unknown-linux-musl/sccache" \
+          "$HOME/.local/bin/sccache"
+        echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+        sccache --version
 
     - name: Configure and build with TSAN
       run: |
@@ -988,8 +988,8 @@ jobs:
         cmake -S . -B build-tsan \
           -G Ninja \
           -DCMAKE_BUILD_TYPE=Debug \
-          -DCMAKE_C_COMPILER_LAUNCHER=ccache \
-          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+          -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+          -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
           -DTETHER_BUILD_TESTS=ON \
           -DTETHER_BUILD_MODULE_TESTS=ON \
           -DTETHER_BUILD_DESTABILIZER=ON \
@@ -1000,8 +1000,8 @@ jobs:
           -DCMAKE_EXE_LINKER_FLAGS="${SANITIZER_FLAGS} ${LINKER_FLAG}" \
           -DCMAKE_SHARED_LINKER_FLAGS="$LINKER_FLAG" \
           -DCMAKE_MODULE_LINKER_FLAGS="$LINKER_FLAG" \
-          -DCMAKE_C_COMPILER_LAUNCHER=ccache \
-          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+          -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
           
         # Build the project. The per-module test targets are split
         # (e.g. tether_control_core_tests, tether_simulation_systems_tests)
@@ -1036,9 +1036,9 @@ jobs:
         flags: unittests
         report_type: test_results
 
-    - name: Show ccache stats
+    - name: Show sccache stats
       if: always()
-      run: ccache -s
+      run: sccache --show-stats
 
     - name: Upload test results
       if: always()
@@ -1048,19 +1048,6 @@ jobs:
         path: |
           tsan_all.log
           build-tsan/ctest_full.log
-
-    - name: Prune old ccache entries
-      if: always()
-      env:
-        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        CCACHE_PREFIX: ccache-${{ github.job }}--
-      run: |
-        gh api "repos/${{ github.repository }}/actions/caches?per_page=100" > caches.json
-        jq -r --arg p "$CCACHE_PREFIX" \
-          '[.actions_caches[] | select(.key | startswith($p))] | sort_by(.created_at) | reverse | .[1:] | .[].id' \
-          caches.json | while read -r id; do
-          gh api -X DELETE "repos/${{ github.repository }}/actions/caches/$id" || true
-        done
 
   analyze-test-timing:
     name: Analyze Test Timing
@@ -1083,7 +1070,7 @@ jobs:
         # Key on the pinned submodule commits (gitlinks), not the commit
         # SHA: one cache entry per submodule pin-set instead of one per
         # commit per job. Per-SHA entries wrote ~123 MB x N jobs every
-        # push, exceeding the 10 GB quota and evicting the ccache entries.
+        # push, exceeding the 10 GB quota and evicting older cache entries.
         key: submodules-${{ steps.submod-key.outputs.hash }}
         restore-keys: submodules-
 
@@ -1237,7 +1224,7 @@ jobs:
         # Key on the pinned submodule commits (gitlinks), not the commit
         # SHA: one cache entry per submodule pin-set instead of one per
         # commit per job. Per-SHA entries wrote ~123 MB x N jobs every
-        # push, exceeding the 10 GB quota and evicting the ccache entries.
+        # push, exceeding the 10 GB quota and evicting older cache entries.
         key: submodules-${{ steps.submod-key.outputs.hash }}
         restore-keys: submodules-
 
