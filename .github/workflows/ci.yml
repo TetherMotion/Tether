@@ -103,6 +103,10 @@ jobs:
           "$HOME/.local/bin/sccache"
         echo "$HOME/.local/bin" >> "$GITHUB_PATH"
         sccache --version
+        # Warms the server before the parallel build hammers it —
+        # otherwise concurrent first compiles race the startup and
+        # time out ("Timed out waiting for server startup").
+        sccache --start-server
 
     - name: Configure and build
       run: |
@@ -233,6 +237,10 @@ jobs:
           "$HOME/.local/bin/sccache"
         echo "$HOME/.local/bin" >> "$GITHUB_PATH"
         sccache --version
+        # Warms the server before the parallel build hammers it —
+        # otherwise concurrent first compiles race the startup and
+        # time out ("Timed out waiting for server startup").
+        sccache --start-server
 
     - name: Configure and build (static only)
       run: |
@@ -373,6 +381,10 @@ jobs:
           "$HOME/.local/bin/sccache"
         echo "$HOME/.local/bin" >> "$GITHUB_PATH"
         sccache --version
+        # Warms the server before the parallel build hammers it —
+        # otherwise concurrent first compiles race the startup and
+        # time out ("Timed out waiting for server startup").
+        sccache --start-server
 
     - name: Configure and build
       run: |
@@ -728,6 +740,10 @@ jobs:
           "$HOME/.local/bin/sccache"
         echo "$HOME/.local/bin" >> "$GITHUB_PATH"
         sccache --version
+        # Warms the server before the parallel build hammers it —
+        # otherwise concurrent first compiles race the startup and
+        # time out ("Timed out waiting for server startup").
+        sccache --start-server
 
     - name: Configure and build with ASAN
       run: |
@@ -971,6 +987,10 @@ jobs:
           "$HOME/.local/bin/sccache"
         echo "$HOME/.local/bin" >> "$GITHUB_PATH"
         sccache --version
+        # Warms the server before the parallel build hammers it —
+        # otherwise concurrent first compiles race the startup and
+        # time out ("Timed out waiting for server startup").
+        sccache --start-server
 
     - name: Configure and build with TSAN
       run: |
