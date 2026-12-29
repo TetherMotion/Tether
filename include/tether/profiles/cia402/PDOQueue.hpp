@@ -144,6 +144,7 @@ public:
      */
     void publishTx(const TxPDO& frame) {
         m_tx_seq.fetch_add(1, std::memory_order_release);   // odd  → write in progress
+        std::atomic_thread_fence(std::memory_order_acq_rel);
         m_tx_snapshot = frame;
         m_tx_seq.fetch_add(1, std::memory_order_release);   // even → write complete
     }
@@ -161,6 +162,7 @@ public:
         do {
             seq0 = m_tx_seq.load(std::memory_order_acquire);
             tmp  = m_tx_snapshot;
+            std::atomic_thread_fence(std::memory_order_acquire);
             seq1 = m_tx_seq.load(std::memory_order_acquire);
         } while (seq0 != seq1 || (seq0 & 1));
         return tmp;
