@@ -46,6 +46,7 @@ public:
     void write(const T& value) {
         const uint64_t seq = seq_.load(std::memory_order_relaxed);
         seq_.store(seq + 1, std::memory_order_release);  // odd → writing
+        std::atomic_thread_fence(std::memory_order_acq_rel);
         uint64_t tmp[kWords]{};
         std::memcpy(tmp, &value, sizeof(T));
         for (size_t i = 0; i < kWords; ++i)
@@ -65,6 +66,7 @@ public:
         uint64_t tmp[kWords];
         for (size_t i = 0; i < kWords; ++i)
             tmp[i] = words_[i].load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
         const uint64_t s2 = seq_.load(std::memory_order_acquire);
         if (s1 != s2) return false; // changed during the copy — torn
         std::memcpy(&out, tmp, sizeof(T));
