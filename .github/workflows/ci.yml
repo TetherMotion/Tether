@@ -18,14 +18,14 @@ jobs:
       contents: read
 
     env:
-      # sccache backend: RustFS S3 (Bucket sscache-tether, dedizierter
-      # Service-Account via Repo-Secrets). Deckt den C/C++-Compile
-      # über CMAKE_*_COMPILER_LAUNCHER ab.
+      # sccache backend: Hetzner Object Storage S3 (Bucket
+      # sscache-tether, dedizierter Service-Account via Repo-Secrets).
+      # Deckt den C/C++-Compile über CMAKE_*_COMPILER_LAUNCHER ab.
       SCCACHE_BUCKET: sscache-tether
-      SCCACHE_ENDPOINT: https://rustfs.techoverflow.net
-      SCCACHE_REGION: us-east-1
+      SCCACHE_ENDPOINT: https://fsn1.your-objectstorage.com
+      SCCACHE_REGION: fsn1
       SCCACHE_S3_USE_SSL: "true"
-      SCCACHE_S3_ENABLE_VIRTUAL_HOST_STYLE: "false"
+      SCCACHE_S3_ENABLE_VIRTUAL_HOST_STYLE: "true"
       SCCACHE_S3_KEY_PREFIX: tether
       AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
       AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
@@ -152,14 +152,14 @@ jobs:
       contents: read
 
     env:
-      # sccache backend: RustFS S3 (Bucket sscache-tether, dedizierter
-      # Service-Account via Repo-Secrets). Deckt den C/C++-Compile
-      # über CMAKE_*_COMPILER_LAUNCHER ab.
+      # sccache backend: Hetzner Object Storage S3 (Bucket
+      # sscache-tether, dedizierter Service-Account via Repo-Secrets).
+      # Deckt den C/C++-Compile über CMAKE_*_COMPILER_LAUNCHER ab.
       SCCACHE_BUCKET: sscache-tether
-      SCCACHE_ENDPOINT: https://rustfs.techoverflow.net
-      SCCACHE_REGION: us-east-1
+      SCCACHE_ENDPOINT: https://fsn1.your-objectstorage.com
+      SCCACHE_REGION: fsn1
       SCCACHE_S3_USE_SSL: "true"
-      SCCACHE_S3_ENABLE_VIRTUAL_HOST_STYLE: "false"
+      SCCACHE_S3_ENABLE_VIRTUAL_HOST_STYLE: "true"
       SCCACHE_S3_KEY_PREFIX: tether
       AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
       AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
@@ -289,14 +289,14 @@ jobs:
       contents: read
 
     env:
-      # sccache backend: RustFS S3 (Bucket sscache-tether, dedizierter
-      # Service-Account via Repo-Secrets). Deckt den C/C++-Compile
-      # über CMAKE_*_COMPILER_LAUNCHER ab.
+      # sccache backend: Hetzner Object Storage S3 (Bucket
+      # sscache-tether, dedizierter Service-Account via Repo-Secrets).
+      # Deckt den C/C++-Compile über CMAKE_*_COMPILER_LAUNCHER ab.
       SCCACHE_BUCKET: sscache-tether
-      SCCACHE_ENDPOINT: https://rustfs.techoverflow.net
-      SCCACHE_REGION: us-east-1
+      SCCACHE_ENDPOINT: https://fsn1.your-objectstorage.com
+      SCCACHE_REGION: fsn1
       SCCACHE_S3_USE_SSL: "true"
-      SCCACHE_S3_ENABLE_VIRTUAL_HOST_STYLE: "false"
+      SCCACHE_S3_ENABLE_VIRTUAL_HOST_STYLE: "true"
       SCCACHE_S3_KEY_PREFIX: tether
       AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
       AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
@@ -653,14 +653,14 @@ jobs:
       contents: read
 
     env:
-      # sccache backend: RustFS S3 (Bucket sscache-tether, dedizierter
-      # Service-Account via Repo-Secrets). Deckt den C/C++-Compile
-      # über CMAKE_*_COMPILER_LAUNCHER ab.
+      # sccache backend: Hetzner Object Storage S3 (Bucket
+      # sscache-tether, dedizierter Service-Account via Repo-Secrets).
+      # Deckt den C/C++-Compile über CMAKE_*_COMPILER_LAUNCHER ab.
       SCCACHE_BUCKET: sscache-tether
-      SCCACHE_ENDPOINT: https://rustfs.techoverflow.net
-      SCCACHE_REGION: us-east-1
+      SCCACHE_ENDPOINT: https://fsn1.your-objectstorage.com
+      SCCACHE_REGION: fsn1
       SCCACHE_S3_USE_SSL: "true"
-      SCCACHE_S3_ENABLE_VIRTUAL_HOST_STYLE: "false"
+      SCCACHE_S3_ENABLE_VIRTUAL_HOST_STYLE: "true"
       SCCACHE_S3_KEY_PREFIX: tether
       AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
       AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
@@ -902,14 +902,14 @@ jobs:
       contents: read
 
     env:
-      # sccache backend: RustFS S3 (Bucket sscache-tether, dedizierter
-      # Service-Account via Repo-Secrets). Deckt den C/C++-Compile
-      # über CMAKE_*_COMPILER_LAUNCHER ab.
+      # sccache backend: Hetzner Object Storage S3 (Bucket
+      # sscache-tether, dedizierter Service-Account via Repo-Secrets).
+      # Deckt den C/C++-Compile über CMAKE_*_COMPILER_LAUNCHER ab.
       SCCACHE_BUCKET: sscache-tether
-      SCCACHE_ENDPOINT: https://rustfs.techoverflow.net
-      SCCACHE_REGION: us-east-1
+      SCCACHE_ENDPOINT: https://fsn1.your-objectstorage.com
+      SCCACHE_REGION: fsn1
       SCCACHE_S3_USE_SSL: "true"
-      SCCACHE_S3_ENABLE_VIRTUAL_HOST_STYLE: "false"
+      SCCACHE_S3_ENABLE_VIRTUAL_HOST_STYLE: "true"
       SCCACHE_S3_KEY_PREFIX: tether
       AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
       AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
